@@ -50,7 +50,6 @@ impl Block {
 }
 
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct CopyTarget {
     pub x: f32,
     pub y: f32,
@@ -60,7 +59,6 @@ pub struct CopyTarget {
 }
 
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct LinkTarget {
     pub x: f32,
     pub y: f32,

@@ -54,6 +54,8 @@ pub enum Hit {
     Draft,
     Send,
     Details,
+    CopyCode(usize),
+    Link(usize),
     Transcript,
     Model,
     Family(usize),
@@ -238,15 +240,63 @@ impl Motion {
     }
 }
 
+const MAX_UNDO: usize = 64;
+
 #[derive(Default)]
 pub struct Draft {
     pub text: String,
     pub cursor: usize,
     pub anchor: usize,
+    undo_stack: Vec<(String, usize, usize)>,
+    redo_stack: Vec<(String, usize, usize)>,
 }
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 impl Draft {
     pub fn range(&self) -> std::ops::Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
+    }
+    pub fn selected(&self) -> &str {
+        &self.text[self.range()]
+    }
+    fn snapshot(&mut self) {
+        let state = (self.text.clone(), self.cursor, self.anchor);
+        if self.undo_stack.last() != Some(&state) {
+            if self.undo_stack.len() >= MAX_UNDO {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(state);
+            self.redo_stack.clear();
+        }
+    }
+    pub fn undo(&mut self) -> bool {
+        let Some((text, cursor, anchor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push((
+            std::mem::replace(&mut self.text, text),
+            self.cursor,
+            self.anchor,
+        ));
+        self.cursor = cursor;
+        self.anchor = anchor;
+        true
+    }
+    pub fn redo(&mut self) -> bool {
+        let Some((text, cursor, anchor)) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push((
+            std::mem::replace(&mut self.text, text),
+            self.cursor,
+            self.anchor,
+        ));
+        self.cursor = cursor;
+        self.anchor = anchor;
+        true
     }
     pub fn move_to(&mut self, pos: usize, select: bool) {
         self.cursor = pos;
@@ -275,11 +325,44 @@ impl Draft {
         };
         self.move_to(pos, select)
     }
+    pub fn step_word(&mut self, right: bool, select: bool) {
+        let pos = if right {
+            let mut it = self.text[self.cursor..].char_indices().peekable();
+            while let Some(&(_, c)) = it.peek()
+                && !is_word_char(c)
+            {
+                it.next();
+            }
+            while let Some(&(_, c)) = it.peek()
+                && is_word_char(c)
+            {
+                it.next();
+            }
+            it.peek().map_or(self.text.len(), |&(i, _)| self.cursor + i)
+        } else {
+            let mut it = self.text[..self.cursor].char_indices().rev().peekable();
+            while let Some(&(_, c)) = it.peek()
+                && !is_word_char(c)
+            {
+                it.next();
+            }
+            while let Some(&(_, c)) = it.peek()
+                && is_word_char(c)
+            {
+                it.next();
+            }
+            it.peek().map_or(0, |&(i, c)| i + c.len_utf8())
+        };
+        self.move_to(pos, select);
+    }
     pub fn insert(&mut self, s: &str) {
         let range = self.range();
         let end = range.start + s.len();
         if self.text.len() - range.len() + s.len() > 8192 {
             return;
+        }
+        if !s.is_empty() || !range.is_empty() {
+            self.snapshot();
         }
         self.text.replace_range(range, s);
         self.move_to(end, false)
@@ -289,6 +372,12 @@ impl Draft {
             self.step(right, true)
         }
         self.insert("")
+    }
+    pub fn erase_word(&mut self, right: bool) {
+        if self.anchor == self.cursor {
+            self.step_word(right, true);
+        }
+        self.insert("");
     }
 }
 
@@ -489,5 +578,18 @@ mod tests {
         assert_eq!(parse_hex_color("#12345680", 0), [0x12, 0x34, 0x56]);
         assert_eq!(parse_hex_color("#12", 0xabcdef), [0xab, 0xcd, 0xef]);
         assert_eq!(sanitize_text("a\tb\nc\x07d", 10), "a\tb\ncd");
+    }
+    #[test]
+    fn word_nav_erase_and_undo_redo() {
+        let mut d = Draft::default();
+        d.insert("hello world test");
+        d.step_word(false, false);
+        assert_eq!(d.cursor, 12);
+        d.erase_word(false);
+        assert_eq!(d.text, "hello test");
+        assert!(d.undo());
+        assert_eq!(d.text, "hello world test");
+        assert!(d.redo());
+        assert_eq!(d.text, "hello test");
     }
 }

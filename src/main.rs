@@ -1,4 +1,5 @@
 mod agy;
+mod clipboard;
 mod config;
 mod context;
 mod focus;

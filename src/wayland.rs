@@ -59,6 +59,8 @@ struct State {
     bounds: Bounds,
     pointer: (f32, f32),
     scroll_accum: f64,
+    caret_timer: Instant,
+    copied_at: Option<Instant>,
     keyboard: Option<xkb::State>,
     repeat: Option<(u32, Instant)>,
     repeat_delay: Duration,
@@ -290,6 +292,36 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             && st.ui.chat.answer.is_empty()
             && st.ui.expanded();
         let thinking = waiting_empty && st.ui.style.speed > 0. && !st.frame;
+        let now_poll = Instant::now();
+        if let Some(copied_at) = st.copied_at
+            && now_poll.saturating_duration_since(copied_at) >= Duration::from_millis(1500)
+        {
+            st.copied_at = None;
+            st.ui.copied_block = None;
+            st.dirty = true;
+        }
+        if view.is_some()
+            && !st.ui.closing()
+            && !st.ui.picker.open
+            && st.ui.draft.range().is_empty()
+            && now_poll.saturating_duration_since(st.caret_timer) >= Duration::from_millis(530)
+        {
+            st.caret_timer = now_poll;
+            st.ui.caret_on = !st.ui.caret_on;
+            st.dirty = true;
+        }
+        let caret_due = if view.is_some()
+            && !st.ui.closing()
+            && !st.ui.picker.open
+            && st.ui.draft.range().is_empty()
+        {
+            Some(
+                Duration::from_millis(530)
+                    .saturating_sub(now_poll.saturating_duration_since(st.caret_timer)),
+            )
+        } else {
+            None
+        };
         let timeout = if thinking {
             Some(
                 timeout
@@ -307,11 +339,19 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             )
         } else {
             timeout
+        };
+        let timeout = match (timeout, caret_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
         .and_then(|duration| Timespec::try_from(duration).ok());
         match poll(&mut fds[..nfds], timeout.as_ref()) {
             Err(rustix::io::Errno::INTR) => continue,
-            Ok(0) if waiting_empty => st.dirty = true,
+            Ok(0) => {
+                if waiting_empty {
+                    st.dirty = true;
+                }
+            }
             r => {
                 r?;
             }
@@ -393,6 +433,8 @@ impl State {
             bounds: Bounds::new(0., 0.),
             pointer: (-1., -1.),
             scroll_accum: 0.,
+            caret_timer: Instant::now(),
+            copied_at: None,
             keyboard: None,
             repeat: None,
             repeat_delay: Duration::from_millis(400),
@@ -582,14 +624,17 @@ impl State {
         let shift = active(xkb::MOD_NAME_SHIFT);
         let now = Instant::now();
         self.dirty = true;
+        self.ui.caret_on = true;
+        self.caret_timer = now;
         if self.ui.closing() {
             return;
         }
-        if active(xkb::MOD_NAME_CTRL) && sym == k::KEY_q {
+        let ctrl = active(xkb::MOD_NAME_CTRL);
+        if ctrl && matches!(sym, k::KEY_q | k::KEY_Q) {
             self.done = true;
             return;
         }
-        if active(xkb::MOD_NAME_CTRL) && sym == k::KEY_n {
+        if ctrl && matches!(sym, k::KEY_n | k::KEY_N) {
             let style = Style::load();
             self.ui.reset_chat(style);
             self.layout = Layout::default();
@@ -600,11 +645,12 @@ impl State {
             self.stream_dirty = false;
             self.stop_job_async();
             self.discovery = None;
+            self.copied_at = None;
             self.warmed = false;
             self.repeat = None;
             return;
         }
-        if active(xkb::MOD_NAME_CTRL) && sym == k::KEY_m {
+        if ctrl && matches!(sym, k::KEY_m | k::KEY_M) {
             if self.ui.picker.open {
                 self.ui.picker.open = false
             } else {
@@ -617,10 +663,19 @@ impl State {
             match sym {
                 k::KEY_Escape => p.open = false,
                 k::KEY_Left => p.right = false,
-                k::KEY_Right => p.right = true,
+                k::KEY_Right => {
+                    if p.groups.get(p.family).is_some_and(|g| g.len() > 1) {
+                        p.right = true;
+                    }
+                }
+                k::KEY_Tab => {
+                    if p.groups.get(p.family).is_some_and(|g| g.len() > 1) {
+                        p.right = !p.right;
+                    }
+                }
                 k::KEY_Up => p.step(-1),
                 k::KEY_Down => p.step(1),
-                k::KEY_Return | k::KEY_KP_Enter => {
+                k::KEY_Return | k::KEY_KP_Enter | k::KEY_space => {
                     let level = p.level;
                     self.choose(level);
                 }
@@ -629,16 +684,55 @@ impl State {
             return;
         }
         let d = &mut self.ui.draft;
-        if sym == k::KEY_Escape || (active(xkb::MOD_NAME_LOGO) && sym == k::KEY_i) {
+        if sym == k::KEY_Escape
+            || (active(xkb::MOD_NAME_LOGO) && matches!(sym, k::KEY_i | k::KEY_I))
+        {
             if sym == k::KEY_Escape && self.ui.chat.waiting {
                 self.stop_job_async();
                 self.ui.answered("Stopped by you.".into(), true);
             }
             self.ui.close(now);
-        } else if active(xkb::MOD_NAME_CTRL) {
-            if sym == k::KEY_a {
-                d.anchor = 0;
-                d.cursor = d.text.len()
+        } else if ctrl {
+            match sym {
+                k::KEY_a | k::KEY_A => {
+                    d.anchor = 0;
+                    d.cursor = d.text.len();
+                }
+                k::KEY_c | k::KEY_C if shift => {
+                    if !self.ui.chat.answer.is_empty() && !self.ui.chat.error {
+                        crate::clipboard::copy_text(&self.ui.chat.answer);
+                    }
+                }
+                k::KEY_c | k::KEY_C => {
+                    let sel = d.selected();
+                    if !sel.is_empty() {
+                        crate::clipboard::copy_text(sel);
+                    } else if !self.ui.chat.answer.is_empty() && !self.ui.chat.error {
+                        crate::clipboard::copy_text(&self.ui.chat.answer);
+                    }
+                }
+                k::KEY_x | k::KEY_X => {
+                    let sel = d.selected().to_owned();
+                    if !sel.is_empty() && crate::clipboard::copy_text(&sel) {
+                        d.insert("");
+                    }
+                }
+                k::KEY_v | k::KEY_V => {
+                    if let Some(pasted) = crate::clipboard::paste_text() {
+                        self.ui.insert(now, &pasted);
+                    }
+                }
+                k::KEY_z | k::KEY_Z if shift => {
+                    d.redo();
+                }
+                k::KEY_z | k::KEY_Z => {
+                    d.undo();
+                }
+                k::KEY_Left => d.step_word(false, shift),
+                k::KEY_Right => d.step_word(true, shift),
+                k::KEY_BackSpace | k::KEY_w | k::KEY_W => d.erase_word(false),
+                k::KEY_Delete => d.erase_word(true),
+                _ => {}
             }
         } else if !active(xkb::MOD_NAME_ALT) && !active(xkb::MOD_NAME_LOGO) {
             match sym {
@@ -671,9 +765,24 @@ impl State {
             }
         }
     }
+    fn hit_at(&self, x: f32, y: f32) -> Hit {
+        if !self.bounds.menu {
+            for (i, t) in self.layout.copy_targets.iter().enumerate() {
+                if x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h {
+                    return Hit::CopyCode(i);
+                }
+            }
+            for (i, l) in self.layout.link_targets.iter().enumerate() {
+                if x >= l.x && x <= l.x + l.w && y >= l.y && y <= l.y + l.h {
+                    return Hit::Link(i);
+                }
+            }
+        }
+        self.bounds.hit(x, y)
+    }
     fn motion(&mut self, x: f64, y: f64) {
         self.pointer = (x as f32, y as f32);
-        let hit = self.bounds.hit(x as f32, y as f32);
+        let hit = self.hit_at(x as f32, y as f32);
         if self.ui.hover != hit {
             self.ui.hover = hit;
             self.dirty = true;
@@ -690,6 +799,8 @@ impl State {
                         | Hit::Expand
                         | Hit::Close
                         | Hit::Send
+                        | Hit::CopyCode(_)
+                        | Hit::Link(_)
                         | Hit::Details => cursor::Shape::Pointer,
                         Hit::Transcript => cursor::Shape::Default,
                         Hit::None => cursor::Shape::Default,
@@ -706,16 +817,21 @@ impl State {
         }
     }
     fn click(&mut self, down: bool) {
-        let hit = self.bounds.hit(self.pointer.0, self.pointer.1);
+        let hit = self.hit_at(self.pointer.0, self.pointer.1);
+        let now = Instant::now();
+        self.ui.caret_on = true;
+        self.caret_timer = now;
         if down {
             self.ui.pressed = hit;
             if hit == Hit::Draft {
+                if !self.ui.expanded() {
+                    self.ui.set_expanded(now, true);
+                }
                 let pos = self.layout.nearest(self.pointer.0, self.pointer.1);
                 self.ui.draft.move_to(pos, false)
             }
         } else {
             if hit == self.ui.pressed {
-                let now = Instant::now();
                 match hit {
                     Hit::Expand => {
                         self.ui.picker.open = false;
@@ -725,6 +841,19 @@ impl State {
                         self.ui.auto_approve = !self.ui.auto_approve;
                         self.stop_job_async();
                         self.warmed = false;
+                    }
+                    Hit::CopyCode(idx) => {
+                        if let Some(target) = self.layout.copy_targets.get(idx)
+                            && crate::clipboard::copy_text(&target.code)
+                        {
+                            self.ui.copied_block = Some(idx);
+                            self.copied_at = Some(now);
+                        }
+                    }
+                    Hit::Link(idx) => {
+                        if let Some(target) = self.layout.link_targets.get(idx) {
+                            crate::clipboard::open_url(&target.url);
+                        }
                     }
                     Hit::Model => {
                         if self.ui.picker.open {
