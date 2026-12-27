@@ -1,4 +1,4 @@
-// A single AGY stream carries every turn until the island closes, the user
+// A single AGY stream carries every turn until Handy closes, the user
 // changes model, or the process stops. Never resume an unrelated global chat.
 use anyhow::{Context, Result, bail};
 use rustix::fs::{MemfdFlags, OFlags, fcntl_setfl, memfd_create};
@@ -13,7 +13,7 @@ use std::{
 pub fn command() -> Result<Command> {
     let home = std::env::var_os("HOME").context("Missing HOME")?;
     let mut cmd = Command::new(Path::new(&home).join(".local/bin/agy"));
-    cmd.current_dir(Path::new(&home).join("personal_apps/island"))
+    cmd.current_dir(Path::new(&home).join("personal_apps/handy"))
         .env("NO_COLOR", "1");
     Ok(cmd)
 }
@@ -21,7 +21,7 @@ fn configure(cmd: &mut Command, model: &str, conversation: Option<&str>) {
     // The variant already includes its effort. AGY rejects an extra --effort.
     cmd.args([
         "--agent",
-        "island-chat",
+        "handy-chat",
         "--model",
         model,
         "--dangerously-skip-permissions",
@@ -100,7 +100,7 @@ impl Job {
         Self::launch(cmd)
     }
     fn launch(mut cmd: Command) -> Result<Self> {
-        let err = File::from(memfd_create("island-stderr", MemfdFlags::CLOEXEC)?);
+        let err = File::from(memfd_create("handy-stderr", MemfdFlags::CLOEXEC)?);
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -200,13 +200,13 @@ mod tests {
     #[test]
     fn arguments() {
         let mut cmd = Command::new("agy");
-        configure(&mut cmd, "gemini-helium-low", Some("island-session"));
+        configure(&mut cmd, "gemini-helium-low", Some("handy-session"));
         let args: Vec<_> = cmd.get_args().map(|v| v.to_str().unwrap()).collect();
         assert!(
             args.windows(2)
-                .any(|w| w == ["--conversation", "island-session"])
+                .any(|w| w == ["--conversation", "handy-session"])
         );
-        assert!(args.windows(2).any(|w| w == ["--agent", "island-chat"]));
+        assert!(args.windows(2).any(|w| w == ["--agent", "handy-chat"]));
         assert!(!args.contains(&"--effort") && !args.contains(&"-p"));
     }
     #[test]

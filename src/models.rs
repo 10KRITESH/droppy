@@ -31,7 +31,7 @@ impl Choice {
     }
 }
 fn location() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state/island/model.json"))
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state/handy/model.json"))
 }
 fn saved() -> Option<Choice> {
     let val: serde_json::Value = serde_json::from_slice(&fs::read(location()?).ok()?).ok()?;
@@ -134,7 +134,7 @@ pub struct Discovery {
 }
 impl Discovery {
     pub fn start() -> Result<Self> {
-        let out = fs::File::from(memfd_create("island-models", MemfdFlags::CLOEXEC)?);
+        let out = fs::File::from(memfd_create("handy-models", MemfdFlags::CLOEXEC)?);
         let child = crate::agy::command()?
             .arg("models")
             .stdin(Stdio::null())

@@ -38,7 +38,7 @@ pub fn plain(text: &str) -> String {
 #[test]
 fn links_and_code() {
     assert_eq!(
-        plain("See **[island](file:///home/test/island)** or `a_b`."),
-        "See island or a_b."
+        plain("See **[handy](file:///home/test/handy)** or `a_b`."),
+        "See handy or a_b."
     );
 }

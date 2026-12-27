@@ -19,7 +19,7 @@ fn main() -> Result<()> {
         Some("--quit") => wayland::run(true),
         Some("--preview") => preview(args.get(2).map(std::path::Path::new)),
         Some("--bench") => benchmark(),
-        _ => anyhow::bail!("Usage: island [--quit | --preview [frames-directory] | --bench]"),
+        _ => anyhow::bail!("Usage: handy [--quit | --preview [frames-directory] | --bench]"),
     }
 }
 
@@ -52,11 +52,11 @@ fn preview(dir: Option<&std::path::Path>) -> Result<()> {
             }
             89 => ui.submitted(now),
             102 => {
-                ui.chat.answer = "We’re chatting in your desktop island.".into();
+                ui.chat.answer = "We’re chatting in Handy.".into();
                 ui.revision += 1;
             }
             113 => ui.answered(
-                "We’re chatting in your desktop island. What’s on your mind?".into(),
+                "We’re chatting in Handy. What’s on your mind?".into(),
                 false,
             ),
             140 => ui.set_expanded(now, false),

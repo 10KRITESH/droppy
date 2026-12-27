@@ -41,7 +41,7 @@ struct Toggle {
 }
 impl Toggle {
     fn open(dir: &Path, quit: bool) -> Result<Option<Self>> {
-        let path = dir.join("island-preview.lock");
+        let path = dir.join("handy-preview.lock");
         let mut file = File::options()
             .read(true)
             .write(true)
@@ -117,7 +117,7 @@ pub fn run(quit: bool) -> Result<()> {
             &surface,
             None,
             shell::Layer::Overlay,
-            "island-preview".into(),
+            "handy-preview".into(),
             &q,
             (),
         );
@@ -131,7 +131,7 @@ pub fn run(quit: bool) -> Result<()> {
     let mut view = Some(create_view());
     queue.flush()?;
 
-    let fd = memfd_create("island-pixels", MemfdFlags::CLOEXEC)?;
+    let fd = memfd_create("handy-pixels", MemfdFlags::CLOEXEC)?;
     ftruncate(&fd, (2 * BYTES) as u64)?;
     // SAFETY: private, fixed-size memfd, only written here and only after the
     // compositor releases the corresponding buffer. Never resize during use.
@@ -453,7 +453,7 @@ impl State {
     }
     fn choose(&mut self, i: usize) {
         if self.ui.picker.commit(i) {
-            self.job = None; // next launch resumes this island's conversation ID
+            self.job = None; // next launch resumes Handy's conversation ID
             self.warmed = false;
         }
         self.dirty = true;
@@ -970,7 +970,7 @@ mod tests {
     }
     #[test]
     fn toggle_wakes_owner() {
-        let dir = std::env::temp_dir().join(format!("island-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("handy-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let owner = Toggle::open(&dir, false).unwrap().unwrap();
         assert!(Toggle::open(&dir, false).unwrap().is_none());
@@ -981,7 +981,7 @@ mod tests {
         assert_eq!(code, *b"q");
         drop(owner);
         assert!(Toggle::open(&dir, false).unwrap().is_some());
-        std::fs::remove_file(dir.join("island-preview.lock")).unwrap();
+        std::fs::remove_file(dir.join("handy-preview.lock")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 }

@@ -5,8 +5,8 @@ use serde_json::json;
 const ASK_AFTER: usize = 8;
 const LIMIT: usize = 32;
 const MAX_BYTES: usize = 96 * 1024;
-const MARKER: &str = "\n<island-handoff>";
-const END: &str = "</island-handoff>";
+const MARKER: &str = "\n<handy-handoff>";
+const END: &str = "</handy-handoff>";
 
 #[derive(Default)]
 pub struct Context {
@@ -35,9 +35,9 @@ impl Context {
         if self.eligible() {
             let due = self.turns + 1 >= LIMIT || self.bytes + text.len() >= MAX_BYTES;
             out.push_str(if due {
-                "[Island context check: handoff due after this answer.]\n"
+                "[Handy context check: handoff due after this answer.]\n"
             } else {
-                "[Island context check: optional handoff if this chat has become too long.]\n"
+                "[Handy context check: optional handoff if this chat has become too long.]\n"
             });
         }
         if !out.is_empty() {
@@ -103,10 +103,10 @@ mod tests {
         for _ in 1..ASK_AFTER {
             c.complete("hi", "ok");
         }
-        assert_eq!(c.visible("ok\n<island-hand"), "ok");
+        assert_eq!(c.visible("ok\n<handy-hand"), "ok");
         assert!(!c.fresh());
         assert_eq!(
-            c.complete("hi", "ok\n<island-handoff>important notes</island-handoff>"),
+            c.complete("hi", "ok\n<handy-handoff>important notes</handy-handoff>"),
             "ok"
         );
         assert!(c.fresh());
