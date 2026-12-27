@@ -61,6 +61,7 @@ struct State {
     scroll_accum: f64,
     caret_timer: Instant,
     copied_at: Option<Instant>,
+    pending_capture: Option<crate::capture::CaptureRequest>,
     keyboard: Option<xkb::State>,
     repeat: Option<(u32, Instant)>,
     repeat_delay: Duration,
@@ -140,14 +141,28 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         let buffers = make_buffers();
         (surface, panel, buffers)
     };
+    let initial_config = crate::config::Config::load();
+    let initial_capture_req = match cmd {
+        ipc::Command::ToggleWithScreen => Some(crate::capture::CaptureRequest::Full),
+        ipc::Command::ToggleRegion => Some(crate::capture::CaptureRequest::Region),
+        _ => crate::capture::CaptureRequest::from_mode(initial_config.screen_capture),
+    };
+    let initial_attachment = initial_capture_req
+        .map(|req| attachment_from_capture(crate::capture::capture_sync(req, &initial_config)))
+        .unwrap_or(Attachment::None);
+
     let mut view = Some(create_view());
     queue.flush()?;
     let data = font::load()?;
     let mut face = font::Font::new(&data)?;
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).context("Allocate canvas")?;
     let mut st = State::new(Ui::new(Style::load(), Instant::now()));
-    st.config = crate::config::Config::load();
+    st.config = initial_config;
     st.ui.auto_approve = st.config.auto_approve_default;
+    st.ui.attachment = initial_attachment;
+    if st.ui.attachment.visible() {
+        st.ui.set_expanded(Instant::now(), true);
+    }
     st.ui.picker = crate::models::Picker::load();
     crate::log::line("startup: wayland session initialized");
     st.devices.manager = globals.bind(&q, 1..=1, ()).ok();
@@ -156,6 +171,32 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         let now = Instant::now();
         if st.done {
             break;
+        }
+        if let Some(req) = st.pending_capture.take() {
+            if let Some(g) = focus.take() {
+                g.destroy();
+            }
+            if let Some((surface, panel, buffers)) = view.take() {
+                for buf in buffers {
+                    buf.destroy();
+                }
+                panel.destroy();
+                surface.destroy();
+            }
+            let _ = queue.flush();
+            st.ui.attachment =
+                attachment_from_capture(crate::capture::capture_sync(req, &st.config));
+            if st.ui.attachment.visible() {
+                st.ui.set_expanded(Instant::now(), true);
+            }
+            st.busy = [false; 2];
+            st.buffer_damage = [crate::render::Damage::FULL; 2];
+            st.configured = false;
+            st.frame = false;
+            view = Some(create_view());
+            st.ui.reopen(Instant::now());
+            st.dirty = true;
+            continue;
         }
         if st.grab_cleared || st.ui.closing() {
             if let Some(g) = focus.take() {
@@ -374,6 +415,26 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     if st.ui.closing() {
                         if view.is_none() {
                             st.ui.style = Style::load();
+                            st.config = crate::config::Config::load();
+                            let cap_req = match incoming {
+                                ipc::Command::ToggleWithScreen => {
+                                    Some(crate::capture::CaptureRequest::Full)
+                                }
+                                ipc::Command::ToggleRegion => {
+                                    Some(crate::capture::CaptureRequest::Region)
+                                }
+                                _ => crate::capture::CaptureRequest::from_mode(
+                                    st.config.screen_capture,
+                                ),
+                            };
+                            if let Some(req) = cap_req {
+                                st.ui.attachment = attachment_from_capture(
+                                    crate::capture::capture_sync(req, &st.config),
+                                );
+                                if st.ui.attachment.visible() {
+                                    st.ui.set_expanded(Instant::now(), true);
+                                }
+                            }
                             if st.job.is_none() {
                                 st.warmed = false;
                             }
@@ -435,6 +496,7 @@ impl State {
             scroll_accum: 0.,
             caret_timer: Instant::now(),
             copied_at: None,
+            pending_capture: None,
             keyboard: None,
             repeat: None,
             repeat_delay: Duration::from_millis(400),
@@ -478,6 +540,13 @@ impl State {
         if self.ui.chat.waiting || self.ui.draft.text.trim().is_empty() || self.ui.closing() {
             return;
         }
+        let shot = self.ui.attachment.take_ready();
+        if matches!(
+            self.ui.attachment,
+            Attachment::SkippedPrivate | Attachment::Failed
+        ) {
+            self.ui.attachment = Attachment::None;
+        }
         self.stream.clear();
         self.stream_dirty = false;
         self.stream_changed = false;
@@ -485,7 +554,17 @@ impl State {
         self.dirty = true;
         let result = self.ensure_session().and_then(|()| {
             let job = self.job.as_mut().context("AGY session unavailable")?;
-            job.send(&self.context.prompt(&self.ui.chat.question))
+            let base_prompt = self.context.prompt(&self.ui.chat.question);
+            if let Some(shot) = shot {
+                let prompt = if let Some(ref win) = shot.window_label {
+                    format!("[Active window: {win}]\n{base_prompt}")
+                } else {
+                    base_prompt
+                };
+                job.send_with_image(&prompt, &shot.jpeg_b64)
+            } else {
+                job.send(&base_prompt)
+            }
         });
         if let Err(e) = result {
             self.job = None;
@@ -711,6 +790,15 @@ impl State {
                         crate::clipboard::copy_text(&self.ui.chat.answer);
                     }
                 }
+                k::KEY_s | k::KEY_S if shift => {
+                    self.pending_capture = Some(crate::capture::CaptureRequest::Full);
+                }
+                k::KEY_r | k::KEY_R if shift => {
+                    self.pending_capture = Some(crate::capture::CaptureRequest::Region);
+                }
+                k::KEY_x | k::KEY_X if shift => {
+                    self.ui.attachment = Attachment::None;
+                }
                 k::KEY_x | k::KEY_X => {
                     let sel = d.selected().to_owned();
                     if !sel.is_empty() && crate::clipboard::copy_text(&sel) {
@@ -754,6 +842,9 @@ impl State {
                 ),
                 k::KEY_Home => d.move_to(0, shift),
                 k::KEY_End => d.move_to(d.text.len(), shift),
+                k::KEY_BackSpace if d.text.is_empty() && self.ui.attachment.visible() => {
+                    self.ui.attachment = Attachment::None;
+                }
                 k::KEY_BackSpace => d.erase(false),
                 k::KEY_Delete => d.erase(true),
                 _ => {
@@ -793,6 +884,7 @@ impl State {
                         Hit::Draft => cursor::Shape::Text,
                         Hit::Model
                         | Hit::AutoApprove
+                        | Hit::ClearAttachment
                         | Hit::Family(_)
                         | Hit::Level(_)
                         | Hit::Refresh
@@ -841,6 +933,9 @@ impl State {
                         self.ui.auto_approve = !self.ui.auto_approve;
                         self.stop_job_async();
                         self.warmed = false;
+                    }
+                    Hit::ClearAttachment => {
+                        self.ui.attachment = Attachment::None;
                     }
                     Hit::CopyCode(idx) => {
                         if let Some(target) = self.layout.copy_targets.get(idx)
@@ -893,6 +988,18 @@ impl State {
             self.ui.pressed = Hit::None;
         }
         self.dirty = true;
+    }
+}
+
+fn attachment_from_capture(outcome: crate::capture::CaptureOutcome) -> Attachment {
+    match outcome {
+        crate::capture::CaptureOutcome::Ready(shot) => Attachment::Ready(shot),
+        crate::capture::CaptureOutcome::SkippedPrivate => Attachment::SkippedPrivate,
+        crate::capture::CaptureOutcome::Cancelled => Attachment::None,
+        crate::capture::CaptureOutcome::Failed(reason) => {
+            crate::log::line(&format!("capture: unavailable: {reason}"));
+            Attachment::Failed
+        }
     }
 }
 

@@ -389,3 +389,112 @@ pub fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
         );
     }
 }
+
+pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
+    use crate::capture::{THUMB_H, THUMB_W};
+    use crate::ui::{Attachment, HEIGHT, WIDTH};
+    use tiny_skia::PremultipliedColorU8;
+
+    b.chip_rect = None;
+    if !ui.attachment.visible() || a <= 0. {
+        return;
+    }
+    let chip_x = b.x + 14.;
+    let chip_y = TOP + b.h - 12. - b.field_h - 32.;
+    let (chip_w, text, show_thumb) = match &ui.attachment {
+        Attachment::None => return,
+        Attachment::Ready(shot) => (
+            if shot.window_label.is_some() {
+                232.
+            } else {
+                112.
+            },
+            shot.window_label.as_deref().unwrap_or("Screen"),
+            true,
+        ),
+        Attachment::SkippedPrivate => (176., "Skipped · private window", false),
+        Attachment::Failed => (148., "Capture unavailable", false),
+    };
+    let chip_h = 28.;
+    let pill = round(chip_x, chip_y, chip_w, chip_h, 9.);
+    let s = &ui.style;
+    fill(p, &pill, &paint(mix(s.surface, s.ink, 0.08), a));
+    stroke(
+        p,
+        &pill,
+        &paint(
+            if ui.hover == Hit::ClearAttachment {
+                s.blue
+            } else {
+                s.ink
+            },
+            a * if ui.hover == Hit::ClearAttachment {
+                0.45
+            } else {
+                0.14
+            },
+        ),
+        1.,
+    );
+    let mut text_x = chip_x + 10.;
+    if show_thumb && let Attachment::Ready(shot) = &ui.attachment {
+        let tx = (chip_x + 4.).round() as i32;
+        let ty = (chip_y + 3.).round() as i32;
+        let pixels = p.pixels_mut();
+        let alpha_u8 = (a.clamp(0., 1.) * 255.) as u8;
+        for sy in 0..THUMB_H {
+            let py = ty + sy as i32;
+            if !(0..HEIGHT as i32).contains(&py) {
+                continue;
+            }
+            for sx in 0..THUMB_W {
+                let px = tx + sx as i32;
+                if !(0..WIDTH as i32).contains(&px) {
+                    continue;
+                }
+                // Soften extreme corner pixels for rounded thumbnail look.
+                if (sx == 0 || sx == THUMB_W - 1) && (sy == 0 || sy == THUMB_H - 1) {
+                    continue;
+                }
+                let src_i = (sy * THUMB_W + sx) * 4;
+                let r = ((shot.thumb[src_i] as u16 * alpha_u8 as u16) / 255) as u8;
+                let g = ((shot.thumb[src_i + 1] as u16 * alpha_u8 as u16) / 255) as u8;
+                let bl = ((shot.thumb[src_i + 2] as u16 * alpha_u8 as u16) / 255) as u8;
+                pixels[py as usize * WIDTH as usize + px as usize] =
+                    PremultipliedColorU8::from_rgba(r, g, bl, alpha_u8)
+                        .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+            }
+        }
+        text_x = chip_x + THUMB_W as f32 + 12.;
+    }
+    let max_text_w = (chip_x + chip_w - 24. - text_x).max(20.);
+    let (short, _) = fitted(f, text, 12.5, max_text_w);
+    label(
+        p,
+        f,
+        &short,
+        text_x,
+        chip_y + 18.,
+        12.5,
+        &paint(s.ink, a * 0.86),
+    );
+    let xx = chip_x + chip_w - 13.;
+    let xy = chip_y + chip_h / 2.;
+    let x_ink = paint(
+        s.ink,
+        a * if ui.hover == Hit::ClearAttachment {
+            1.
+        } else {
+            0.55
+        },
+    );
+    for sign in [-1., 1.] {
+        line(
+            p,
+            &[(xx - 3.2 * sign, xy - 3.2), (xx + 3.2 * sign, xy + 3.2)],
+            1.4,
+            &x_ink,
+        );
+    }
+    b.chip_rect = Some((chip_x, chip_y, chip_w, chip_h));
+}

@@ -236,20 +236,17 @@ struct OutgoingMessage<'a> {
 #[serde(untagged)]
 enum OutgoingContent<'a> {
     Text(&'a str),
-    #[allow(dead_code)]
     Blocks(Vec<ContentBlock<'a>>),
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-#[allow(dead_code)]
 enum ContentBlock<'a> {
     Text { text: &'a str },
     Image { source: ImageSource<'a> },
 }
 
 #[derive(Serialize)]
-#[allow(dead_code)]
 struct ImageSource<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
@@ -356,6 +353,21 @@ impl Job {
         !self.unsent.is_empty()
     }
     pub fn send(&mut self, prompt: &str) -> Result<()> {
+        self.send_content(OutgoingContent::Text(prompt))
+    }
+    pub fn send_with_image(&mut self, prompt: &str, jpeg_b64: &str) -> Result<()> {
+        self.send_content(OutgoingContent::Blocks(vec![
+            ContentBlock::Text { text: prompt },
+            ContentBlock::Image {
+                source: ImageSource {
+                    kind: "base64",
+                    media_type: "image/jpeg",
+                    data: jpeg_b64,
+                },
+            },
+        ]))
+    }
+    fn send_content(&mut self, content: OutgoingContent<'_>) -> Result<()> {
         if self.pending() {
             bail!("Still sending the previous request")
         }
@@ -363,7 +375,7 @@ impl Job {
             event: "user",
             message: OutgoingMessage {
                 role: "user",
-                content: OutgoingContent::Text(prompt),
+                content,
             },
         };
         self.unsent = serde_json::to_vec(&payload)?;

@@ -75,6 +75,7 @@ struct TranscriptKey {
     bx: u32,
     bh: u32,
     field_h: u32,
+    chip_h: u32,
     alpha_q: u8,
     waiting: bool,
     details: bool,
@@ -352,7 +353,7 @@ pub fn draw_grouped(
         return;
     }
     let top = TOP + 61.;
-    let view = (b.h - b.field_h - 88.).min(ctx.total);
+    let view = (b.h - b.field_h - b.chip_h - 88.).min(ctx.total);
     if view < 19. {
         return;
     }
@@ -364,6 +365,7 @@ pub fn draw_grouped(
         bx: b.x as u32,
         bh: b.h as u32,
         field_h: b.field_h as u32,
+        chip_h: b.chip_h as u32,
         alpha_q: (a * 255.).round() as u8,
         waiting: ui.chat.waiting,
         details: ui.details,

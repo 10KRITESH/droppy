@@ -1,4 +1,5 @@
 mod agy;
+mod capture;
 mod clipboard;
 mod config;
 mod context;
@@ -121,6 +122,35 @@ fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     layout = render::Layout::default();
     layout.draw(&mut p, &mut face, &ui, now);
     p.save_png(out_dir.join("retry.png"))?;
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut ui = Ui::new(style, now);
+    ui.insert(now, "Explain this screen");
+    ui.submitted(now);
+    ui.answered(
+        "Here is a **summary** with `inline_code` and [docs](https://example.com):\n\n```rs\nfn main() {\n    println!(\"hello\");\n}\n```"
+            .into(),
+        false,
+    );
+    let mut thumb = vec![0u8; capture::THUMB_W * capture::THUMB_H * 4];
+    for y in 0..capture::THUMB_H {
+        for x in 0..capture::THUMB_W {
+            let i = (y * capture::THUMB_W + x) * 4;
+            thumb[i] = (40 + x * 5) as u8;
+            thumb[i + 1] = (80 + y * 6) as u8;
+            thumb[i + 2] = 190;
+            thumb[i + 3] = 255;
+        }
+    }
+    ui.attachment = Attachment::Ready(capture::Screenshot {
+        jpeg_b64: String::new(),
+        window_label: Some("kitty — ~/personal_apps/handy".into()),
+        thumb: thumb.into_boxed_slice(),
+    });
+    p.fill(tiny_skia::Color::TRANSPARENT);
+    layout = render::Layout::default();
+    layout.draw(&mut p, &mut face, &ui, now);
+    p.save_png(out_dir.join("rich.png"))?;
     Ok(())
 }
 fn benchmark() -> Result<()> {

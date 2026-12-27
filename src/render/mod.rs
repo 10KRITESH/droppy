@@ -665,7 +665,12 @@ impl Layout {
             .map_or(0, |start| now.saturating_duration_since(start).as_secs());
         self.measure(f, ui, now);
         let rows = self.prepare(f, &ui.draft);
-        let capacity = 216. - (rows - 1) as f32 * ROW;
+        let chip_h = if !ui.picker.open && ui.attachment.visible() {
+            34.
+        } else {
+            0.
+        };
+        let capacity = (216. - chip_h - (rows - 1) as f32 * ROW).max(40.);
         let view = self.total.min(capacity);
         let extra = if ui.picker.open {
             let count = ui
@@ -683,10 +688,11 @@ impl Layout {
         let resize = self.resize.get_or_insert_with(|| Motion::zero(now));
         resize.go(now, extra / 232., 375. * ui.style.speed);
         let mut b = Bounds::new(show, e);
+        b.chip_h = chip_h;
         if !ui.picker.open {
             b.field_h = 44. + (rows - 1) as f32 * ROW;
         }
-        b.h += ((resize.at(now) * 232. + b.field_h - 44.).min(232.) * show * e).round();
+        b.h += ((resize.at(now) * 232. + b.field_h - 44. + chip_h).min(232.) * show * e).round();
         b.menu = ui.picker.open;
         if b.menu {
             b.family_count = ui
@@ -766,6 +772,8 @@ impl Layout {
                 },
             );
         }
+        let chip_alpha = a * ((e - 0.55) / 0.33).clamp(0., 1.);
+        widgets::attachment_chip(p, f, ui, &mut b, chip_alpha);
         self.draft(p, f, ui, b, a, e);
         b
     }

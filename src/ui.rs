@@ -54,6 +54,7 @@ pub enum Hit {
     Draft,
     Send,
     Details,
+    ClearAttachment,
     CopyCode(usize),
     Link(usize),
     Transcript,
@@ -69,6 +70,8 @@ pub struct Bounds {
     pub w: f32,
     pub h: f32,
     pub field_h: f32,
+    pub chip_h: f32,
+    pub chip_rect: Option<(f32, f32, f32, f32)>,
     pub menu: bool,
     pub family_count: usize,
     pub level_count: usize,
@@ -83,6 +86,8 @@ impl Bounds {
             w,
             h,
             field_h: 44.,
+            chip_h: 0.,
+            chip_rect: None,
             menu: false,
             family_count: 0,
             level_count: 0,
@@ -125,6 +130,14 @@ impl Bounds {
             }
             return Hit::Transcript;
         }
+        if let Some((cx, cy, cw, ch)) = self.chip_rect
+            && x >= cx
+            && x <= cx + cw
+            && y >= cy
+            && y <= cy + ch
+        {
+            return Hit::ClearAttachment;
+        }
         if let Some((cx, cy)) = self.details
             && (x - cx).abs() < 32.
             && (y - cy).abs() < 14.
@@ -136,7 +149,7 @@ impl Bounds {
             if (right - 34.).abs() <= 19. && (y - bottom + 22.).abs() <= 19. {
                 return Hit::Send;
             }
-            if y < bottom - self.field_h || y > bottom {
+            if y < bottom - self.field_h - self.chip_h || y > bottom {
                 return Hit::Transcript;
             }
         }
@@ -390,8 +403,30 @@ pub struct Chat {
     pub error: bool,
     pub scroll: isize,
 }
+#[derive(Default)]
+pub enum Attachment {
+    #[default]
+    None,
+    SkippedPrivate,
+    Failed,
+    Ready(crate::capture::Screenshot),
+}
+
+impl Attachment {
+    pub fn visible(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+    pub fn take_ready(&mut self) -> Option<crate::capture::Screenshot> {
+        match std::mem::take(self) {
+            Self::Ready(shot) => Some(shot),
+            _ => None,
+        }
+    }
+}
+
 pub struct Ui {
     pub picker: crate::models::Picker,
+    pub attachment: Attachment,
     pub auto_approve: bool,
     pub refreshing: bool,
     pub caret_on: bool,
@@ -420,6 +455,7 @@ impl Ui {
             chat: Chat::default(),
             history: Vec::new(),
             picker: Default::default(),
+            attachment: Attachment::None,
             auto_approve: false,
             refreshing: false,
             caret_on: true,
@@ -444,6 +480,7 @@ impl Ui {
         self.history.clear();
         self.draft = Draft::default();
         self.tool = false;
+        self.attachment = Attachment::None;
         self.refreshing = false;
         self.caret_on = true;
         self.copied_block = None;

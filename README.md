@@ -1,52 +1,68 @@
 # Handy
 
-Press **Super + I** for the Rust chat overlay. Press **Enter** to send and **Shift + Enter** for a line break. Click the arrow to send or the square to stop. Scroll through replies with the wheel or Page Up and Page Down. Details shows the full error when a turn fails.
+Press **Super + I** for the Rust chat overlay. Press **Enter** to send and **Shift + Enter** for a line break. Click the arrow to send or the square to stop. Scroll through replies with the wheel, touchpad, or Page Up and Page Down. Details shows the full error when a turn fails.
 
-**Click the model name or the orb, or press Ctrl + M**, to open the model picker between turns. Select a model, then a reasoning level. The picker runs `agy models` on demand. It uses the exact variant IDs AGY lists, so a fixed model has just one choice. Use Refresh after an account or model change. You can also navigate with the arrow keys, press Enter to apply or Escape to return. The choice is saved separately in `~/.local/state/handy/model.json`.
+**Click the model name or the orb, or press Ctrl + M**, to open the model picker between turns. Select a model, then a reasoning level. The picker runs `agy models` on demand using exact variant IDs. Refresh shows live progress (`Refreshing…`). Selections persist in `~/.local/state/handy/model.json`.
 
-## Session controls
+## Screen awareness
+
+When opened, Handy captures the screen **before** showing its overlay (using native `zwlr_screencopy_manager_v1`, with automatic `grim` fallback) and keeps the downscaled JPEG q80 image purely in memory — never written to disk. A removable thumbnail chip appears above the composer with the active window title.
+
+- Screenshots are **one-shot** per open and clear automatically after your first submitted message.
+- Click the chip (or press **Ctrl + Shift + X**, or **Backspace** on an empty draft) to drop it before sending.
+- Press **Ctrl + Shift + S** to recapture the screen or **Ctrl + Shift + R** for interactive region capture (`slurp`).
+- Active windows matching `ignore_windows` in `~/.config/handy/config.toml` (password managers, private/incognito browsing) are skipped automatically.
+- Image bytes are never counted toward Handy's local context rollover limits.
+
+## Configuration
+
+Optional `~/.config/handy/config.toml`:
+
+```toml
+auto_approve_default = false
+screen_capture = "auto" # "auto" | "window" | "manual"
+max_image_width = 1280
+ignore_windows = ["keepassxc", "1password", "bitwarden", "seahorse", "private browsing", "incognito"]
+```
+
+Diagnostic events (no prompts, replies, or screenshots) are written to a capped rotating log at `~/.local/state/handy/handy.log`.
+
+## Session controls & shortcuts
 
 | Input | Effect |
 | --- | --- |
-| Super + I or outside click | Toggle or hide the UI. A submitted request keeps running, including auto-approved tools. |
-| Esc | Close the model menu, otherwise stop the current local request and hide the UI. |
-| Ctrl + N | Stop the local request, discard Handy's in-memory context and start a clean conversation. |
+| Super + I or outside click | Toggle or hide the UI. Submitted work keeps running. |
+| Enter / Shift + Enter | Send (or retry on error) / insert a line break. |
+| Ctrl + C / Ctrl + Shift + C | Copy selection (or latest answer) / always copy latest answer. |
+| Ctrl + X / Ctrl + V | Cut / paste via `wl-copy` and `wl-paste`. |
+| Ctrl + Z / Ctrl + Shift + Z | Undo / redo in the draft input. |
+| Ctrl + Left/Right, Ctrl + Backspace/W/Delete | Word navigation and word deletion. |
+| Ctrl + Shift + S / Ctrl + Shift + R / Ctrl + Shift + X | Recapture screen / region capture / dismiss attached screenshot. |
+| Esc | Close the model menu, otherwise stop the current local request and hide. |
+| Ctrl + N | Stop the local request and start a clean conversation. |
 | Ctrl + Q or × | Quit both Handy and the local AGY client. |
-| ~/personal_apps/handy/toggle --quit | Quit even when hidden. |
+| `~/personal_apps/handy/toggle --with-screen` | Open with full-screen capture via Unix socket IPC. |
+| `~/personal_apps/handy/toggle --region` | Open with `slurp` region capture via Unix socket IPC. |
+| `~/personal_apps/handy/toggle --status` | Print live JSON status from the running instance. |
+| `~/personal_apps/handy/toggle --quit` | Quit even when hidden. |
 
-The first invocation starts a per-login Rust process. It stays alive until explicitly quit or the Wayland session ends. No tmux or login service is needed. Hiding destroys the Wayland surface and releases focus. Handy sleeps on file descriptors when hidden and can receive a reply. The next shortcut recreates the surface and shows the conversation. A stopped CLI cannot undo completed actions or guarantee that independently started tasks stop. AGY may retain its own history.
+Single-instance IPC runs over a private `0o600` Unix domain socket (`$XDG_RUNTIME_DIR/handy.sock`) guarded by `$XDG_RUNTIME_DIR/handy.lock` so stale sockets self-heal cleanly.
 
-## Long chats
+## Safe mode & auto-approval
 
-Starting with the eighth successful exchange, or after 24 KiB of user and assistant text, the model may include a short summary at the end of an answer to request a fresh conversation. Handy checks only completed replies for that signal. It also rotates after 32 successful exchanges or 96 KiB of combined text, whichever comes first. These are local limits on visible content, not measures of the provider's remaining context window.
-
-The new chat receives the summary alongside your next submitted prompt, without a separate background request. If no summary was produced at the limit, it gets bounded excerpts of the two most recent exchanges instead. The handoff can lose details. The last 12 earlier turns remain visible locally. Ctrl + N clears them and disables carryover for the fresh chat. Handy does not save the transcript on disk.
-
-## Responsiveness and context
-
-The app starts AGY on first launch and sends submitted prompts through stdin. One persistent [AGY stream](https://antigravity.google/docs/cli/headless/) receives multiple messages. The UI displays response deltas as they arrive, replaces them with the final response, and excludes internal reasoning. The waiting indicator shows elapsed seconds. Network, tools and model inference still take time. After a model change the next process gets the conversation ID from Handy, never another chat's most recent ID.
-
-[handy-chat.md](.agents/agents/handy-chat.md) is the [project-local agent definition](https://antigravity.google/docs/subagents/?app=cli). It directs AGY to answer conversation naturally, avoid unrequested workspace inspection and keep answers readable on a small panel. No automatic screenshot is attached.
-
-Handy calls ~/.local/bin/agy in ~/personal_apps/handy. Gemini Helium (Low) is the initial preset. Its effort is already in the variant. Handy does not pass --effort or modify global AGY settings.
-
-**Safe mode is enabled by default.** Click the **Safe mode** / **Auto-approve** badge in the header to toggle `--dangerously-skip-permissions` for the current session (restarts the AGY client while keeping Handy's conversation ID). When auto-approve is on, AGY can use tools, run commands and modify files without further approval. The prompt asks it to confirm sensitive actions, which is guidance rather than a permissions boundary. Retrying can repeat actions.
+**Safe mode is enabled by default.** Click the **Safe mode** / **Auto-approve** badge in the header between turns to toggle `--dangerously-skip-permissions` for the current session (restarts AGY while keeping Handy's conversation ID). You can change the startup default with `auto_approve_default` in `~/.config/handy/config.toml`.
 
 ## Build and verification
 
-The interface uses Rust, Wayland layer shell, Hyprland's focus-grab protocol, tiny-skia, Inter and libxkbcommon. Dismissal on outside click requires the compositor to advertise hyprland_focus_grab_manager_v1. Text uses font outlines with basic editing. No IME, clipboard integration or scaling beyond the current 1× display.
-
-From ~/personal_apps/handy, keep the .agents directory beside the project. Build and install with
-
 ```sh
-cargo test --release --locked
-cargo build --release --locked
+cargo fmt --check
+cargo clippy --offline --all-targets -- -D warnings
+cargo test --release --offline
+cargo build --release --offline
 install -m755 target/release/handy .toggle-new
 mv -f .toggle-new toggle
 ./toggle --bench
-./toggle --preview
+./toggle --preview "$(mktemp -d)"
 ```
 
-The benchmark measures local rendering and the pixel copy. The offline preview writes compact.png, composer.png, models.png, expanded.png and retry.png using sample choices and responses. Pass a directory after --preview to export frames. No AGY account is needed to render them. The installed shortcut runs ~/personal_apps/handy/toggle. Remove the Handy desktop assistant comment and binding from ~/.config/hypr/user.lua to uninstall the shortcut.
-
-Visual references include [Tide Island](https://github.com/enhaoswen/Tide-island) and [quickshell-dynamic-island](https://github.com/lunanoir21/quickshell-dynamic-island).
+The renderer uses Rust, Wayland layer shell, Hyprland focus-grab, `zwlr_screencopy_manager_v1`, `tiny-skia`, cached glyph alpha masks, Inter + JetBrains Mono (lazy-loaded), and `libxkbcommon`. Code blocks render in monospace with a clickable **Copy** button; `http(s)://` links open via `xdg-open` while `file://` URLs and raw HTML tags are stripped.

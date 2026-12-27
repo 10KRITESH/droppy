@@ -108,7 +108,6 @@ impl Config {
         self.ignore_windows.truncate(64);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_ignored_window(&self, class: &str, title: &str) -> bool {
         let class_l = class.to_ascii_lowercase();
         let title_l = title.to_ascii_lowercase();
