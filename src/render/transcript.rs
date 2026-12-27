@@ -1,0 +1,636 @@
+use super::{Damage, Rgb, fill, format_secs, label, label_kind, mix, paint, rect, round, wrap};
+use crate::{
+    font::{FaceKind, Font},
+    format::{DocBlock, SpanStyle, StyledSpan},
+    ui::{Bounds, HEIGHT, Hit, TOP, Ui, WIDTH},
+};
+use tiny_skia::{PathBuilder, Pixmap, PremultipliedColorU8};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Question,
+    Answer,
+    CodeBlock,
+    Waiting,
+    Error,
+    Details,
+}
+
+#[derive(Clone)]
+pub struct SpanPiece {
+    pub text: String,
+    pub style: SpanStyle,
+    pub url: Option<String>,
+    pub x: f32,
+    pub w: f32,
+}
+
+pub struct Block {
+    pub kind: Kind,
+    pub rows: Vec<Vec<SpanPiece>>,
+    pub raw_code: Option<String>,
+    pub width: f32,
+    pub top: f32,
+}
+
+impl Block {
+    pub fn height(&self) -> f32 {
+        match self.kind {
+            Kind::Question => self.rows.len() as f32 * 21. + 12.,
+            Kind::CodeBlock => self.rows.len() as f32 * 19. + 30.,
+            _ => self.rows.len() as f32 * 21.,
+        }
+    }
+    #[cfg(test)]
+    pub fn row_texts(&self) -> impl Iterator<Item = String> + '_ {
+        self.rows
+            .iter()
+            .map(|pieces| pieces.iter().map(|p| p.text.as_str()).collect())
+    }
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct CopyTarget {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub code: String,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct LinkTarget {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub url: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TranscriptKey {
+    revision: u64,
+    turn: u64,
+    scroll: isize,
+    bx: u32,
+    bh: u32,
+    field_h: u32,
+    alpha_q: u8,
+    waiting: bool,
+    details: bool,
+    hover_details: bool,
+    copied_idx: Option<usize>,
+    waiting_tick: (u64, i32),
+    surface: Rgb,
+    ink: Rgb,
+    blue: Rgb,
+}
+
+pub struct TranscriptCache {
+    key: TranscriptKey,
+    rect: Damage,
+    details: Option<(f32, f32)>,
+    copy_targets: Vec<CopyTarget>,
+    link_targets: Vec<LinkTarget>,
+    pixels: Vec<PremultipliedColorU8>,
+}
+
+fn plain_rows(f: &mut Font, text: &str, max_w: f32) -> (Vec<Vec<SpanPiece>>, f32) {
+    let (lines, width) = wrap(f, text, max_w);
+    let rows = lines
+        .into_iter()
+        .map(|s| {
+            vec![SpanPiece {
+                text: s,
+                style: SpanStyle::Normal,
+                url: None,
+                x: 0.,
+                w: 0.,
+            }]
+        })
+        .collect();
+    (rows, width)
+}
+
+fn code_rows(f: &mut Font, code: &str, max_w: f32) -> (Vec<Vec<SpanPiece>>, f32) {
+    let scale = 13.5 / f.em;
+    let mut rows = Vec::new();
+    let mut longest = 0_f32;
+    for line in code.split('\n') {
+        let mut row = String::new();
+        let mut used = 0_f32;
+        for ch in line.chars() {
+            let w = f.advance_kind(ch, FaceKind::Mono) * scale;
+            if used + w > max_w && !row.is_empty() {
+                longest = longest.max(used);
+                rows.push(vec![SpanPiece {
+                    text: std::mem::take(&mut row),
+                    style: SpanStyle::Code,
+                    url: None,
+                    x: 0.,
+                    w: used,
+                }]);
+                used = 0.;
+            }
+            used += w;
+            row.push(ch);
+        }
+        longest = longest.max(used);
+        rows.push(vec![SpanPiece {
+            text: row,
+            style: SpanStyle::Code,
+            url: None,
+            x: 0.,
+            w: used,
+        }]);
+    }
+    (rows, longest.ceil())
+}
+
+fn span_face(style: SpanStyle) -> (FaceKind, f32) {
+    match style {
+        SpanStyle::Bold => (FaceKind::Bold, 15.),
+        SpanStyle::Code => (FaceKind::Mono, 13.5),
+        SpanStyle::Normal | SpanStyle::Link => (FaceKind::Regular, 15.),
+    }
+}
+
+fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanPiece>>, f32) {
+    let mut rows: Vec<Vec<SpanPiece>> = Vec::new();
+    let mut current: Vec<SpanPiece> = Vec::new();
+    let mut x = 0_f32;
+    let mut longest = 0_f32;
+
+    let flush_row = |rows: &mut Vec<Vec<SpanPiece>>,
+                     current: &mut Vec<SpanPiece>,
+                     x: &mut f32,
+                     longest: &mut f32| {
+        if let Some(last) = current.last_mut() {
+            let trimmed = last.text.trim_end_matches(' ');
+            if trimmed.len() < last.text.len() {
+                last.text.truncate(trimmed.len());
+            }
+        }
+        let end_x = current.last().map_or(0., |p| p.x + p.w);
+        *longest = (*longest).max(end_x);
+        rows.push(std::mem::take(current));
+        *x = 0.;
+    };
+
+    for span in spans {
+        let (kind, size) = span_face(span.style);
+        let scale = size / f.em;
+        let pad = if span.style == SpanStyle::Code {
+            3.
+        } else {
+            0.
+        };
+        for (line_idx, para) in span.text.split('\n').enumerate() {
+            if line_idx > 0 {
+                flush_row(&mut rows, &mut current, &mut x, &mut longest);
+            }
+            for word in para.split_inclusive(' ') {
+                let word_w: f32 = word
+                    .chars()
+                    .map(|c| f.advance_kind(c, kind) * scale)
+                    .sum::<f32>()
+                    + if word.trim().is_empty() { 0. } else { pad * 2. };
+                if x + word_w > max_w && !current.is_empty() {
+                    flush_row(&mut rows, &mut current, &mut x, &mut longest);
+                }
+                let start_x = x + if span.style == SpanStyle::Code {
+                    pad
+                } else {
+                    0.
+                };
+                let mut piece_text = String::new();
+                let mut piece_w = 0_f32;
+                let mut cur_x = start_x;
+                for ch in word.chars() {
+                    let w = f.advance_kind(ch, kind) * scale;
+                    if cur_x + w > max_w && (!current.is_empty() || !piece_text.is_empty()) {
+                        if !piece_text.is_empty() {
+                            current.push(SpanPiece {
+                                text: std::mem::take(&mut piece_text),
+                                style: span.style,
+                                url: span.url.clone(),
+                                x: cur_x - piece_w,
+                                w: piece_w,
+                            });
+                        }
+                        flush_row(&mut rows, &mut current, &mut x, &mut longest);
+                        cur_x = if span.style == SpanStyle::Code {
+                            pad
+                        } else {
+                            0.
+                        };
+                        piece_w = 0.;
+                    }
+                    cur_x += w;
+                    piece_w += w;
+                    piece_text.push(ch);
+                }
+                if !piece_text.is_empty() {
+                    let px = cur_x - piece_w;
+                    let can_merge = current.last().is_some_and(|last| {
+                        last.style == span.style
+                            && last.url == span.url
+                            && span.style != SpanStyle::Code
+                    });
+                    if can_merge {
+                        let last = current.last_mut().expect("checked");
+                        last.text.push_str(&piece_text);
+                        last.w += piece_w;
+                    } else {
+                        current.push(SpanPiece {
+                            text: piece_text,
+                            style: span.style,
+                            url: span.url.clone(),
+                            x: px,
+                            w: piece_w,
+                        });
+                    }
+                    x = cur_x
+                        + if span.style == SpanStyle::Code {
+                            pad
+                        } else {
+                            0.
+                        };
+                }
+            }
+        }
+    }
+    if !current.is_empty() || rows.is_empty() {
+        flush_row(&mut rows, &mut current, &mut x, &mut longest);
+    }
+    (rows, longest.ceil())
+}
+
+pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, f32) {
+    let mut out = Vec::new();
+    let docs = crate::format::parse(text);
+    for doc in docs {
+        if !out.is_empty() {
+            top += 10.;
+        }
+        let block = match doc {
+            DocBlock::Prose(spans) => {
+                let (rows, width) = styled_rows(f, &spans, 456.);
+                Block {
+                    kind: Kind::Answer,
+                    rows,
+                    raw_code: None,
+                    width,
+                    top,
+                }
+            }
+            DocBlock::CodeBlock { code } => {
+                let (rows, width) = code_rows(f, &code, 434.);
+                Block {
+                    kind: Kind::CodeBlock,
+                    rows,
+                    raw_code: Some(code),
+                    width,
+                    top,
+                }
+            }
+        };
+        top += block.height();
+        out.push(block);
+    }
+    if out.is_empty() {
+        let (rows, width) = plain_rows(f, "", 456.);
+        let b = Block {
+            kind: Kind::Answer,
+            rows,
+            raw_code: None,
+            width,
+            top,
+        };
+        top += b.height();
+        out.push(b);
+    }
+    (out, top)
+}
+
+pub fn build_plain_block(f: &mut Font, kind: Kind, text: &str, top: f32) -> Block {
+    let max_w = if kind == Kind::Question { 360. } else { 456. };
+    let (rows, width) = plain_rows(f, text, max_w);
+    Block {
+        kind,
+        rows,
+        raw_code: None,
+        width,
+        top,
+    }
+}
+
+pub struct DrawContext<'a> {
+    pub history_groups: &'a [Vec<Block>],
+    pub blocks: &'a [Block],
+    pub total: f32,
+    pub latest: f32,
+    pub revision: u64,
+    pub seconds: u64,
+    pub phase: f32,
+    pub cache: &'a mut Option<TranscriptCache>,
+    pub copy_targets: &'a mut Vec<CopyTarget>,
+    pub link_targets: &'a mut Vec<LinkTarget>,
+}
+
+pub fn draw_grouped(
+    p: &mut Pixmap,
+    f: &mut Font,
+    ui: &Ui,
+    b: &mut Bounds,
+    a: f32,
+    ctx: DrawContext<'_>,
+) {
+    ctx.copy_targets.clear();
+    ctx.link_targets.clear();
+    if ctx.blocks.is_empty() || a <= 0. {
+        return;
+    }
+    let top = TOP + 61.;
+    let view = (b.h - b.field_h - 88.).min(ctx.total);
+    if view < 19. {
+        return;
+    }
+    let s = &ui.style;
+    let cache_key = TranscriptKey {
+        revision: ctx.revision,
+        turn: ui.turn,
+        scroll: ui.chat.scroll,
+        bx: b.x as u32,
+        bh: b.h as u32,
+        field_h: b.field_h as u32,
+        alpha_q: (a * 255.).round() as u8,
+        waiting: ui.chat.waiting,
+        details: ui.details,
+        hover_details: ui.hover == Hit::Details,
+        copied_idx: ui.copied_block,
+        waiting_tick: if ui.chat.waiting && ui.chat.answer.is_empty() {
+            (ctx.seconds, (ctx.phase * 120.).round() as i32)
+        } else {
+            (0, 0)
+        },
+        surface: s.surface,
+        ink: s.ink,
+        blue: s.blue,
+    };
+    let rx0 = (b.x as usize).saturating_add(8).min(WIDTH as usize);
+    let rx1 = ((b.x + b.w) as usize).saturating_sub(8).min(WIDTH as usize);
+    let ry0 = (top as usize).min(HEIGHT as usize);
+    let ry1 = ((top + view) as usize)
+        .saturating_add(2)
+        .min(HEIGHT as usize);
+    let clip_rect = Damage {
+        x: rx0 as u32,
+        y: ry0 as u32,
+        w: rx1.saturating_sub(rx0) as u32,
+        h: ry1.saturating_sub(ry0) as u32,
+    };
+    if let Some(c) = ctx.cache.as_ref()
+        && c.key == cache_key
+        && c.rect == clip_rect
+    {
+        b.details = c.details;
+        ctx.copy_targets.extend_from_slice(&c.copy_targets);
+        ctx.link_targets.extend_from_slice(&c.link_targets);
+        let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
+        let w = clip_rect.w as usize;
+        let x0 = clip_rect.x as usize;
+        for dy in 0..clip_rect.h as usize {
+            rows[clip_rect.y as usize + dy][x0..x0 + w]
+                .copy_from_slice(&c.pixels[dy * w..(dy + 1) * w]);
+        }
+        return;
+    }
+
+    let overflow = (ctx.total - view).max(0.);
+    let offset = (ctx.latest.min(overflow) + ui.chat.scroll as f32 * 21.).clamp(0., overflow);
+    let left = b.x + 23.;
+    let right = b.x + b.w - 22.;
+    let code_bg = paint(mix(s.surface, s.ink, 0.09), a);
+    let inline_bg = paint(mix(s.surface, s.ink, 0.14), a);
+    let link_ink = paint(s.blue, a);
+
+    for block in ctx.history_groups.iter().flatten().chain(ctx.blocks.iter()) {
+        let y = top + block.top - offset;
+        if y + block.height() < top || y > top + view {
+            continue;
+        }
+        let question = block.kind == Kind::Question;
+        if block.kind == Kind::CodeBlock {
+            let start = y.max(top);
+            let h = (y + block.height()).min(top + view) - start;
+            if h > 6. {
+                fill(
+                    p,
+                    &round(left - 6., start, right - left + 12., h, 10.),
+                    &code_bg,
+                );
+            }
+            if y >= top - 4. && y + 20. <= top + view {
+                let copy_idx = ctx.copy_targets.len();
+                let is_copied = ui.copied_block == Some(copy_idx);
+                let btn_label = if is_copied { "Copied" } else { "Copy" };
+                let bx = right - if is_copied { 48. } else { 36. };
+                label(
+                    p,
+                    f,
+                    btn_label,
+                    bx,
+                    y + 16.,
+                    12.,
+                    &paint(if is_copied { s.blue } else { s.ink }, a * 0.72),
+                );
+                if let Some(ref code) = block.raw_code {
+                    ctx.copy_targets.push(CopyTarget {
+                        x: bx - 6.,
+                        y: y + 2.,
+                        w: right - bx + 12.,
+                        h: 20.,
+                        code: code.clone(),
+                    });
+                }
+            }
+            let code_ink = paint(mix(s.surface, s.ink, 0.92), a);
+            let start_row = ((top - (y + 24.)) / 19.).floor().max(0.) as usize;
+            let visible_rows = ((view / 19.).ceil() as usize).saturating_add(2);
+            for (i, row) in block
+                .rows
+                .iter()
+                .enumerate()
+                .skip(start_row)
+                .take(visible_rows)
+            {
+                let base = y + 36. + i as f32 * 19.;
+                if base < top + 12. || base > top + view - 3. {
+                    continue;
+                }
+                if let Some(piece) = row.first() {
+                    label_kind(
+                        p,
+                        f,
+                        &piece.text,
+                        (left + 4., base),
+                        13.5,
+                        FaceKind::Mono,
+                        &code_ink,
+                    );
+                }
+            }
+            continue;
+        }
+
+        let x = if question {
+            right - 13. - block.width
+        } else {
+            left
+        };
+        if question {
+            let start = y.max(top);
+            let h = (y + block.height()).min(top + view) - start;
+            if h > 3. {
+                fill(
+                    p,
+                    &round(x - 13., start, block.width + 26., h, 16_f32.min(h / 2.)),
+                    &paint([15, 115, 231], a),
+                );
+            }
+        }
+        let tone = match block.kind {
+            Kind::Question => [255; 3],
+            Kind::Details | Kind::Waiting => mix(s.surface, s.ink, 0.72),
+            Kind::Error => [255, 183, 142],
+            Kind::Answer | Kind::CodeBlock => s.ink,
+        };
+        let ink = paint(tone, a);
+        let start = ((top - y) / 21.).floor().max(0.) as usize;
+        let visible_rows = ((view / 21.).ceil() as usize).saturating_add(2);
+        let mut sec_buf = [0u8; 21];
+        for (i, row) in block.rows.iter().enumerate().skip(start).take(visible_rows) {
+            let base = y + 16. + if question { 6. } else { 0. } + i as f32 * 21.;
+            if base < top + 12. || base > top + view - 3. {
+                continue;
+            }
+            for piece in row {
+                let px = x + piece.x;
+                match piece.style {
+                    SpanStyle::Normal => {
+                        label(p, f, &piece.text, px, base, 15., &ink);
+                    }
+                    SpanStyle::Bold => {
+                        label_kind(p, f, &piece.text, (px, base), 15., FaceKind::Bold, &ink);
+                    }
+                    SpanStyle::Code => {
+                        fill(
+                            p,
+                            &round(px - 2.5, base - 12., piece.w + 5., 16., 4.),
+                            &inline_bg,
+                        );
+                        label_kind(
+                            p,
+                            f,
+                            &piece.text,
+                            (px, base),
+                            13.5,
+                            FaceKind::Mono,
+                            &paint(mix(s.surface, s.ink, 0.94), a),
+                        );
+                    }
+                    SpanStyle::Link => {
+                        label(p, f, &piece.text, px, base, 15., &link_ink);
+                        rect(p, px, base + 2., piece.w, 1., &paint(s.blue, a * 0.5));
+                        if let Some(ref url) = piece.url {
+                            ctx.link_targets.push(LinkTarget {
+                                x: px,
+                                y: base - 13.,
+                                w: piece.w,
+                                h: 17.,
+                                url: url.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            if block.kind == Kind::Waiting {
+                label(
+                    p,
+                    f,
+                    format_secs(ctx.seconds, &mut sec_buf),
+                    right - 36.,
+                    base,
+                    13.,
+                    &paint(s.ink, a * 0.56),
+                );
+                for dot_i in 0..3 {
+                    if let Some(dot) = PathBuilder::from_circle(
+                        x + block.width + 10. + dot_i as f32 * 6.,
+                        base - 4.,
+                        1.7,
+                    ) {
+                        fill(
+                            p,
+                            &dot,
+                            &paint(
+                                s.blue,
+                                a * (0.60 + 0.39 * (ctx.phase - dot_i as f32 * 1.2).cos()),
+                            ),
+                        )
+                    }
+                }
+            }
+            if block.kind == Kind::Error {
+                let cx = right - 31.;
+                b.details = Some((cx, base - 5.));
+                label(
+                    p,
+                    f,
+                    if ui.details { "Hide" } else { "Details" },
+                    cx - 18.,
+                    base,
+                    13.5,
+                    &paint(
+                        s.blue,
+                        if ui.hover == Hit::Details {
+                            a
+                        } else {
+                            a * 0.85
+                        },
+                    ),
+                );
+            }
+        }
+    }
+    if overflow > 0. {
+        let h = (view * view / ctx.total).max(14.);
+        rect(
+            p,
+            right + 10.,
+            top + offset / overflow * (view - h),
+            2.,
+            h,
+            &paint(s.ink, a * 0.29),
+        );
+    }
+    let rows = p.pixels().as_chunks::<{ WIDTH as usize }>().0;
+    let rw = clip_rect.w as usize;
+    let rh = clip_rect.h as usize;
+    let rx = clip_rect.x as usize;
+    let mut pixels = Vec::with_capacity(rw * rh);
+    for dy in 0..rh {
+        pixels.extend_from_slice(&rows[clip_rect.y as usize + dy][rx..rx + rw]);
+    }
+    *ctx.cache = Some(TranscriptCache {
+        key: cache_key,
+        rect: clip_rect,
+        details: b.details,
+        copy_targets: ctx.copy_targets.clone(),
+        link_targets: ctx.link_targets.clone(),
+        pixels,
+    });
+}

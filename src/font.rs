@@ -7,6 +7,13 @@ const SCRATCH: u32 = 64;
 const SCRATCH_OX: i32 = 12;
 const SCRATCH_OY: i32 = 44;
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub enum FaceKind {
+    Regular,
+    Bold,
+    Mono,
+}
+
 pub fn load() -> Result<Vec<u8>> {
     [
         "/usr/share/fonts/inter/InterVariable.ttf",
@@ -31,6 +38,24 @@ fn bold_fallback_bytes() -> Option<&'static [u8]> {
             .find_map(|p| std::fs::read(p).ok())
         })
         .as_deref()
+}
+
+fn mono_face() -> Option<Face<'static>> {
+    static BYTES: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let bytes = BYTES
+        .get_or_init(|| {
+            [
+                "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+                "/usr/share/fonts/TTF/JetBrainsMonoNL-Regular.ttf",
+                "/usr/share/fonts/maple-mono-nf/MapleMono-NF-Regular.ttf",
+                "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+                "/usr/share/fonts/TTF/LiberationMono-Regular.ttf",
+            ]
+            .iter()
+            .find_map(|p| std::fs::read(p).ok())
+        })
+        .as_deref()?;
+    Face::parse(bytes, 0).ok()
 }
 
 fn symbol_fallback_face() -> Option<Face<'static>> {
@@ -67,17 +92,20 @@ impl OutlineBuilder for Outline {
         self.0.close()
     }
 }
+
 pub struct Glyph {
     pub path: Option<Path>,
     pub advance: f32,
 }
+
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct BitmapKey {
     ch: char,
     size_half: u16,
     sub_x: u8,
-    strong: bool,
+    kind: FaceKind,
 }
+
 pub struct GlyphBitmap {
     pub ox: i32,
     pub oy: i32,
@@ -86,18 +114,35 @@ pub struct GlyphBitmap {
     pub alpha: Box<[u8]>,
     pub advance: f32,
 }
+
 pub struct Font<'a> {
     face: Face<'a>,
     bold: Face<'a>,
+    mono: Option<Face<'static>>,
+    mono_loaded: bool,
+    mono_ascii_adv: Option<[f32; 128]>,
     fallback: Option<Face<'static>>,
     fallback_loaded: bool,
     cache: HashMap<char, Glyph>,
     heavy: HashMap<char, Glyph>,
+    mono_cache: HashMap<char, Glyph>,
     bitmaps: HashMap<BitmapKey, GlyphBitmap>,
     scratch: Pixmap,
     ascii_adv: [f32; 128],
+    bold_ascii_adv: [f32; 128],
     pub em: f32,
 }
+
+fn ascii_table(face: &Face<'_>, target_em: f32) -> [f32; 128] {
+    let scale = target_em / face.units_per_em() as f32;
+    std::array::from_fn(|b| {
+        let id = face
+            .glyph_index(b as u8 as char)
+            .unwrap_or(ttf_parser::GlyphId(0));
+        face.glyph_hor_advance(id).unwrap_or(0) as f32 * scale
+    })
+}
+
 impl<'a> Font<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self> {
         let face = Face::parse(data, 0).context("Invalid system font")?;
@@ -111,58 +156,97 @@ impl<'a> Font<'a> {
             bold = parsed;
         }
         let em = face.units_per_em() as f32;
-        let ascii_adv = std::array::from_fn(|b| {
-            let id = face
-                .glyph_index(b as u8 as char)
-                .unwrap_or(ttf_parser::GlyphId(0));
-            face.glyph_hor_advance(id).unwrap_or(0) as f32
-        });
+        let ascii_adv = ascii_table(&face, em);
+        let bold_ascii_adv = ascii_table(&bold, em);
         let scratch = Pixmap::new(SCRATCH, SCRATCH).context("Allocate glyph scratch")?;
         Ok(Self {
             bold,
+            mono: None,
+            mono_loaded: false,
+            mono_ascii_adv: None,
             fallback: None,
             fallback_loaded: false,
             heavy: HashMap::new(),
+            mono_cache: HashMap::new(),
             bitmaps: HashMap::new(),
             scratch,
             ascii_adv,
+            bold_ascii_adv,
             em,
             face,
             cache: HashMap::new(),
         })
     }
-    #[inline]
-    pub fn advance(&mut self, ch: char) -> f32 {
-        if ch.is_ascii() {
-            self.ascii_adv[ch as usize]
-        } else {
-            self.get(ch).advance
+
+    fn ensure_mono(&mut self) {
+        if !self.mono_loaded {
+            self.mono = mono_face();
+            self.mono_ascii_adv = self.mono.as_ref().map(|f| ascii_table(f, self.em));
+            self.mono_loaded = true;
         }
     }
-    pub fn get(&mut self, ch: char) -> &Glyph {
-        self.weight(ch, false)
+
+    #[inline]
+    pub fn advance(&mut self, ch: char) -> f32 {
+        self.advance_kind(ch, FaceKind::Regular)
     }
-    pub fn bitmap(&mut self, ch: char, size: f32, sub_x: u8, strong: bool) -> &GlyphBitmap {
+
+    #[inline]
+    pub fn advance_kind(&mut self, ch: char, kind: FaceKind) -> f32 {
+        if kind == FaceKind::Mono {
+            self.ensure_mono();
+            if ch.is_ascii()
+                && let Some(ref tbl) = self.mono_ascii_adv
+            {
+                return tbl[ch as usize];
+            }
+        } else if ch.is_ascii() {
+            return if kind == FaceKind::Bold {
+                self.bold_ascii_adv[ch as usize]
+            } else {
+                self.ascii_adv[ch as usize]
+            };
+        }
+        self.glyph_kind(ch, kind).advance
+    }
+
+    #[allow(dead_code)]
+    pub fn get(&mut self, ch: char) -> &Glyph {
+        self.glyph_kind(ch, FaceKind::Regular)
+    }
+
+    pub fn weight(&mut self, ch: char, strong: bool) -> &Glyph {
+        self.glyph_kind(
+            ch,
+            if strong {
+                FaceKind::Bold
+            } else {
+                FaceKind::Regular
+            },
+        )
+    }
+
+    pub fn bitmap(&mut self, ch: char, size: f32, sub_x: u8, kind: FaceKind) -> &GlyphBitmap {
         let size_half = (size.abs() * 2.).round().clamp(2., 96.) as u16;
         let key = BitmapKey {
             ch,
             size_half,
             sub_x: sub_x.min(3),
-            strong,
+            kind,
         };
         if !self.bitmaps.contains_key(&key) {
             let scale = (size_half as f32 * 0.5) / self.em;
             let (advance, has_path) = {
-                let g = self.weight(ch, strong);
+                let g = self.glyph_kind(ch, kind);
                 (g.advance, g.path.is_some())
             };
             let bm = if has_path && advance * scale <= (SCRATCH as f32 - SCRATCH_OX as f32 - 2.) {
-                let g = if strong {
-                    self.heavy.get(&ch)
-                } else {
-                    self.cache.get(&ch)
+                let cache = match kind {
+                    FaceKind::Regular => &self.cache,
+                    FaceKind::Bold => &self.heavy,
+                    FaceKind::Mono => &self.mono_cache,
                 };
-                if let Some(path) = g.and_then(|g| g.path.as_ref()) {
+                if let Some(path) = cache.get(&ch).and_then(|g| g.path.as_ref()) {
                     self.scratch
                         .pixels_mut()
                         .fill(PremultipliedColorU8::TRANSPARENT);
@@ -213,52 +297,40 @@ impl<'a> Font<'a> {
                             advance,
                         }
                     } else {
-                        GlyphBitmap {
-                            ox: 0,
-                            oy: 0,
-                            w: 0,
-                            h: 0,
-                            alpha: Box::new([]),
-                            advance,
-                        }
+                        empty_bitmap(advance)
                     }
                 } else {
-                    GlyphBitmap {
-                        ox: 0,
-                        oy: 0,
-                        w: 0,
-                        h: 0,
-                        alpha: Box::new([]),
-                        advance,
-                    }
+                    empty_bitmap(advance)
                 }
             } else {
-                GlyphBitmap {
-                    ox: 0,
-                    oy: 0,
-                    w: 0,
-                    h: 0,
-                    alpha: Box::new([]),
-                    advance,
-                }
+                empty_bitmap(advance)
             };
             self.bitmaps.insert(key, bm);
         }
         self.bitmaps.get(&key).expect("bitmap just inserted")
     }
-    pub fn weight(&mut self, ch: char, strong: bool) -> &Glyph {
+
+    pub fn glyph_kind(&mut self, ch: char, kind: FaceKind) -> &Glyph {
+        if kind == FaceKind::Mono {
+            self.ensure_mono();
+        }
         let em = self.em;
-        let (face, cache) = if strong {
-            (&self.bold, &mut self.heavy)
-        } else {
-            (&self.face, &mut self.cache)
+        let (primary, cache) = match kind {
+            FaceKind::Regular => (&self.face, &mut self.cache),
+            FaceKind::Bold => (&self.bold, &mut self.heavy),
+            FaceKind::Mono => (
+                self.mono.as_ref().unwrap_or(&self.face),
+                &mut self.mono_cache,
+            ),
         };
         match cache.entry(ch) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let primary_id = face.glyph_index(ch);
-                let (chosen, id, scale) = if let Some(id) = primary_id {
-                    (face, id, em / face.units_per_em() as f32)
+                let (chosen, id, scale) = if let Some(id) = primary.glyph_index(ch) {
+                    (primary, id, em / primary.units_per_em() as f32)
+                } else if kind != FaceKind::Regular && self.face.glyph_index(ch).is_some() {
+                    let id = self.face.glyph_index(ch).unwrap();
+                    (&self.face, id, em / self.face.units_per_em() as f32)
                 } else {
                     if !self.fallback_loaded {
                         self.fallback = symbol_fallback_face();
@@ -270,9 +342,9 @@ impl<'a> Font<'a> {
                         (fb, id, em / fb.units_per_em() as f32)
                     } else {
                         (
-                            face,
+                            primary,
                             ttf_parser::GlyphId(0),
-                            em / face.units_per_em() as f32,
+                            em / primary.units_per_em() as f32,
                         )
                     }
                 };
@@ -289,5 +361,16 @@ impl<'a> Font<'a> {
                 })
             }
         }
+    }
+}
+
+fn empty_bitmap(advance: f32) -> GlyphBitmap {
+    GlyphBitmap {
+        ox: 0,
+        oy: 0,
+        w: 0,
+        h: 0,
+        alpha: Box::new([]),
+        advance,
     }
 }

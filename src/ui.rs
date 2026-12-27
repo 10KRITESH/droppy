@@ -305,6 +305,8 @@ pub struct Ui {
     pub picker: crate::models::Picker,
     pub auto_approve: bool,
     pub refreshing: bool,
+    pub caret_on: bool,
+    pub copied_block: Option<usize>,
     pub tool: bool,
     pub carried: bool,
     pub started: Option<Instant>,
@@ -331,6 +333,8 @@ impl Ui {
             picker: Default::default(),
             auto_approve: false,
             refreshing: false,
+            caret_on: true,
+            copied_block: None,
             tool: false,
             carried: false,
             started: None,
@@ -352,6 +356,8 @@ impl Ui {
         self.draft = Draft::default();
         self.tool = false;
         self.refreshing = false;
+        self.caret_on = true;
+        self.copied_block = None;
         self.carried = false;
         self.started = None;
         self.details = false;
