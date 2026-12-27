@@ -156,6 +156,9 @@ fn ascii_table(face: &Face<'_>, target_em: f32) -> [f32; 128] {
 
 impl<'a> Font<'a> {
     pub fn new(data: &'a [u8]) -> Result<Self> {
+        // Resolve fontconfig fallbacks during setup, never on a key or draw event.
+        let _ = mono_face();
+        let _ = symbol_fallback_face();
         let face = Face::parse(data, 0).context("Invalid system font")?;
         let mut bold = face.clone();
         if bold
@@ -245,15 +248,25 @@ impl<'a> Font<'a> {
         };
         if !self.bitmaps.contains_key(&key) {
             if self.bitmaps.len() >= 2048 {
-                let mut left = 512;
-                self.bitmaps.retain(|_, _| {
-                    if left == 0 {
+                let mut left = 512usize;
+                self.bitmaps.retain(|k, _| {
+                    if left == 0 || k.ch.is_ascii() {
                         true
                     } else {
                         left -= 1;
                         false
                     }
                 });
+                if left > 0 {
+                    self.bitmaps.retain(|_, _| {
+                        if left == 0 {
+                            true
+                        } else {
+                            left -= 1;
+                            false
+                        }
+                    });
+                }
             }
             let scale = (size_half as f32 * 0.5) / self.em;
             let (advance, has_path) = {
@@ -344,15 +357,25 @@ impl<'a> Font<'a> {
             ),
         };
         if cache.len() >= 1024 && !cache.contains_key(&ch) {
-            let mut left = 256;
-            cache.retain(|_, _| {
-                if left == 0 {
+            let mut left = 256usize;
+            cache.retain(|k, _| {
+                if left == 0 || k.is_ascii() {
                     true
                 } else {
                     left -= 1;
                     false
                 }
             });
+            if left > 0 {
+                cache.retain(|_, _| {
+                    if left == 0 {
+                        true
+                    } else {
+                        left -= 1;
+                        false
+                    }
+                });
+            }
         }
         match cache.entry(ch) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),

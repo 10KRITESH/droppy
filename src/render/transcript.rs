@@ -1,4 +1,6 @@
-use super::{Damage, Rgb, fill, format_secs, label, label_kind, mix, paint, rect, round, wrap};
+use super::{
+    Damage, Rgb, fill, format_secs, label, label_kind, mix, paint, rect, round, wrap_bounded,
+};
 use crate::{
     font::{FaceKind, Font},
     format::{DocBlock, SpanStyle, StyledSpan},
@@ -29,6 +31,7 @@ pub struct SpanPiece {
 pub struct Block {
     pub kind: Kind,
     pub rows: Vec<Vec<SpanPiece>>,
+    code_lines: Vec<std::ops::Range<usize>>,
     pub raw_code: Option<Arc<str>>,
     pub width: f32,
     pub top: f32,
@@ -38,7 +41,7 @@ impl Block {
     pub fn height(&self) -> f32 {
         match self.kind {
             Kind::Question => self.rows.len() as f32 * 21. + 12.,
-            Kind::CodeBlock => self.rows.len() as f32 * 19. + 30.,
+            Kind::CodeBlock => self.code_lines.len() as f32 * 19. + 30.,
             _ => self.rows.len() as f32 * 21.,
         }
     }
@@ -99,8 +102,13 @@ pub struct TranscriptCache {
     pixels: Vec<PremultipliedColorU8>,
 }
 
-fn plain_rows(f: &mut Font, text: &str, max_w: f32) -> (Vec<Vec<SpanPiece>>, f32) {
-    let (lines, width) = wrap(f, text, max_w);
+fn plain_rows(
+    f: &mut Font,
+    text: &str,
+    max_w: f32,
+    max_rows: usize,
+) -> (Vec<Vec<SpanPiece>>, f32, bool) {
+    let (lines, width, truncated) = wrap_bounded(f, text, max_w, max_rows);
     let rows = lines
         .into_iter()
         .map(|s| {
@@ -113,42 +121,48 @@ fn plain_rows(f: &mut Font, text: &str, max_w: f32) -> (Vec<Vec<SpanPiece>>, f32
             }]
         })
         .collect();
-    (rows, width)
+    (rows, width, truncated)
 }
 
-fn code_rows(f: &mut Font, code: &str, max_w: f32) -> (Vec<Vec<SpanPiece>>, f32) {
+// Keep one shared code string. Only visible byte ranges need painting.
+fn code_rows(
+    f: &mut Font,
+    code: &str,
+    max_w: f32,
+    max_rows: usize,
+) -> (Vec<std::ops::Range<usize>>, bool) {
+    if max_rows == 0 {
+        return (Vec::new(), true);
+    }
     let scale = 13.5 / f.em;
     let mut rows = Vec::new();
-    let mut longest = 0_f32;
-    for line in code.split('\n') {
-        let mut row = String::new();
-        let mut used = 0_f32;
-        for ch in line.chars() {
-            let w = f.advance_kind(ch, FaceKind::Mono) * scale;
-            if used + w > max_w && !row.is_empty() {
-                longest = longest.max(used);
-                rows.push(vec![SpanPiece {
-                    text: std::mem::take(&mut row),
-                    style: SpanStyle::Code,
-                    url: None,
-                    x: 0.,
-                    w: used,
-                }]);
-                used = 0.;
+    let mut start = 0;
+    let mut used = 0.;
+    for (i, ch) in code.char_indices() {
+        if ch == '\n' {
+            rows.push(start..i);
+            if rows.len() >= max_rows {
+                return (rows, i + 1 < code.len());
             }
-            used += w;
-            row.push(ch);
+            start = i + 1;
+            used = 0.;
+            continue;
         }
-        longest = longest.max(used);
-        rows.push(vec![SpanPiece {
-            text: row,
-            style: SpanStyle::Code,
-            url: None,
-            x: 0.,
-            w: used,
-        }]);
+        let w = f.advance_kind(ch, FaceKind::Mono) * scale;
+        if used + w > max_w && start < i {
+            rows.push(start..i);
+            if rows.len() >= max_rows {
+                return (rows, true);
+            }
+            start = i;
+            used = 0.;
+        }
+        used += w;
     }
-    (rows, longest.ceil())
+    if start < code.len() || rows.is_empty() {
+        rows.push(start..code.len());
+    }
+    (rows, false)
 }
 
 fn span_face(style: SpanStyle) -> (FaceKind, f32) {
@@ -159,17 +173,25 @@ fn span_face(style: SpanStyle) -> (FaceKind, f32) {
     }
 }
 
-fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanPiece>>, f32) {
+fn styled_rows(
+    f: &mut Font,
+    spans: &[StyledSpan],
+    max_w: f32,
+    budget: usize,
+) -> (Vec<Vec<SpanPiece>>, f32, usize, bool) {
     let mut rows: Vec<Vec<SpanPiece>> = Vec::new();
     let mut current: Vec<SpanPiece> = Vec::new();
     let mut x = 0_f32;
     let mut longest = 0_f32;
+    let mut used_cost = 0usize;
+    let mut truncated = false;
 
     let flush_row = |f: &mut Font,
                      rows: &mut Vec<Vec<SpanPiece>>,
                      current: &mut Vec<SpanPiece>,
                      x: &mut f32,
-                     longest: &mut f32| {
+                     longest: &mut f32,
+                     used_cost: &mut usize| {
         if let Some(last) = current.last_mut() {
             let trimmed = last.text.trim_end_matches(' ');
             if trimmed.len() < last.text.len() {
@@ -181,11 +203,12 @@ fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanP
         }
         let end_x = current.last().map_or(0., |p| p.x + p.w);
         *longest = (*longest).max(end_x);
+        *used_cost += current.len().max(1);
         rows.push(std::mem::take(current));
         *x = 0.;
     };
 
-    for span in spans {
+    'outer: for span in spans {
         let (kind, size) = span_face(span.style);
         let scale = size / f.em;
         let pad = if span.style == SpanStyle::Code {
@@ -195,16 +218,40 @@ fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanP
         };
         for (line_idx, para) in span.text.split('\n').enumerate() {
             if line_idx > 0 {
-                flush_row(f, &mut rows, &mut current, &mut x, &mut longest);
+                flush_row(
+                    f,
+                    &mut rows,
+                    &mut current,
+                    &mut x,
+                    &mut longest,
+                    &mut used_cost,
+                );
+                if used_cost >= budget {
+                    truncated = true;
+                    break 'outer;
+                }
             }
             for word in para.split_inclusive(' ') {
-                let word_w: f32 = word
-                    .chars()
-                    .map(|c| f.advance_kind(c, kind) * scale)
-                    .sum::<f32>()
-                    + if word.trim().is_empty() { 0. } else { pad * 2. };
+                let mut word_w = if word.trim().is_empty() { 0. } else { pad * 2. };
+                for c in word.chars() {
+                    word_w += f.advance_kind(c, kind) * scale;
+                    if x + word_w > max_w {
+                        break;
+                    }
+                }
                 if x + word_w > max_w && !current.is_empty() {
-                    flush_row(f, &mut rows, &mut current, &mut x, &mut longest);
+                    flush_row(
+                        f,
+                        &mut rows,
+                        &mut current,
+                        &mut x,
+                        &mut longest,
+                        &mut used_cost,
+                    );
+                    if used_cost >= budget {
+                        truncated = true;
+                        break 'outer;
+                    }
                 }
                 let start_x = x + if span.style == SpanStyle::Code {
                     pad
@@ -226,7 +273,18 @@ fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanP
                                 w: piece_w,
                             });
                         }
-                        flush_row(f, &mut rows, &mut current, &mut x, &mut longest);
+                        flush_row(
+                            f,
+                            &mut rows,
+                            &mut current,
+                            &mut x,
+                            &mut longest,
+                            &mut used_cost,
+                        );
+                        if used_cost >= budget {
+                            truncated = true;
+                            break 'outer;
+                        }
                         cur_x = if span.style == SpanStyle::Code {
                             pad
                         } else {
@@ -268,49 +326,113 @@ fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanP
             }
         }
     }
-    if !current.is_empty() || rows.is_empty() {
-        flush_row(f, &mut rows, &mut current, &mut x, &mut longest);
+    if !truncated && (!current.is_empty() || rows.is_empty()) {
+        flush_row(
+            f,
+            &mut rows,
+            &mut current,
+            &mut x,
+            &mut longest,
+            &mut used_cost,
+        );
     }
-    (rows, longest.ceil())
+    (rows, longest.ceil(), used_cost, truncated)
+}
+
+// Bound work before Markdown parsing, including inputs made mostly of newlines.
+fn display_prefix(text: &str) -> &str {
+    let prefix = &text[..text.floor_char_boundary(text.len().min(64 * 1024))];
+    let end = prefix
+        .match_indices('\n')
+        .nth(1023)
+        .map_or(prefix.len(), |(i, _)| i);
+    &prefix[..end]
+}
+
+pub fn block_cost(block: &Block) -> usize {
+    block.rows.iter().map(|row| row.len().max(1)).sum::<usize>() + block.code_lines.len()
 }
 
 pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, f32) {
     let mut out = Vec::new();
-    let docs = crate::format::parse(text);
+    let prefix = display_prefix(text);
+    let mut truncated = prefix.len() != text.len();
+    let mut budget = 4096usize;
+    // A partial fence must never acquire a full-block Copy button.
+    let docs = if truncated {
+        let preview = build_plain_block(f, Kind::Answer, prefix, top);
+        top += preview.height();
+        out.push(preview);
+        Vec::new()
+    } else {
+        crate::format::parse(prefix)
+    };
     for doc in docs {
+        if budget == 0 {
+            truncated = true;
+            break;
+        }
         if !out.is_empty() {
             top += 10.;
         }
-        let block = match doc {
+        let (block, cost, cut) = match doc {
             DocBlock::Prose(spans) => {
-                let (rows, width) = styled_rows(f, &spans, 456.);
-                Block {
-                    kind: Kind::Answer,
-                    rows,
-                    raw_code: None,
-                    width,
-                    top,
-                }
+                let (rows, width, cost, cut) = styled_rows(f, &spans, 456., budget);
+                (
+                    Block {
+                        kind: Kind::Answer,
+                        rows,
+                        code_lines: Vec::new(),
+                        raw_code: None,
+                        width,
+                        top,
+                    },
+                    cost,
+                    cut,
+                )
             }
             DocBlock::CodeBlock { code } => {
-                let (rows, width) = code_rows(f, &code, 434.);
-                Block {
-                    kind: Kind::CodeBlock,
-                    rows,
-                    raw_code: Some(code),
-                    width,
-                    top,
-                }
+                let (lines, cut) = code_rows(f, &code, 434., budget);
+                let cost = lines.len();
+                (
+                    Block {
+                        kind: Kind::CodeBlock,
+                        rows: Vec::new(),
+                        code_lines: lines,
+                        raw_code: Some(code),
+                        width: 434.,
+                        top,
+                    },
+                    cost,
+                    cut,
+                )
             }
         };
+        budget = budget.saturating_sub(cost);
         top += block.height();
         out.push(block);
+        if cut {
+            truncated = true;
+            break;
+        }
+    }
+    if truncated {
+        top += 10.;
+        let note = build_plain_block(
+            f,
+            Kind::Details,
+            "Preview limited. Copy the latest reply for the full text.",
+            top,
+        );
+        top += note.height();
+        out.push(note);
     }
     if out.is_empty() {
-        let (rows, width) = plain_rows(f, "", 456.);
+        let (rows, width, _) = plain_rows(f, "", 456., 1);
         let b = Block {
             kind: Kind::Answer,
             rows,
+            code_lines: Vec::new(),
             raw_code: None,
             width,
             top,
@@ -323,10 +445,21 @@ pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, 
 
 pub fn build_plain_block(f: &mut Font, kind: Kind, text: &str, top: f32) -> Block {
     let max_w = if kind == Kind::Question { 360. } else { 456. };
-    let (rows, width) = plain_rows(f, text, max_w);
+    let (mut rows, width, truncated) = plain_rows(f, display_prefix(text), max_w, 2048);
+    if truncated && let Some(last) = rows.last_mut() {
+        last.clear();
+        last.push(SpanPiece {
+            text: "… (preview limited)".into(),
+            style: SpanStyle::Normal,
+            url: None,
+            x: 0.,
+            w: 0.,
+        });
+    }
     Block {
         kind,
         rows,
+        code_lines: Vec::new(),
         raw_code: None,
         width,
         top,
@@ -346,16 +479,41 @@ pub struct DrawContext<'a> {
     pub link_targets: &'a mut Vec<LinkTarget>,
 }
 
+fn restore_cached(
+    p: &mut Pixmap,
+    b: &mut Bounds,
+    ctx: &mut DrawContext<'_>,
+    cache_key: TranscriptKey,
+    clip_rect: Damage,
+) -> bool {
+    if let Some(c) = ctx.cache.as_ref()
+        && c.key == cache_key
+        && c.rect == clip_rect
+    {
+        b.details = c.details;
+        ctx.copy_targets.extend_from_slice(&c.copy_targets);
+        ctx.link_targets.extend_from_slice(&c.link_targets);
+        let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
+        let w = clip_rect.w as usize;
+        let x0 = clip_rect.x as usize;
+        for dy in 0..clip_rect.h as usize {
+            rows[clip_rect.y as usize + dy][x0..x0 + w]
+                .copy_from_slice(&c.pixels[dy * w..(dy + 1) * w]);
+        }
+        return true;
+    }
+
+    false
+}
+
 pub fn draw_grouped(
     p: &mut Pixmap,
     f: &mut Font,
     ui: &Ui,
     b: &mut Bounds,
     a: f32,
-    ctx: DrawContext<'_>,
+    mut ctx: DrawContext<'_>,
 ) {
-    ctx.copy_targets.clear();
-    ctx.link_targets.clear();
     if ctx.blocks.is_empty() || a <= 0. {
         return;
     }
@@ -407,20 +565,7 @@ pub fn draw_grouped(
         w: rx1.saturating_sub(rx0) as u32,
         h: ry1.saturating_sub(ry0) as u32,
     };
-    if let Some(c) = ctx.cache.as_ref()
-        && c.key == cache_key
-        && c.rect == clip_rect
-    {
-        b.details = c.details;
-        ctx.copy_targets.extend_from_slice(&c.copy_targets);
-        ctx.link_targets.extend_from_slice(&c.link_targets);
-        let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
-        let w = clip_rect.w as usize;
-        let x0 = clip_rect.x as usize;
-        for dy in 0..clip_rect.h as usize {
-            rows[clip_rect.y as usize + dy][x0..x0 + w]
-                .copy_from_slice(&c.pixels[dy * w..(dy + 1) * w]);
-        }
+    if restore_cached(p, b, &mut ctx, cache_key, clip_rect) {
         return;
     }
 
@@ -490,8 +635,8 @@ pub fn draw_grouped(
             let code_ink = paint(mix(s.surface, s.ink, 0.92), a);
             let start_row = ((top - (y + 24.)) / 19.).floor().max(0.) as usize;
             let visible_rows = ((view / 19.).ceil() as usize).saturating_add(2);
-            for (i, row) in block
-                .rows
+            for (i, range) in block
+                .code_lines
                 .iter()
                 .enumerate()
                 .skip(start_row)
@@ -501,11 +646,11 @@ pub fn draw_grouped(
                 if base < top + 12. || base > top + view - 3. {
                     continue;
                 }
-                if let Some(piece) = row.first() {
+                if let Some(code) = &block.raw_code {
                     label_kind(
                         p,
                         f,
-                        &piece.text,
+                        &code[range.clone()],
                         (left + 4., base),
                         13.5,
                         FaceKind::Mono,
@@ -684,4 +829,21 @@ pub fn draw_grouped(
         link_targets: ctx.link_targets.clone(),
         pixels,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pathological_blank_lines_stay_bounded() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let fenced = format!("```\n{}end\n```", "\n".repeat(100_000));
+        let (blocks, _) = build_doc_blocks(&mut f, &fenced, 0.);
+        let total_cost: usize = blocks.iter().map(block_cost).sum();
+        assert!(total_cost <= 2048);
+        assert!(blocks.iter().all(|b| b.raw_code.is_none()));
+        let plain = build_plain_block(&mut f, Kind::Details, &"a".repeat(80_000), 0.);
+        assert!(plain.rows.len() <= 2048);
+    }
 }

@@ -5,9 +5,9 @@ use rustix::{fs::OFlags, process::getuid};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, TryLockError},
-    io::{BufRead, BufReader, Read, Write},
+    io::{Read, Write},
     os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -31,6 +31,7 @@ pub enum Command {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Reply {
     Ok,
+    Busy,
     Running {
         visible: bool,
         waiting: bool,
@@ -46,7 +47,8 @@ pub enum OpenOutcome {
 }
 
 pub struct Server {
-    _lock: File,
+    lock: File,
+    socket_id: (u64, u64),
     sock_path: PathBuf,
     pub listener: UnixListener,
     pending: Vec<Client>,
@@ -54,7 +56,14 @@ pub struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.sock_path);
+        if let Ok(meta) = fs::symlink_metadata(&self.sock_path)
+            && meta.file_type().is_socket()
+            && (meta.dev(), meta.ino()) == self.socket_id
+        {
+            let _ = fs::remove_file(&self.sock_path);
+        }
+        // A concurrently forked helper may briefly share the open file description.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -82,18 +91,30 @@ pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
     if !meta.is_file() || meta.uid() != getuid().as_raw() {
         bail!("Unsafe lockfile ownership or type");
     }
+    let _ = rustix::fs::fchmod(&lock, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR);
     match lock.try_lock() {
         Ok(()) => {
             if matches!(cmd, Command::Quit | Command::Status) {
                 return Ok(OpenOutcome::NotRunning);
             }
             // Clear any stale socket left behind by an earlier crash.
-            let _ = fs::remove_file(&sock_path);
+            match fs::symlink_metadata(&sock_path) {
+                Ok(meta) if meta.file_type().is_socket() && meta.uid() == getuid().as_raw() => {
+                    fs::remove_file(&sock_path)?
+                }
+                Ok(_) => bail!("Refusing to replace unrelated dropy.sock"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
             let listener = UnixListener::bind(&sock_path).context("Bind dropy.sock")?;
             fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
             listener.set_nonblocking(true)?;
             Ok(OpenOutcome::Owner(Server {
-                _lock: lock,
+                lock,
+                socket_id: {
+                    let meta = fs::symlink_metadata(&sock_path)?;
+                    (meta.dev(), meta.ino())
+                },
                 sock_path,
                 listener,
                 pending: Vec::new(),
@@ -108,33 +129,51 @@ pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
 }
 
 fn send_client(sock_path: &Path, cmd: Command) -> Result<Reply> {
-    let until = Instant::now() + Duration::from_millis(150);
+    use rustix::io::Errno;
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let deadline = Instant::now() + CLIENT_TIMEOUT;
+    let address = SocketAddrUnix::new(sock_path)?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .context("Dropy IPC deadline exceeded")
+    };
     let mut stream = loop {
-        match UnixStream::connect(sock_path) {
-            Ok(stream) => break stream,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                ) && Instant::now() < until =>
-            {
-                std::thread::sleep(Duration::from_millis(4))
+        remaining()?;
+        let fd = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?;
+        match net::connect(&fd, &address) {
+            Ok(()) => break UnixStream::from(fd),
+            Err(Errno::NOENT | Errno::CONNREFUSED | Errno::AGAIN | Errno::INTR) => {
+                std::thread::sleep(Duration::from_millis(4).min(remaining()?))
             }
             Err(e) => return Err(e).context("Connect to running Dropy"),
         }
     };
-    stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-    stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
+    stream.set_nonblocking(false)?;
     let mut buf = serde_json::to_vec(&cmd)?;
     buf.push(b'\n');
+    stream.set_write_timeout(Some(remaining()?))?;
     stream.write_all(&buf)?;
-    stream.flush()?;
-    let mut line = String::new();
-    BufReader::new(stream.take(MAX_MSG_BYTES)).read_line(&mut line)?;
-    if line.is_empty() {
-        bail!("Empty IPC reply");
+    let mut line = Vec::new();
+    let mut chunk = [0; MAX_MSG_BYTES as usize];
+    loop {
+        stream.set_read_timeout(Some(remaining()?))?;
+        let n = stream.read(&mut chunk)?;
+        if n == 0 || line.len() + n > chunk.len() {
+            bail!("Incomplete or oversized IPC reply");
+        }
+        line.extend_from_slice(&chunk[..n]);
+        if line.contains(&b'\n') {
+            break;
+        }
     }
-    serde_json::from_str::<Reply>(&line).context("Decode Dropy IPC reply")
+    serde_json::from_slice::<Reply>(&line).context("Decode Dropy IPC reply")
 }
 
 struct Client {
@@ -208,12 +247,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unrelated_socket_paths_survive_startup_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("dropy.sock");
+        fs::write(&path, b"keep").unwrap();
+        assert!(open(dir.path(), Command::Toggle).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        fs::remove_file(&path).unwrap();
+        let owner = open(dir.path(), Command::Toggle).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        drop(owner);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    }
+    #[test]
     fn socket_round_trip_status_and_quit() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_owned();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         // Stale socket should self-heal when lock is free.
-        fs::write(dir.join("dropy.sock"), b"stale").unwrap();
+        drop(UnixListener::bind(dir.join("dropy.sock")).unwrap());
         let OpenOutcome::Owner(mut server) = open(&dir, Command::Toggle).unwrap() else {
             panic!("expected owner");
         };

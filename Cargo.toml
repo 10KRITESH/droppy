@@ -27,7 +27,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
-rustix = { version = "1", features = ["fs","event","process"] }
+rustix = { version = "1", features = ["fs","event","process","net"] }
 
 [profile.release]
 strip = true

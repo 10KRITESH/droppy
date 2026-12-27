@@ -14,6 +14,8 @@ impl State {
             .saturating_add(delta)
             .clamp(self.layout.min_scroll, self.layout.max_scroll);
         if c.scroll != next {
+            self.pressed_link = None;
+            self.app.ui.hovered_url = None;
             c.scroll = next;
             self.app.dirty = true
         }
@@ -43,19 +45,9 @@ impl State {
             return;
         }
         if ctrl && matches!(sym, k::KEY_n | k::KEY_N) {
-            let style = Style::load();
-            self.app.ui.reset_chat(style);
-            self.app.paste = None;
+            self.app.reset_chat(Style::load());
             self.layout = Layout::default();
-            self.app.conversation = None;
-            self.app.context = Default::default();
-            self.app.stream.clear();
-            self.app.stream_changed = false;
-            self.app.stream_dirty = false;
-            self.app.stop_job_async();
-            self.app.discovery = None;
-            self.app.copied_at = None;
-            self.app.warmed = false;
+            self.pressed_link = None;
             self.repeat = None;
             return;
         }
@@ -97,10 +89,9 @@ impl State {
             || (active(xkb::MOD_NAME_LOGO) && matches!(sym, k::KEY_i | k::KEY_I))
         {
             if sym == k::KEY_Escape && self.app.ui.chat.waiting {
-                self.app.stop_job_async();
-                self.app.ui.answered("Stopped by you.".into(), true);
+                self.app.cancel_turn();
             }
-            self.app.ui.close(now);
+            self.dismiss(now);
         } else if ctrl {
             match sym {
                 k::KEY_a | k::KEY_A => {
@@ -108,16 +99,30 @@ impl State {
                     d.cursor = d.text.len();
                 }
                 k::KEY_c | k::KEY_C if shift => {
-                    if !self.app.ui.chat.answer.is_empty() && !self.app.ui.chat.error {
-                        CopyJob::start(&mut self.app.copy, &self.app.ui.chat.answer, Action::Copy);
+                    if !self.app.ui.chat.answer.is_empty()
+                        && !self.app.ui.chat.error
+                        && let Err(msg) = CopyJob::start(
+                            &mut self.app.copy,
+                            &self.app.ui.chat.answer,
+                            Action::Copy,
+                        )
+                    {
+                        self.app.ui.notify(msg);
                     }
                 }
                 k::KEY_c | k::KEY_C => {
                     let sel = d.selected();
-                    if !sel.is_empty() {
-                        CopyJob::start(&mut self.app.copy, sel, Action::Copy);
+                    let target = if !sel.is_empty() {
+                        Some(sel)
                     } else if !self.app.ui.chat.answer.is_empty() && !self.app.ui.chat.error {
-                        CopyJob::start(&mut self.app.copy, &self.app.ui.chat.answer, Action::Copy);
+                        Some(self.app.ui.chat.answer.as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(text) = target
+                        && let Err(msg) = CopyJob::start(&mut self.app.copy, text, Action::Copy)
+                    {
+                        self.app.ui.notify(msg);
                     }
                 }
                 k::KEY_s | k::KEY_S if shift => {
@@ -131,17 +136,26 @@ impl State {
                 }
                 k::KEY_x | k::KEY_X => {
                     let sel = d.selected();
-                    if !sel.is_empty() {
-                        CopyJob::start(
+                    if !sel.is_empty()
+                        && let Err(msg) = CopyJob::start(
                             &mut self.app.copy,
                             sel,
                             Action::Cut(d.text.clone(), d.range()),
-                        );
+                        )
+                    {
+                        self.app.ui.notify(msg);
                     }
                 }
                 k::KEY_v | k::KEY_V => {
-                    if self.app.paste.is_none() && self.app.copy.is_none() {
-                        self.app.paste = PasteJob::start(d);
+                    if self.app.paste.is_some() {
+                        self.app.ui.notify("Paste already in progress");
+                    } else if self.app.copy.is_some() {
+                        self.app.ui.notify("Wait for copy to finish");
+                    } else {
+                        match PasteJob::start(d) {
+                            Ok(job) => self.app.paste = Some(job),
+                            Err(msg) => self.app.ui.notify(msg),
+                        }
                     }
                 }
                 k::KEY_z | k::KEY_Z if shift => {
@@ -160,9 +174,6 @@ impl State {
             match sym {
                 k::KEY_Return | k::KEY_KP_Enter if shift => self.app.ui.insert(now, "\n"),
                 k::KEY_Return | k::KEY_KP_Enter => {
-                    if self.app.ui.retry() {
-                        self.app.ui.draft.insert(&self.app.ui.chat.question);
-                    }
                     self.app.submit(now);
                 }
                 k::KEY_Page_Up => self.scroll(-7),
@@ -171,7 +182,7 @@ impl State {
                 k::KEY_Right => d.step(true, shift),
                 k::KEY_Up | k::KEY_Down => d.move_to(
                     self.layout
-                        .vertical(d.cursor, if sym == k::KEY_Up { -1. } else { 1. }),
+                        .vertical(d, if sym == k::KEY_Up { -1. } else { 1. }),
                     shift,
                 ),
                 k::KEY_Home => d.move_to(0, shift),
@@ -203,13 +214,24 @@ impl State {
                 }
             }
         }
-        self.bounds.hit(x, y)
+        let hit = self.bounds.hit(x, y);
+        if hit == Hit::AutoApprove
+            && (!self.app.ui.approval_available() || self.app.ui.moving(Instant::now()))
+        {
+            return Hit::None;
+        }
+        hit
     }
     pub(super) fn motion(&mut self, x: f64, y: f64) {
         self.pointer = (x as f32, y as f32);
         let hit = self.hit_at(x as f32, y as f32);
-        if self.app.ui.hover != hit {
+        let next_url = match hit {
+            Hit::Link(idx) => self.layout.link_targets.get(idx).map(|t| t.url.clone()),
+            _ => None,
+        };
+        if self.app.ui.hover != hit || self.app.ui.hovered_url != next_url {
             self.app.ui.hover = hit;
+            self.app.ui.hovered_url = next_url;
             self.app.dirty = true;
             if let (Some(cursor), Some(serial)) = (&self.devices.cursor, self.devices.serial) {
                 cursor.set_shape(
@@ -235,7 +257,9 @@ impl State {
             }
         }
         if self.app.ui.pressed == Hit::Draft {
-            let at = self.layout.nearest(self.pointer.0, self.pointer.1);
+            let at = self
+                .layout
+                .nearest(&self.app.ui.draft, self.pointer.0, self.pointer.1);
             if self.app.ui.draft.cursor != at {
                 self.app.ui.draft.move_to(at, true);
                 self.app.dirty = true;
@@ -248,12 +272,22 @@ impl State {
         self.app.ui.caret_on = true;
         self.caret_timer = now;
         if down {
+            self.pressed_link = match hit {
+                Hit::Link(idx) => self
+                    .layout
+                    .link_targets
+                    .get(idx)
+                    .map(|t| (t.url.clone(), self.app.ui.revision)),
+                _ => None,
+            };
             self.app.ui.pressed = hit;
             if hit == Hit::Draft {
                 if !self.app.ui.expanded() {
                     self.app.ui.set_expanded(now, true);
                 }
-                let pos = self.layout.nearest(self.pointer.0, self.pointer.1);
+                let pos = self
+                    .layout
+                    .nearest(&self.app.ui.draft, self.pointer.0, self.pointer.1);
                 self.app.ui.draft.move_to(pos, false)
             }
         } else {
@@ -264,30 +298,35 @@ impl State {
                         self.app.ui.set_expanded(now, !self.app.ui.expanded());
                     }
                     Hit::AutoApprove if !self.app.ui.chat.waiting => {
-                        self.app.ui.auto_approve = !self.app.ui.auto_approve;
+                        self.app.set_approval(!self.app.ui.auto_approve);
                         crate::log::line(if self.app.ui.auto_approve {
                             "approval: automatic"
                         } else {
                             "approval: safe"
                         });
-                        self.app.stop_job_async();
-                        self.app.warmed = false;
                     }
                     Hit::ClearAttachment => {
                         self.app.ui.attachment = Attachment::None;
                     }
                     Hit::CopyCode(idx) => {
-                        if let Some(target) = self.layout.copy_targets.get(idx) {
-                            CopyJob::start(
+                        if let Some(target) = self.layout.copy_targets.get(idx)
+                            && let Err(msg) = CopyJob::start(
                                 &mut self.app.copy,
                                 &target.code,
                                 Action::Code(idx, target.code.clone()),
-                            );
+                            )
+                        {
+                            self.app.ui.notify(msg);
                         }
                     }
                     Hit::Link(idx) => {
-                        if let Some(target) = self.layout.link_targets.get(idx) {
-                            crate::clipboard::open_url(&target.url);
+                        if let Some(target) = self.layout.link_targets.get(idx)
+                            && self.pressed_link.as_ref().is_some_and(|(url, rev)| {
+                                *url == target.url && *rev == self.app.ui.revision
+                            })
+                            && let Err(msg) = self.app.opener.open(&target.url)
+                        {
+                            self.app.ui.notify(msg);
                         }
                     }
                     Hit::Model => {
@@ -313,18 +352,15 @@ impl State {
                     Hit::Close => self.done = true,
                     Hit::Details => self.app.ui.toggle_details(),
                     Hit::Send if self.app.ui.chat.waiting => {
-                        self.app.stop_job_async();
-                        self.app.ui.answered("Stopped by you.".into(), true);
+                        self.app.cancel_turn();
                     }
                     Hit::Send => {
-                        if self.app.ui.retry() {
-                            self.app.ui.draft.insert(&self.app.ui.chat.question);
-                        }
                         self.app.submit(now);
                     }
                     _ => {}
                 }
             }
+            self.pressed_link = None;
             self.app.ui.pressed = Hit::None;
         }
         self.app.dirty = true;

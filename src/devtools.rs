@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
+    let out_dir = dir.context("--preview requires an output directory")?;
+    std::fs::create_dir_all(out_dir)?;
     let data = font::load()?;
     let mut face = font::Font::new(&data)?;
     let mut p = Pixmap::new(WIDTH, HEIGHT).context("Allocate preview canvas")?;
@@ -12,10 +14,6 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     let mut style = Style::load();
     style.speed = 1.;
     let mut ui = Ui::new(style, start);
-    let out_dir = dir.unwrap_or_else(|| std::path::Path::new("."));
-    if let Some(dir) = dir {
-        std::fs::create_dir_all(dir)?
-    }
     // Sample variants for an offline preview. Live lists come only from AGY.
     ui.picker.groups = models::parse(
         "gemini-helium-low  Gemini Helium (Low)\ngemini-helium-medium  Gemini Helium (Medium)\ngemini-helium-high  Gemini Helium (High)\ngemini-flash-low  Gemini Flash (Low)\nclaude-sonnet  Claude Sonnet\nclaude-opus  Claude Opus",
@@ -45,9 +43,6 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
             _ => {}
         }
         layout.draw(&mut p, &mut face, &ui, now);
-        if dir.is_none() && !matches!(i, 28 | 53 | 83 | 129) {
-            continue;
-        }
         // Neutral wallpaper sample for the preview only.
         for (n, pixel) in p.pixels_mut().iter_mut().enumerate() {
             let x = (n % WIDTH as usize) as f32 / WIDTH as f32;
@@ -77,8 +72,8 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
         if i == 129 {
             p.save_png(out_dir.join("expanded.png"))?
         }
-        if let Some(dir) = dir {
-            p.save_png(dir.join(format!("frame{i}.png")))?
+        if std::env::var_os("DROPY_PREVIEW_FRAMES").is_some_and(|v| v == "1") {
+            p.save_png(out_dir.join(format!("frame{i}.png")))?
         }
     }
     let now = start + Duration::from_secs(6);
@@ -229,4 +224,12 @@ pub fn benchmark() -> Result<()> {
         stream_samples[50], stream_samples[95]
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn preview_requires_explicit_directory() {
+        assert!(super::preview(None).is_err());
+    }
 }

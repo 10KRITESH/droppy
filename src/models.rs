@@ -28,6 +28,22 @@ impl Default for Choice {
     }
 }
 impl Choice {
+    fn valid(&self) -> bool {
+        validate_id(&self.id)
+            && !self.family.trim().is_empty()
+            && self.family.len() <= 128
+            && self.effort.len() <= 64
+            && !self
+                .family
+                .chars()
+                .chain(self.effort.chars())
+                .any(char::is_control)
+    }
+    pub fn persist(self) -> std::io::Result<crate::worker::Worker<bool>> {
+        crate::worker::Worker::spawn("dropy-model-save", move || {
+            location().is_some_and(|path| save(&path, &self).is_ok())
+        })
+    }
     pub fn title(&self) -> &str {
         self.family.strip_prefix("Gemini ").unwrap_or(&self.family)
     }
@@ -62,8 +78,16 @@ use storage::{location, save, saved};
 pub type Catalog = Vec<Vec<Choice>>;
 pub fn parse(text: &str) -> Catalog {
     let mut groups: Catalog = vec![];
+    let mut ids = std::collections::HashSet::new();
+    let mut families = std::collections::HashMap::new();
     let levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
     for line in text.lines() {
+        if ids.len() >= 1024 {
+            break;
+        }
+        if line.len() > 512 {
+            continue;
+        }
         let mut trimmed = line.trim();
         for prefix in ["* ", "• ", "- ", "> "] {
             if let Some(rest) = trimmed.strip_prefix(prefix) {
@@ -115,13 +139,14 @@ pub fn parse(text: &str) -> Catalog {
             family,
             effort,
         };
-        if let Some(group) = groups.iter_mut().find(|g| g[0].family == item.family) {
-            if !group.iter().any(|v| v.id == id) {
-                group.push(item)
-            }
-        } else {
-            groups.push(vec![item])
+        if !item.valid() || !ids.insert(id) {
+            continue;
         }
+        let idx = *families.entry(item.family.clone()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[idx].push(item);
     }
     for g in &mut groups {
         g.sort_by_key(|c| {
@@ -134,6 +159,7 @@ pub fn parse(text: &str) -> Catalog {
 }
 pub struct Discovery {
     child: Option<Child>,
+    exit_status: Option<std::process::ExitStatus>,
     pub out: Option<ChildStdout>,
     pub err: Option<ChildStderr>,
     data: Vec<u8>,
@@ -163,6 +189,7 @@ impl Discovery {
         }
         Ok(Self {
             child: Some(child),
+            exit_status: None,
             out,
             err,
             data: Vec::new(),
@@ -176,23 +203,24 @@ impl Discovery {
         if self.start.elapsed() > Duration::from_secs(20) {
             bail!("Model lookup timed out")
         }
-        let Some(child) = self.child.as_mut() else {
-            return Ok(None);
-        };
-        let Some(status) = child.try_wait()? else {
-            return Ok(None);
-        };
-        self.child = None;
-        // The child has exited. Drain all remaining buffered output, with a hard cap.
-        if let Some(out) = self.out.take() {
-            use std::io::Read;
-            let remaining = MAX_CATALOG_BYTES + 1 - self.data.len();
-            out.take(remaining as u64).read_to_end(&mut self.data)?;
+        if self.exit_status.is_none() {
+            let Some(child) = self.child.as_mut() else {
+                return Ok(None);
+            };
+            let Some(status) = child.try_wait()? else {
+                return Ok(None);
+            };
+            // Clear immediately after reaping so Drop/timeout never signals a reused PID.
+            self.child = None;
+            self.exit_status = Some(status);
         }
+        if self.out.is_some() {
+            return Ok(None);
+        }
+        let status = self.exit_status.expect("set above");
         if self.data.len() > MAX_CATALOG_BYTES {
             bail!("Model catalog too large");
         }
-        crate::agy::drain_pipe(&mut self.err, &mut self.stderr, MAX_ERR_BYTES, true);
         if !status.success() {
             let msg = String::from_utf8_lossy(&self.stderr).trim().to_owned();
             if msg.is_empty() {
@@ -285,13 +313,10 @@ impl Picker {
             return false;
         };
         self.open = false;
-        if self.active == *choice {
+        if !choice.valid() || self.active == *choice {
             return false;
         }
         self.active = choice.clone();
-        if !location().is_some_and(|path| save(&path, &self.active).is_ok()) {
-            crate::log::line("models: could not persist selection");
-        }
         true
     }
 }

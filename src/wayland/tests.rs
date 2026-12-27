@@ -25,7 +25,7 @@ fn cut_only_deletes_the_confirmed_selection() {
     let mut st = State::new(Ui::new(Style::load(), now));
     st.app.ui.insert(now, "draft");
     st.app.ui.draft.anchor = 0;
-    let cut = || Some(Action::Cut("draft".into(), 0..5));
+    let cut = || Some(CopyOutcome::Done(Action::Cut("draft".into(), 0..5)));
     st.finish_copy(None, now);
     assert_eq!(st.app.ui.draft.text, "draft");
     st.app.ui.draft.anchor = 1;
@@ -108,7 +108,7 @@ fn dismiss_keeps_chat_and_manual_reset_forgets_it() {
     assert!(st.done);
 }
 #[test]
-fn enter_retries_and_ctrl_n_keeps_visibility() {
+fn enter_reviews_before_retry_and_ctrl_n_keeps_visibility() {
     let now = Instant::now();
     let mut style = Style::load();
     style.speed = 0.;
@@ -123,6 +123,9 @@ fn enter_retries_and_ctrl_n_keeps_visibility() {
     let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
     st.keyboard = Some(xkb::State::new(&map));
     st.press(28);
+    assert_eq!(st.app.ui.turn, turn_before);
+    assert_eq!(st.app.ui.draft.text, "hello");
+    st.press(28);
     assert_eq!(st.app.ui.turn, turn_before + 1);
     assert_eq!(st.app.ui.chat.question, "hello");
     assert!(st.app.ui.draft.text.is_empty());
@@ -130,4 +133,148 @@ fn enter_retries_and_ctrl_n_keeps_visibility() {
     st.press(49);
     assert!(st.app.ui.chat.question.is_empty());
     assert_eq!(st.app.ui.show.at(now), 1.);
+}
+
+#[test]
+fn dismissal_discards_ready_and_pending_images_even_during_fade() {
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(Style::load(), now));
+    st.app.ui.insert(now, "next question");
+    st.app.ui.attachment = Attachment::Ready(crate::capture::Screenshot {
+        jpeg_b64: "synthetic".into(),
+        window_label: None,
+        thumb: Box::new([1; 4]),
+    });
+    st.app.ui.set_expanded(now, false);
+    st.pending_capture = Some(crate::capture::CaptureRequest::Region);
+    let token = st.capture_cancel.clone();
+    st.dismiss(now);
+    st.app.ui.reopen(now);
+    assert!(token.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(st.pending_capture.is_none());
+    assert!(st.app.ui.attachment.take_ready().is_none());
+    assert_eq!(st.app.ui.draft.text, "next question");
+}
+
+#[test]
+fn collapsed_ready_attachment_expands_before_send_and_revokes_approval() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut app = crate::app::App::new(Ui::new(style, now));
+    app.set_approval(true);
+    app.conversation = Some("prior-auto".into());
+    app.ui.insert(now, "describe");
+    app.ui.attachment = Attachment::Ready(crate::capture::Screenshot {
+        jpeg_b64: "synthetic".into(),
+        window_label: None,
+        thumb: Box::new([1; 4]),
+    });
+    app.ui.set_expanded(now, false);
+    app.submit(now);
+    // First Enter expands for review instead of silently sending a hidden image.
+    assert!(app.ui.expanded());
+    assert!(!app.ui.chat.waiting);
+    assert!(matches!(app.ui.attachment, Attachment::Ready(_)));
+    // Second Enter clears approval and conversation history before sending.
+    app.ui.picker.active.id = "--invalid".into();
+    app.submit(now);
+    assert!(!app.ui.auto_approve);
+    assert!(app.conversation.is_none());
+}
+
+#[test]
+fn invalid_config_blocks_with_screen_capture() {
+    let cfg = crate::config::Config::default();
+    assert!(capture_request(ipc::Command::ToggleWithScreen, &cfg, false).is_none());
+    assert!(capture_request(ipc::Command::ToggleWithScreen, &cfg, true).is_some());
+    assert!(capture_request(ipc::Command::ToggleRegion, &cfg, false).is_some());
+}
+
+#[test]
+fn image_turn_after_toggled_off_auto_approve_clears_conversation() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut app = crate::app::App::new(Ui::new(style, now));
+    app.set_approval(true);
+    app.conversation = Some("prior-auto".into());
+    app.set_approval(false);
+    // Simulate an idle safe-mode job already warmed with the prior conversation.
+    app.job = Some(crate::agy::Job::launch(std::process::Command::new("cat")).unwrap());
+    app.warmed = true;
+    app.ui.insert(now, "describe");
+    app.ui.attachment = Attachment::Ready(crate::capture::Screenshot {
+        jpeg_b64: "synthetic".into(),
+        window_label: None,
+        thumb: Box::new([1; 4]),
+    });
+    app.ui.picker.active.id = "--invalid".into();
+    app.submit(now);
+    assert!(!app.ui.auto_approve);
+    assert!(app.conversation.is_none());
+    assert!(app.job.is_none());
+}
+
+#[test]
+fn tool_interruption_marks_turn_uncertain() {
+    let now = Instant::now();
+    let mut app = crate::app::App::new(Ui::new(Style::load(), now));
+    app.ui.insert(now, "run tool");
+    app.ui.submitted(now);
+    app.job = Some(crate::agy::Job::launch(std::process::Command::new("cat")).unwrap());
+    app.ui.chat.had_tool = true;
+    app.ui.answered_uncertain("Interrupted after tool".into());
+    assert!(app.ui.chat.uncertain && !app.ui.chat.error && !app.ui.retry());
+}
+
+#[test]
+fn invalid_reload_revokes_existing_job() {
+    let now = Instant::now();
+    let mut app = crate::app::App::new(Ui::new(Style::load(), now));
+    app.set_approval(true);
+    app.job = Some(crate::agy::Job::launch(std::process::Command::new("cat")).unwrap());
+    app.ui.insert(now, "synthetic");
+    app.ui.submitted(now);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(&path, "unknown_key = true").unwrap();
+    app.reload_config(crate::config::Config::load_from(&path));
+    assert!(app.job.is_none());
+    assert!(!app.ui.auto_approve && !app.ui.chat.waiting && !app.ui.retry());
+    assert_eq!(app.config.screen_capture, crate::config::ScreenMode::Manual);
+}
+
+#[test]
+fn approval_requires_visible_stable_badge_and_fresh_chat() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.app.ui.set_expanded(now, true);
+    st.bounds = Bounds::new(1., 0.25);
+    st.bounds.h = 132.;
+    assert_ne!(
+        st.bounds.hit(st.bounds.x + st.bounds.w - 150., TOP + 30.),
+        Hit::AutoApprove
+    );
+    st.bounds = Bounds::new(1., 1.);
+    st.motion(
+        (st.bounds.x + st.bounds.w - 150.) as f64,
+        (TOP + 30.) as f64,
+    );
+    st.click(true);
+    st.app.ui.set_expanded(now, false);
+    st.app.ui.set_expanded(now, true);
+    st.click(false);
+    assert!(!st.app.ui.auto_approve);
+    st.click(true);
+    st.click(false);
+    assert!(st.app.ui.auto_approve);
+    st.app.ui.reset_chat(Style::load());
+    assert!(!st.app.ui.auto_approve);
+    st.app.ui.insert(now, "synthetic");
+    st.app.ui.submitted(now);
+    st.app.ui.answered("ok".into(), false);
+    assert!(!st.app.ui.approval_available());
 }

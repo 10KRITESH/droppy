@@ -102,6 +102,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             } => st.motion(surface_x, surface_y),
             Leave { .. } => {
                 st.devices.serial = None;
+                st.pressed_link = None;
                 st.app.ui.pressed = Hit::None;
                 st.motion(-1., -1.)
             }
@@ -177,36 +178,27 @@ impl Dispatch<layer::ZwlrLayerSurfaceV1, ()> for State {
             layer::Event::Configure { serial, .. } => {
                 p.ack_configure(serial);
                 st.configured = true;
+                st.unconfigured_closes = 0;
                 st.app.dirty = true;
             }
-            layer::Event::Closed => st.done = true,
+            layer::Event::Closed => st.view_closed = true,
             _ => {}
         }
     }
 }
-impl Dispatch<wl_buffer::WlBuffer, usize> for State {
-    fn event(
-        st: &mut Self,
-        _: &wl_buffer::WlBuffer,
-        _: wl_buffer::Event,
-        i: &usize,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        st.busy[*i] = false;
-    }
-}
-impl Dispatch<wl_callback::WlCallback, ()> for State {
+impl Dispatch<wl_callback::WlCallback, u64> for State {
     fn event(
         st: &mut Self,
         _: &wl_callback::WlCallback,
         _: wl_callback::Event,
-        _: &(),
+        cb_gen: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        st.frame = false;
-        st.app.dirty = true;
+        if *cb_gen == st.frame_gen {
+            st.frame = false;
+            st.app.dirty = true;
+        }
     }
 }
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -230,17 +222,18 @@ delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: ignore shell::ZwlrLayerShellV1);
 
 delegate_noop!(State:ignore GrabManager);
-impl Dispatch<grab::HyprlandFocusGrabV1, ()> for State {
+impl Dispatch<grab::HyprlandFocusGrabV1, u64> for State {
     fn event(
         st: &mut Self,
         _: &grab::HyprlandFocusGrabV1,
         _: grab::Event,
-        _: &(),
+        grab_gen: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        st.grab_cleared = true;
-        st.app.ui.close(Instant::now());
-        st.app.dirty = true;
+        if *grab_gen == st.focus_gen {
+            st.grab_cleared = true;
+            st.dismiss(Instant::now());
+        }
     }
 }

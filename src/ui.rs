@@ -73,7 +73,9 @@ pub struct Bounds {
     pub chip_h: f32,
     pub chip_rect: Option<(f32, f32, f32, f32)>,
     pub menu: bool,
+    pub header_busy: bool,
     pub auto_approve: bool,
+    pub badge_visible: bool,
     pub refreshing: bool,
     pub family_count: usize,
     pub level_count: usize,
@@ -91,7 +93,9 @@ impl Bounds {
             chip_h: 0.,
             chip_rect: None,
             menu: false,
+            header_busy: false,
             auto_approve: false,
+            badge_visible: show == 1. && expand == 1.,
             refreshing: false,
             family_count: 0,
             level_count: 0,
@@ -113,14 +117,17 @@ impl Bounds {
             if (right - 67.).abs() <= 17. {
                 return Hit::Expand;
             }
-            if self.h > 95.
+            if self.badge_visible
                 && (94. ..100. + self.badge_width()).contains(&right)
                 && (y - TOP - 30.).abs() <= 13.
             {
                 return Hit::AutoApprove;
             }
         }
-        if y <= TOP + 54. && (x - self.x < 50. || (self.h > 95. && x - self.x < 288.)) {
+        if !self.header_busy
+            && y <= TOP + 54.
+            && (x - self.x < 50. || (self.h > 95. && x - self.x < 288.))
+        {
             return Hit::Model;
         }
         if self.menu {
@@ -348,6 +355,19 @@ impl Draft {
     }
     pub fn move_to(&mut self, pos: usize, select: bool) {
         self.last_edit_word = false;
+        // Coordinates can arrive between a draft edit and the next paint.
+        if pos > self.text.len() || !self.text.is_char_boundary(pos) {
+            return;
+        }
+        let pos = if pos == self.text.len() || self.text.is_ascii() {
+            pos
+        } else {
+            self.text
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .find(|&i| i >= pos)
+                .unwrap_or(self.text.len())
+        };
         self.cursor = pos;
         if !select {
             self.anchor = pos
@@ -445,6 +465,8 @@ pub struct Chat {
     pub question: String,
     pub answer: String,
     pub error: bool,
+    pub had_tool: bool,
+    pub uncertain: bool,
     pub scroll: isize,
 }
 #[derive(Default)]
@@ -469,6 +491,8 @@ impl Attachment {
 }
 
 pub struct Ui {
+    pub notice: Option<(&'static str, Instant)>,
+    pub hovered_url: Option<std::sync::Arc<str>>,
     pub picker: crate::models::Picker,
     pub attachment: Attachment,
     pub auto_approve: bool,
@@ -499,6 +523,8 @@ impl Ui {
             chat: Chat::default(),
             history: Vec::new(),
             picker: Default::default(),
+            notice: None,
+            hovered_url: None,
             attachment: Attachment::None,
             auto_approve: false,
             refreshing: false,
@@ -517,8 +543,25 @@ impl Ui {
             pressed: Hit::None,
         }
     }
+    pub fn notify(&mut self, message: &'static str) {
+        let now = Instant::now();
+        self.notice = Some((message, now + std::time::Duration::from_secs(3)));
+        if !self.closing() {
+            self.set_expanded(now, true);
+        }
+    }
+    pub fn approval_available(&self) -> bool {
+        self.expanded()
+            && !self.closing()
+            && !self.chat.waiting
+            && !matches!(self.attachment, Attachment::Ready(_))
+            && (self.auto_approve || self.turn == 0)
+    }
     pub fn reset_chat(&mut self, style: Style) {
         self.style = style;
+        self.notice = None;
+        self.hovered_url = None;
+        self.auto_approve = false;
         self.picker.open = false;
         self.chat = Chat::default();
         self.history.clear();
@@ -542,6 +585,9 @@ impl Ui {
         self.show.go(now, 1., 340. * self.style.speed);
     }
     pub fn close(&mut self, now: Instant) {
+        self.attachment = Attachment::None;
+        self.hovered_url = None;
+        self.pressed = Hit::None;
         self.picker.open = false;
         self.show.go(now, 0., 160. * self.style.speed)
     }
@@ -555,6 +601,9 @@ impl Ui {
         self.expand.to == 1.
     }
     pub fn set_expanded(&mut self, now: Instant, on: bool) {
+        if self.pressed == Hit::AutoApprove && self.expanded() != on {
+            self.pressed = Hit::None;
+        }
         self.expand
             .go(now, on as u8 as f32, 360. * self.style.speed)
     }
@@ -570,7 +619,14 @@ impl Ui {
         self.tool = false;
         if !self.chat.question.is_empty() && !self.chat.error {
             self.history.push(std::mem::take(&mut self.chat));
-            if self.history.len() > 12 {
+            while self.history.len() > 12
+                || self
+                    .history
+                    .iter()
+                    .map(|turn| turn.answer.len() + turn.question.len())
+                    .sum::<usize>()
+                    > 2 * 1024 * 1024
+            {
                 self.history.remove(0);
             }
         }
@@ -587,15 +643,21 @@ impl Ui {
         self.chat.waiting = false;
         self.started = None;
         self.chat.error = error;
+        self.chat.uncertain = false;
         self.chat.scroll = 0;
         self.chat.answer.clear();
         sanitize_into(&mut self.chat.answer, &message, MAX_ANSWER_CHARS);
+    }
+    pub fn answered_uncertain(&mut self, message: String) {
+        self.answered(message, false);
+        self.chat.uncertain = true;
     }
     pub fn retry(&self) -> bool {
         self.chat.error && self.draft.text.is_empty()
     }
     pub fn toggle_details(&mut self) {
         self.details = !self.details;
+        self.hovered_url = None;
         self.revision += 1;
         self.chat.scroll = 0;
     }

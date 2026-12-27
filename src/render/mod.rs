@@ -298,7 +298,21 @@ pub fn fitted(f: &mut Font, text: &str, size: f32, limit: f32) -> (String, f32) 
     (result, width)
 }
 
+#[cfg(test)]
 pub fn wrap(f: &mut Font, text: &str, width: f32) -> (Vec<String>, f32) {
+    let (rows, longest, _) = wrap_bounded(f, text, width, usize::MAX);
+    (rows, longest)
+}
+
+pub fn wrap_bounded(
+    f: &mut Font,
+    text: &str,
+    width: f32,
+    max_rows: usize,
+) -> (Vec<String>, f32, bool) {
+    if max_rows == 0 {
+        return (Vec::new(), 0., !text.is_empty());
+    }
     let scale = 15. / f.em;
     let mut rows = Vec::new();
     let mut longest = 0_f32;
@@ -314,19 +328,33 @@ pub fn wrap(f: &mut Font, text: &str, width: f32) -> (Vec<String>, f32) {
         *used = 0.;
         *ink_used = 0.;
     };
-    for para in text.trim_matches('\n').split('\n') {
+    let trimmed = text.trim_matches('\n');
+    let mut paras = trimmed.split('\n').peekable();
+    while let Some(para) = paras.next() {
         let mut row = String::new();
         let mut used = 0_f32;
         let mut ink_used = 0_f32;
         for word in para.split_inclusive(' ') {
-            let word_w: f32 = word.chars().map(|c| f.advance(c) * scale).sum();
+            let mut word_w = 0_f32;
+            for c in word.chars() {
+                word_w += f.advance(c) * scale;
+                if used + word_w > width {
+                    break;
+                }
+            }
             if used + word_w > width && !row.is_empty() {
                 flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
+                if rows.len() >= max_rows {
+                    return (rows, longest.ceil(), true);
+                }
             }
             for ch in word.chars() {
                 let w = f.advance(ch) * scale;
                 if used + w > width && !row.is_empty() {
                     flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
+                    if rows.len() >= max_rows {
+                        return (rows, longest.ceil(), true);
+                    }
                 }
                 used += w;
                 if ch != ' ' {
@@ -336,15 +364,16 @@ pub fn wrap(f: &mut Font, text: &str, width: f32) -> (Vec<String>, f32) {
             }
         }
         flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
+        if rows.len() >= max_rows {
+            return (rows, longest.ceil(), paras.peek().is_some());
+        }
     }
-    (rows, longest.ceil())
+    (rows, longest.ceil(), false)
 }
 
 fn explanation(text: &str) -> &'static str {
     let msg = text.to_lowercase();
-    if msg.contains("stopped by you") {
-        "Request stopped"
-    } else if msg.contains("model selection") || msg.contains("unsupported model") {
+    if msg.contains("model selection") || msg.contains("unsupported model") {
         "Selected model is unavailable"
     } else if msg.contains("quota") || msg.contains("rate limit") {
         "AGY’s usage limit was reached"
@@ -378,6 +407,9 @@ pub struct Layout {
     blocks: Vec<Block>,
     total: f32,
     latest: f32,
+    stops_text: String,
+    stops_base: Vec<(usize, f32, f32)>,
+    stops_rows: usize,
     stops: Vec<(usize, f32, f32)>,
     resize: Option<Motion>,
     phase: f32,
@@ -406,6 +438,9 @@ impl Default for Layout {
             blocks: Vec::new(),
             total: 0.,
             latest: 0.,
+            stops_text: String::new(),
+            stops_base: Vec::new(),
+            stops_rows: 1,
             stops: Vec::new(),
             resize: None,
             phase: 0.,
@@ -419,7 +454,10 @@ impl Layout {
     pub fn animating(&self, now: Instant) -> bool {
         self.resize.as_ref().is_some_and(|r| r.active(now))
     }
-    pub fn nearest(&self, x: f32, y: f32) -> usize {
+    pub fn nearest(&self, draft: &Draft, x: f32, y: f32) -> usize {
+        if draft.text != self.stops_text {
+            return draft.cursor;
+        }
         self.stops
             .iter()
             .min_by_key(|(_, px, py)| {
@@ -430,11 +468,15 @@ impl Layout {
             })
             .map_or(0, |t| t.0)
     }
-    pub fn vertical(&self, at: usize, direction: f32) -> usize {
+    pub fn vertical(&self, draft: &Draft, direction: f32) -> usize {
+        if draft.text != self.stops_text {
+            return draft.cursor;
+        }
+        let at = draft.cursor;
         self.stops
             .iter()
             .find(|s| s.0 == at)
-            .map_or(at, |s| self.nearest(s.1, s.2 + direction * ROW))
+            .map_or(at, |s| self.nearest(draft, s.1, s.2 + direction * ROW))
     }
     pub fn needs_measure(&self, ui: &Ui) -> bool {
         self.revision != ui.revision
@@ -484,6 +526,7 @@ impl Layout {
         }
         b.h += ((resize.at(now) * 232. + b.field_h - 44. + chip_h).min(232.) * show * e).round();
         b.menu = ui.picker.open;
+        b.header_busy = ui.notice.is_some();
         b.auto_approve = ui.auto_approve;
         b.refreshing = ui.refreshing;
         if b.menu {
@@ -596,6 +639,25 @@ pub fn bgra_rect(src: &[u8], dst: &mut [u8], rect: Damage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_layout_cannot_move_cursor_into_replacement_text() {
+        let layout = Layout {
+            stops_text: "ab\ncd".into(),
+            stops: vec![(2, 20., 0.), (5, 20., ROW)],
+            ..Default::default()
+        };
+        let mut d = Draft::default();
+        d.insert("é");
+        d.move_to(layout.vertical(&d, 1.), false);
+        assert_eq!(d.cursor, 2);
+        d.move_to(5, false);
+        d.move_to(1, false);
+        d.step(false, false);
+        assert_eq!(d.cursor, 0);
+        d.insert("e\u{301}");
+        d.move_to(1, false);
+        assert_eq!(d.cursor, 3);
+    }
     #[test]
     fn chat_sizing_controls_and_previous_turns() {
         let data = crate::font::load().unwrap();

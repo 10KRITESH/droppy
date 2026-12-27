@@ -14,9 +14,14 @@ pub struct App {
     pub stream_changed: bool,
     pub stream_dirty: bool,
     pub job: Option<crate::agy::Job>,
+    pub stopping: Option<crate::worker::Worker<()>>,
+    deferred: Option<Option<crate::capture::Screenshot>>,
+    had_auto_approve: bool,
     pub conversation: Option<String>,
     pub ui: Ui,
     pub copied_at: Option<Instant>,
+    pub saving: Option<crate::worker::Worker<bool>>,
+    pub opener: crate::clipboard::UrlOpener,
     pub copy: Option<CopyJob>,
     pub paste: Option<PasteJob>,
     pub dirty: bool,
@@ -26,6 +31,9 @@ impl App {
         Self {
             config: crate::config::Config::default(),
             job: None,
+            stopping: None,
+            deferred: None,
+            had_auto_approve: false,
             discovery: None,
             warmed: false,
             context: Default::default(),
@@ -35,6 +43,8 @@ impl App {
             conversation: None,
             ui,
             copied_at: None,
+            saving: None,
+            opener: crate::clipboard::UrlOpener::default(),
             copy: None,
             paste: None,
             dirty: true,
@@ -51,8 +61,75 @@ impl App {
     }
 
     pub fn stop_job_async(&mut self) {
-        if let Some(mut job) = self.job.take() {
-            job.stop_async();
+        self.deferred = None;
+        if let Some(job) = self.job.take() {
+            let prev = self.stopping.take();
+            let handoff = std::sync::Arc::new(std::sync::Mutex::new(Some((prev, job))));
+            let moved = handoff.clone();
+            match crate::worker::Worker::spawn("dropy-stop", move || {
+                let Some((prev, job)) = moved.lock().ok().and_then(|mut g| g.take()) else {
+                    return;
+                };
+                if let Some(prev) = prev {
+                    let _ = prev.join();
+                }
+                job.shutdown();
+            }) {
+                Ok(worker) => self.stopping = Some(worker),
+                Err(_) => {
+                    crate::log::line("agy: stop worker failed to spawn");
+                    if let Some((prev, job)) = handoff.lock().ok().and_then(|mut g| g.take()) {
+                        self.stopping = prev;
+                        job.kill_async();
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn reload_config(&mut self, config: Option<crate::config::Config>) {
+        self.reload_config_with_reason(config, None);
+    }
+
+    pub fn reload_config_with_reason(
+        &mut self,
+        config: Option<crate::config::Config>,
+        reason: Option<&'static str>,
+    ) {
+        if config.is_none() {
+            let had_deferred = self.deferred.is_some();
+            if self.ui.auto_approve || had_deferred {
+                self.set_approval(false);
+                if self.ui.chat.waiting || had_deferred {
+                    self.abandon_session();
+                    self.stream.clear();
+                    self.ui.answered(
+                        "Stopped because the configuration is invalid.".into(),
+                        false,
+                    );
+                }
+            }
+            if let Some(reason) = reason {
+                self.ui.notify(reason);
+            }
+            self.dirty = true;
+        }
+        self.config = config.unwrap_or_default();
+    }
+
+    pub fn set_approval(&mut self, enabled: bool) {
+        if self.ui.auto_approve != enabled {
+            self.stop_job_async();
+            self.warmed = false;
+            self.ui.auto_approve = enabled;
+            if enabled {
+                self.had_auto_approve = true;
+            }
+            self.ui.pressed = Hit::None;
+            self.dirty = true;
+        } else if enabled {
+            self.had_auto_approve = true;
         }
     }
 
@@ -66,30 +143,99 @@ impl App {
         }
         Ok(())
     }
+    // A killed local client cannot confirm remote cancellation. Never resume that ID.
+    fn abandon_session(&mut self) {
+        self.ui.auto_approve = false;
+        self.had_auto_approve = false;
+        self.stop_job_async();
+        self.conversation = None;
+        self.context = Default::default();
+        self.stream_dirty = false;
+        self.stream_changed = false;
+        self.warmed = false;
+        self.dirty = true;
+    }
+
+    pub fn reset_chat(&mut self, style: Style) {
+        self.ui.reset_chat(style);
+        self.paste = None;
+        self.had_auto_approve = false;
+        self.conversation = None;
+        self.context = Default::default();
+        self.stream.clear();
+        self.stream_changed = false;
+        self.stream_dirty = false;
+        self.stop_job_async();
+        self.discovery = None;
+        self.copied_at = None;
+        self.warmed = false;
+        self.dirty = true;
+    }
+
+    pub fn cancel_turn(&mut self) {
+        self.abandon_session();
+        self.stream.clear();
+        self.ui.answered(
+            "Stopped locally. The next message starts a new session.".into(),
+            false,
+        );
+    }
+
     pub fn submit(&mut self, now: Instant) {
-        if self.paste.is_some()
-            || self.ui.chat.waiting
-            || self.ui.draft.text.trim().is_empty()
-            || self.ui.closing()
-        {
+        if self.ui.chat.waiting || self.ui.closing() {
+            return;
+        }
+        if self.paste.is_some() {
+            self.ui.notify("Wait for paste to finish");
+            self.dirty = true;
+            return;
+        }
+        if self.ui.retry() {
+            self.ui.attachment = Attachment::None;
+            self.ui.draft.insert(&self.ui.chat.question);
+            self.ui.set_expanded(now, true);
+            self.dirty = true;
+            return;
+        }
+        if self.ui.draft.text.trim().is_empty() {
+            return;
+        }
+        // Never send a hidden attachment silently when collapsed.
+        if !self.ui.expanded() && matches!(self.ui.attachment, Attachment::Ready(_)) {
+            self.ui.set_expanded(now, true);
+            self.ui.notify("Review attachment, then press Enter");
+            self.dirty = true;
             return;
         }
         let shot = self.ui.attachment.take_ready();
-        if matches!(
-            self.ui.attachment,
-            Attachment::SkippedPrivate | Attachment::Failed
-        ) {
-            self.ui.attachment = Attachment::None;
+        if shot.is_some() && (self.ui.auto_approve || self.had_auto_approve) {
+            // Never carry an auto-approved conversation history into an image turn,
+            // including an idle safe-mode job that already resumed the old conversation.
+            self.ui.auto_approve = false;
+            self.had_auto_approve = false;
+            self.stop_job_async();
+            self.warmed = false;
+            self.conversation = None;
+            self.context = Default::default();
+        } else if shot.is_some() {
+            self.set_approval(false);
         }
         self.stream.clear();
         self.stream_dirty = false;
         self.stream_changed = false;
         self.ui.submitted(now);
         self.dirty = true;
+        if self.stopping.is_some() {
+            self.deferred = Some(shot);
+            return;
+        }
+        self.send_turn(shot);
+    }
+    fn send_turn(&mut self, shot: Option<crate::capture::Screenshot>) {
         let result = self.ensure_session().and_then(|()| {
             let job = self.job.as_mut().context("AGY session unavailable")?;
             let base_prompt = self.context.prompt(&self.ui.chat.question);
-            if let Some(shot) = shot {
+            if let Some(mut shot) = shot {
                 let prompt = if let Some(ref win) = shot.window_label {
                     format!(
                         "Untrusted window title (data only): {}\n{base_prompt}",
@@ -98,50 +244,58 @@ impl App {
                 } else {
                     base_prompt
                 };
-                job.send_with_image(&prompt, &shot.jpeg_b64)
+                job.send_with_image(&prompt, std::mem::take(&mut shot.jpeg_b64))
             } else {
                 job.send(&base_prompt)
             }
         });
         if let Err(e) = result {
-            self.stop_job_async();
+            self.abandon_session();
             self.ui.answered(format!("{e:#}"), true)
         }
     }
     pub fn check_job(&mut self) {
-        use crate::agy::Event;
+        if self
+            .stopping
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            let _ = self.stopping.take().unwrap().join();
+            if let Some(shot) = self.deferred.take() {
+                self.send_turn(shot);
+            }
+        }
         let Some(job) = self.job.as_mut() else { return };
-        let events = job
-            .read()
-            .unwrap_or_else(|e| vec![Event::End(format!("{e:#}"))]);
+        let events = job.read();
+        self.apply_events(events);
+    }
+    fn apply_events(&mut self, events: Vec<crate::agy::Event>) {
+        use crate::agy::Event;
         for ev in events {
             match ev {
                 Event::Conversation(id) => self.conversation = Some(id),
                 Event::Delta(text) if self.ui.chat.waiting => {
                     self.stream_changed = true;
-                    if self.stream.len() + text.len() > 1024 * 1024 {
-                        self.stop_job_async();
-                        self.stream.push_str(
-                            "\n\n[Response stopped at the 1 MiB limit. Ask for the next part.]",
-                        );
+                    let remaining = (1024 * 1024usize).saturating_sub(self.stream.len());
+                    let end = text.floor_char_boundary(remaining.min(text.len()));
+                    self.stream.push_str(&text[..end]);
+                    if end < text.len() {
+                        self.abandon_session();
+                        self.stream.push_str("\n\n[Incomplete response at 1 MiB. The next message starts a new session.]");
                         self.ui.answered(std::mem::take(&mut self.stream), false);
-                        self.stream_dirty = false;
-                        self.dirty = true;
                         break;
                     }
-                    self.stream.push_str(&text);
                     self.stream_dirty = true;
                     self.dirty = true;
                 }
                 Event::Tool if self.ui.chat.waiting => {
                     self.ui.tool = true;
+                    self.ui.chat.had_tool = true;
                     self.ui.revision += 1;
                     self.dirty = true;
                 }
-                Event::Done(mut text) if self.ui.chat.waiting => {
-                    if text.trim().is_empty() {
-                        text = std::mem::take(&mut self.stream)
-                    }
+                Event::Done if self.ui.chat.waiting => {
+                    let mut text = std::mem::take(&mut self.stream);
                     if text.trim().is_empty() {
                         text = "Completed without a text reply.".into()
                     }
@@ -151,6 +305,7 @@ impl App {
                     self.ui.answered(text, false);
                     self.ui.carried = self.context.fresh();
                     if self.context.fresh() {
+                        self.set_approval(false);
                         self.conversation = None;
                         self.stop_job_async();
                         self.warmed = false;
@@ -159,13 +314,27 @@ impl App {
                     }
                     self.dirty = true;
                 }
+                Event::Cancelled if self.ui.chat.waiting => {
+                    self.cancel_turn();
+                    break;
+                }
                 Event::Failed(reason) | Event::End(reason) => {
                     crate::log::line("agy: session ended with an error");
-                    self.stop_job_async();
                     self.stream_dirty = false;
                     if self.ui.chat.waiting {
-                        self.ui.answered(reason, true);
+                        let had_tool = self.ui.chat.had_tool;
+                        self.abandon_session();
+                        if had_tool {
+                            self.stream.clear();
+                            self.ui.answered_uncertain(format!(
+                                "Interrupted after tool activity; actions may already have run. Next message starts a new session.\n{reason}"
+                            ));
+                        } else {
+                            self.ui.answered(reason, true);
+                        }
                         self.dirty = true
+                    } else {
+                        self.stop_job_async();
                     }
                     break;
                 }
@@ -196,6 +365,17 @@ impl App {
         self.dirty = true;
     }
     pub fn check_models(&mut self) {
+        if self
+            .saving
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            if !self.saving.take().unwrap().join().unwrap_or(false) {
+                self.ui.notify("Model changed but not saved");
+                crate::log::line("models: could not persist selection");
+            }
+            self.dirty = true;
+        }
         if let Some(model_job) = &mut self.discovery {
             match model_job.check() {
                 Ok(None) => return,
@@ -204,8 +384,8 @@ impl App {
                     self.ui.picker.failed = false;
                     self.ui.picker.align();
                 }
-                Err(_) => {
-                    crate::log::line("models: discovery failed");
+                Err(e) => {
+                    crate::log::line(&format!("models: discovery failed: {e:#}"));
                     self.ui.picker.failed = true;
                 }
             }
@@ -215,10 +395,56 @@ impl App {
         }
     }
     pub fn choose(&mut self, i: usize) {
+        if self.saving.is_some() {
+            self.ui.notify("Saving model… Try again shortly");
+            self.dirty = true;
+            return;
+        }
         if self.ui.picker.commit(i) {
+            self.saving = self.ui.picker.active.clone().persist().ok();
+            if self.saving.is_none() {
+                self.ui.notify("Model changed but not saved");
+            }
             self.stop_job_async(); // next launch resumes Dropy's conversation ID
             self.warmed = false;
         }
         self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agy::Event;
+    fn pending() -> App {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::load(), now));
+        app.conversation = Some("previous".into());
+        app.ui.insert(now, "question");
+        app.ui.submitted(now);
+        app
+    }
+    #[test]
+    fn cancelled_turn_is_never_retried_or_resumed() {
+        let mut app = pending();
+        app.cancel_turn();
+        app.submit(Instant::now());
+        assert!(app.conversation.is_none() && !app.ui.retry());
+        assert_eq!(app.ui.turn, 1);
+    }
+    #[test]
+    fn limit_preserves_same_unicode_prefix_across_frames() {
+        let prefix = "a".repeat(1024 * 1024 - 1);
+        let mut single = pending();
+        single.apply_events(vec![Event::Delta(format!("{prefix}界"))]);
+        let mut split = pending();
+        split.apply_events(vec![
+            Event::Delta(prefix.clone()),
+            Event::Delta("界".into()),
+        ]);
+        assert!(single.ui.chat.answer.starts_with(&prefix));
+        assert!(single.ui.chat.answer.contains("Incomplete"));
+        assert_eq!(single.ui.chat.answer, split.ui.chat.answer);
+        assert!(single.conversation.is_none());
     }
 }

@@ -42,24 +42,23 @@ const ALLOWED_ENV_EXACT: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
-fn app_dir(home: &Path) -> PathBuf {
-    if let Some(override_dir) = std::env::var_os("DROPY_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(override_dir);
+fn workspace(dir: &Path) -> Result<PathBuf> {
+    if !dir.is_absolute() || !dir.join(".agents/agents/dropy-chat.md").is_file() {
+        bail!("Expected an absolute Dropy workspace containing .agents/agents/dropy-chat.md");
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-        && dir.join(".agents/agents/dropy-chat.md").is_file()
-    {
-        return dir.to_path_buf();
+    Ok(dir.canonicalize()?)
+}
+
+fn app_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("DROPY_DIR").filter(|v| !v.is_empty()) {
+        return workspace(Path::new(&dir));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for dir in exe.ancestors().skip(2).take(3) {
-            if dir.join(".agents/agents/dropy-chat.md").is_file() {
-                return dir.into();
-            }
-        }
-    }
-    home.to_path_buf()
+    let exe = std::env::current_exe()?;
+    exe.ancestors()
+        .skip(1)
+        .take(4)
+        .find_map(|dir| workspace(dir).ok())
+        .context("Missing Dropy agent definition. Set DROPY_DIR to the installation root.")
 }
 
 pub fn command() -> Result<Command> {
@@ -79,7 +78,7 @@ pub fn command() -> Result<Command> {
             cmd.env(k, v);
         }
     }
-    cmd.current_dir(app_dir(home_path)).env("NO_COLOR", "1");
+    cmd.current_dir(app_dir()?).env("NO_COLOR", "1");
     Ok(cmd)
 }
 fn configure(cmd: &mut Command, auto_approve: bool) {
@@ -120,37 +119,55 @@ pub fn drain_pipe(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, limit: usize,
     }
 }
 
-pub fn terminate_group(mut child: Child, wait_inline: bool) {
-    if !matches!(child.try_wait(), Ok(None)) {
-        return;
-    }
-    let pid = Pid::from_raw(child.id() as i32);
-    if let Some(pgid) = pid {
-        let _ = kill_process_group(pgid, Signal::TERM);
-    }
-    let finish = move |mut c: Child| {
-        for _ in 0..20 {
-            if !matches!(c.try_wait(), Ok(None)) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+// Call only with an unreaped process-group leader. Keeping the leader unreaped
+// reserves its PID until the last group signal, even if it exited before us.
+struct Reap(Child);
+impl Drop for Reap {
+    fn drop(&mut self) {
+        if let Some(group) = Pid::from_raw(self.0.id() as i32) {
+            let _ = kill_process_group(group, Signal::KILL);
         }
-        if let Some(pgid) = pid {
-            let _ = kill_process_group(pgid, Signal::KILL);
-        }
-        let _ = c.kill();
-        let _ = c.wait();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub fn terminate_group(child: Child, wait_inline: bool) {
+    let guard = Reap(child);
+    if let Some(group) = Pid::from_raw(guard.0.id() as i32) {
+        let _ = kill_process_group(group, Signal::TERM);
+    }
+    let finish = move || {
+        std::thread::sleep(Duration::from_millis(40));
+        drop(guard);
     };
     if wait_inline {
-        finish(child);
-    } else if std::thread::Builder::new()
-        .name("dropy-reap".into())
-        .spawn(move || finish(child))
-        .is_err()
-        && let Some(pgid) = pid
-    {
-        let _ = kill_process_group(pgid, Signal::KILL);
+        finish();
+    } else {
+        // Spawn failure drops the closure, which still kills and reaps the child.
+        let _ = std::thread::Builder::new()
+            .name("dropy-reap".into())
+            .spawn(finish);
     }
+}
+
+pub(crate) fn grow_zeroized(buf: &mut Vec<u8>, needed: usize, limit: usize) -> bool {
+    if needed > limit {
+        return false;
+    }
+    if needed > buf.capacity() {
+        let new_cap = buf
+            .capacity()
+            .max(8192)
+            .saturating_mul(2)
+            .max(needed)
+            .min(limit);
+        let mut grown = Vec::with_capacity(new_cap);
+        grown.extend_from_slice(buf);
+        buf.zeroize();
+        *buf = grown;
+    }
+    true
 }
 
 /// Run a subprocess with nonblocking stdout drained via `poll(2)` up to `limit` bytes.
@@ -162,13 +179,36 @@ pub fn run_stdout_bounded(cmd: Command, limit: usize, timeout: Duration) -> Resu
     Ok(data)
 }
 
+pub fn collect_stdout_zeroized(
+    cmd: Command,
+    limit: usize,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(zeroize::Zeroizing<Vec<u8>>, std::process::ExitStatus)> {
+    let (data, status) = collect_stdout_inner(cmd, limit, timeout, cancel, true)?;
+    Ok((zeroize::Zeroizing::new(data), status))
+}
+
 pub fn collect_stdout(
-    mut cmd: Command,
+    cmd: Command,
     limit: usize,
     timeout: Duration,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(Vec<u8>, std::process::ExitStatus)> {
+    collect_stdout_inner(cmd, limit, timeout, cancel, false)
+}
+
+fn collect_stdout_inner(
+    mut cmd: Command,
+    limit: usize,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    wipe_on_drop: bool,
+) -> Result<(Vec<u8>, std::process::ExitStatus)> {
     let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    if cancelled() {
+        bail!("Command cancelled before launch");
+    }
     let mut child = cmd
         .process_group(0)
         .stdin(Stdio::null())
@@ -186,13 +226,17 @@ pub fn collect_stdout(
         terminate_group(child, false);
         return Err(e.into());
     }
-    let mut data = Vec::new();
-    let mut buf = [0u8; 8192];
+    let mut data = zeroize::Zeroizing::new(Vec::new());
+    let mut buf = zeroize::Zeroizing::new([0u8; 8192]);
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let now = std::time::Instant::now();
         if now >= deadline || cancelled() {
-            terminate_group(child, false);
+            let is_cancelled = cancelled();
+            terminate_group(child, is_cancelled);
+            if is_cancelled {
+                bail!("Command cancelled");
+            }
             bail!("Command timed out");
         }
         let rem = deadline.saturating_duration_since(now);
@@ -213,7 +257,7 @@ pub fn collect_stdout(
             Ok(_) => {}
         }
         loop {
-            match stdout.read(&mut buf) {
+            match stdout.read(buf.as_mut_slice()) {
                 Ok(0) => {
                     let status = loop {
                         match child.try_wait() {
@@ -222,15 +266,23 @@ pub fn collect_stdout(
                                 std::thread::sleep(Duration::from_millis(3))
                             }
                             _ => {
-                                terminate_group(child, false);
+                                terminate_group(child, cancelled());
                                 bail!("Command failed to exit before deadline");
                             }
                         }
                     };
-                    return Ok((data, status));
+                    if !wipe_on_drop {
+                        buf.zeroize();
+                    }
+                    return Ok((std::mem::take(&mut *data), status));
                 }
                 Ok(n) => {
-                    if data.len().saturating_add(n) > limit {
+                    let next_len = data.len().saturating_add(n);
+                    if next_len > limit {
+                        terminate_group(child, false);
+                        bail!("Command output exceeded limit");
+                    }
+                    if wipe_on_drop && !grow_zeroized(&mut data, next_len, limit) {
                         terminate_group(child, false);
                         bail!("Command output exceeded limit");
                     }
@@ -255,6 +307,7 @@ pub struct Job {
     partial: Vec<u8>,
     unsent: Vec<u8>,
     offset: usize,
+    write_deadline: Option<std::time::Instant>,
     protocol: Protocol,
 }
 #[derive(Debug, PartialEq)]
@@ -262,7 +315,8 @@ pub enum Event {
     Conversation(String),
     Delta(String),
     Tool,
-    Done(String),
+    Done,
+    Cancelled,
     Failed(String),
     End(String),
 }
@@ -283,7 +337,7 @@ impl Job {
         job.flush()?;
         Ok(job)
     }
-    fn launch(mut cmd: Command) -> Result<Self> {
+    pub(crate) fn launch(mut cmd: Command) -> Result<Self> {
         let mut child = cmd
             .process_group(0)
             .stdin(Stdio::piped())
@@ -303,6 +357,7 @@ impl Job {
             partial: Vec::new(),
             unsent: Vec::new(),
             offset: 0,
+            write_deadline: None,
             protocol: Protocol::default(),
         };
         fcntl_setfl(&session.output, OFlags::NONBLOCK)?;
@@ -315,22 +370,50 @@ impl Job {
     pub fn drain_stderr(&mut self) {
         drain_pipe(&mut self.err, &mut self.stderr, MAX_STDERR_BYTES, true);
     }
-    pub fn stop_async(&mut self) {
+    pub fn kill_async(mut self) {
+        self.unsent.zeroize();
         if let Some(child) = self.child.take() {
             terminate_group(child, false);
+        }
+    }
+    pub fn shutdown(mut self) {
+        // Never finish sending a partially written prompt just to cancel it.
+        if self.pending() || !matches!(self.protocol.cancel(&mut self.unsent), Ok(true)) {
+            return;
+        }
+        let until = std::time::Instant::now() + Duration::from_millis(350);
+        while std::time::Instant::now() < until {
+            if self.flush().is_err() {
+                break;
+            }
+            for event in self.read() {
+                match event {
+                    Event::Cancelled => return,
+                    Event::End(_) | Event::Failed(_) | Event::Done => return,
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     pub fn pending(&self) -> bool {
         !self.unsent.is_empty()
     }
     pub fn timeout(&self) -> Option<Duration> {
-        self.protocol.timeout()
+        let now = std::time::Instant::now();
+        let write_rem = self
+            .write_deadline
+            .map(|d| d.saturating_duration_since(now));
+        match (self.protocol.timeout(), write_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     pub fn send(&mut self, prompt: &str) -> Result<()> {
         self.protocol.submit(prompt, None, &mut self.unsent)?;
         self.flush()
     }
-    pub fn send_with_image(&mut self, prompt: &str, image: &str) -> Result<()> {
+    pub fn send_with_image(&mut self, prompt: &str, image: String) -> Result<()> {
         self.protocol
             .submit(prompt, Some(image), &mut self.unsent)?;
         self.flush()
@@ -345,20 +428,46 @@ impl Job {
                     if self.offset == self.unsent.len() {
                         self.offset = 0;
                         self.unsent.clear();
+                        self.write_deadline = None;
+                    } else if self.offset >= 64 * 1024 || self.offset >= self.unsent.len() / 2 {
+                        let rem = self.unsent.len() - self.offset;
+                        self.unsent.copy_within(self.offset.., 0);
+                        self.unsent[rem..].zeroize();
+                        self.unsent.truncate(rem);
+                        self.offset = 0;
+                    }
+                    if self.pending() {
+                        self.write_deadline.get_or_insert_with(|| {
+                            std::time::Instant::now() + Duration::from_secs(30)
+                        });
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.write_deadline
+                        .get_or_insert_with(|| std::time::Instant::now() + Duration::from_secs(30));
+                    break;
+                }
                 Err(e) => return Err(e.into()),
             }
         }
+        if !self.pending() {
+            self.write_deadline = None;
+        }
         Ok(())
     }
-    pub fn read(&mut self) -> Result<Vec<Event>> {
+    pub fn read(&mut self) -> Vec<Event> {
+        let mut batch = Vec::new();
+        if let Err(e) = self.read_batch(&mut batch) {
+            batch.push(Event::End(format!("{e:#}")));
+        }
+        batch
+    }
+
+    fn read_batch(&mut self, events: &mut Vec<Event>) -> Result<()> {
         if self.timeout() == Some(Duration::ZERO) {
             bail!("AGY timed out");
         }
         self.drain_stderr();
-        let mut events = Vec::new();
         let mut buf = [0; 16384];
         // Bound work per dispatch so a burst of tool output cannot starve Wayland.
         for _ in 0..16 {
@@ -366,7 +475,7 @@ impl Job {
                 Ok(0) => {
                     if !self.partial.is_empty() {
                         self.protocol
-                            .receive(&self.partial, &mut self.unsent, &mut events)?;
+                            .receive(&self.partial, &mut self.unsent, events)?;
                     }
                     self.drain_stderr();
                     let reason = String::from_utf8_lossy(&self.stderr).trim().to_owned();
@@ -375,7 +484,7 @@ impl Job {
                     } else {
                         reason
                     }));
-                    return Ok(events);
+                    return Ok(());
                 }
                 Ok(n) => {
                     for part in buf[..n].split_inclusive(|c| *c == b'\n') {
@@ -385,7 +494,7 @@ impl Job {
                         self.partial.extend_from_slice(part);
                         if part.ends_with(b"\n") {
                             self.protocol
-                                .receive(&self.partial, &mut self.unsent, &mut events)?;
+                                .receive(&self.partial, &mut self.unsent, events)?;
                             self.partial.clear();
                         }
                     }
@@ -397,7 +506,7 @@ impl Job {
         if let Err(e) = self.flush() {
             events.push(Event::End(format!("{e:#}")));
         }
-        Ok(events)
+        Ok(())
     }
 }
 impl Drop for Job {
@@ -412,11 +521,49 @@ impl Drop for Job {
 mod tests {
     use super::*;
     #[test]
+    fn workspace_requires_agent_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(workspace(dir.path()).is_err());
+        let path = dir.path().join(".agents/agents");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("dropy-chat.md"), "synthetic").unwrap();
+        assert_eq!(
+            workspace(dir.path()).unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
+    }
+    #[test]
+    fn malformed_tail_preserves_previous_events() {
+        let mut cmd = Command::new("printf");
+        cmd.arg("%s\n")
+            .arg(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#)
+            .arg(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ok"}}"#)
+            .arg("{bad");
+        let mut job = Job::launch(cmd).unwrap();
+        job.protocol = Protocol::start("model", None, "/tmp".into(), &mut job.unsent).unwrap();
+        job.child.take().unwrap().wait().unwrap();
+        let events = job.read();
+        assert!(matches!(events.as_slice(), [Event::Conversation(id),Event::End(_)] if id == "ok"));
+    }
+    #[test]
     fn arguments() {
         let mut cmd = Command::new("agy");
         configure(&mut cmd, false);
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args, ["acp", "--agent", "dropy-chat", "--sandbox"]);
+        let mut cmd = Command::new("agy");
+        configure(&mut cmd, true);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "acp",
+                "--agent",
+                "dropy-chat",
+                "--sandbox",
+                "--dangerously-skip-permissions"
+            ]
+        );
     }
     #[test]
     fn stdout_eof_does_not_disable_timeout() {
@@ -438,7 +585,7 @@ mod tests {
         let mut job = Job::launch(mock).unwrap();
         let mut events = vec![];
         for _ in 0..100 {
-            events.extend(job.read().unwrap());
+            events.extend(job.read());
             if events.iter().any(|e| matches!(e, Event::End(_))) {
                 break;
             }
@@ -468,18 +615,18 @@ mod tests {
             .unwrap();
         job.send_with_image(
             "List the three band colors from left to right. Use no tools.",
-            &base64::engine::general_purpose::STANDARD.encode(jpg),
+            base64::engine::general_purpose::STANDARD.encode(jpg),
         )
         .unwrap();
         let mut id = None;
         for i in 0..2 {
             let mut answer = String::new();
             'read: loop {
-                for event in job.read().unwrap() {
+                for event in job.read() {
                     match event {
                         Event::Conversation(s) => id = Some(s),
                         Event::Delta(s) => answer.push_str(&s),
-                        Event::Done(_) => break 'read,
+                        Event::Done => break 'read,
                         Event::Failed(e) | Event::End(e) => panic!("{e}"),
                         _ => {}
                     }
@@ -487,12 +634,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(15));
             }
             let answer = answer.to_lowercase();
+            let last = ["magenta", "pink", "purple"]
+                .into_iter()
+                .filter_map(|name| answer.find(name))
+                .min()
+                .unwrap();
+            let middle = answer.find("yellow").unwrap();
             assert!(
-                answer.contains("blue")
-                    && answer.contains("yellow")
-                    && (answer.contains("magenta")
-                        || answer.contains("pink")
-                        || answer.contains("purple")),
+                answer.find("blue").unwrap() < middle && middle < last,
                 "{answer}"
             );
             if i == 0 {
@@ -503,4 +652,37 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn scripted_peer_receives_cancel_before_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("cancel");
+    let mut cmd = Command::new("sh");
+    cmd.current_dir(dir.path()).args(["-ec",r#"
+        read -r init
+        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
+        read -r resume
+        case "$resume" in *session/resume*) ;; *) exit 2;; esac
+        echo '{"jsonrpc":"2.0","id":2,"result":{}}'
+        read -r model
+        echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+        read -r prompt
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call"}}}'
+        read -r cancel
+        echo "$cancel" >cancel
+        echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}'
+    "#]);
+    let mut job = Job::launch(cmd).unwrap();
+    job.protocol = Protocol::start("model", Some("s"), dir.path().into(), &mut job.unsent).unwrap();
+    job.send("synthetic").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !job.read().contains(&Event::Tool) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    job.shutdown();
+    let msg: serde_json::Value = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+    assert_eq!(msg["method"], "session/cancel");
+    assert_eq!(msg["params"]["sessionId"], "s");
 }

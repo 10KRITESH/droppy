@@ -1,9 +1,11 @@
 mod dispatch;
 mod input;
+mod view;
+use view::View;
 
 #[cfg(test)]
 mod tests;
-use crate::clipboard::{Action, CopyJob, PasteJob};
+use crate::clipboard::{Action, CopyJob, CopyOutcome, PasteJob, PasteOutcome};
 use crate::{font, ipc, render::Layout, ui::*};
 use anyhow::{Context, Result};
 use rustix::{
@@ -51,23 +53,43 @@ use crate::focus::{
 struct State {
     app: crate::app::App,
     grab_cleared: bool,
+    focus_gen: u64,
+    frame_gen: u64,
     devices: Devices,
     layout: Layout,
     bounds: Bounds,
     pointer: (f32, f32),
+    pressed_link: Option<(std::sync::Arc<str>, u64)>,
     scroll_accum: f64,
     caret_timer: Instant,
+    capture_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pending_capture: Option<crate::capture::CaptureRequest>,
     keyboard: Option<xkb::State>,
     repeat: Option<(u32, Instant)>,
     repeat_delay: Duration,
     period: Option<Duration>,
-    busy: [bool; 2],
     buffer_damage: [crate::render::Damage; 2],
     configured: bool,
     frame: bool,
+    view_closed: bool,
+    unconfigured_closes: u8,
     done: bool,
 }
+fn capture_request(
+    command: ipc::Command,
+    config: &crate::config::Config,
+    config_ok: bool,
+) -> Option<crate::capture::CaptureRequest> {
+    use crate::capture::CaptureRequest;
+    match command {
+        ipc::Command::ToggleWithScreen if config_ok => Some(CaptureRequest::Full),
+        ipc::Command::ToggleWithScreen => None,
+        ipc::Command::ToggleRegion => Some(CaptureRequest::Region),
+        ipc::Command::Toggle if config_ok => CaptureRequest::from_mode(config.screen_capture),
+        _ => None,
+    }
+}
+
 pub fn run(cmd: ipc::Command) -> Result<()> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").context("No desktop runtime directory")?;
     let mut ipc_server = match ipc::open(Path::new(&dir), cmd)? {
@@ -75,6 +97,8 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         ipc::OpenOutcome::Forwarded(reply) => {
             if matches!(cmd, ipc::Command::Status) {
                 println!("{}", serde_json::to_string(&reply)?);
+            } else if matches!(reply, ipc::Reply::Busy) {
+                anyhow::bail!("Dropy capture already in progress");
             }
             return Ok(());
         }
@@ -95,58 +119,18 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let grab_manager: Option<GrabManager> = globals.bind(&q, 1..=1, ()).ok();
     let mut focus: Option<grab::HyprlandFocusGrabV1> = None;
 
-    let fd = memfd_create(
-        "dropy-pixels",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    )?;
-    ftruncate(&fd, (2 * BYTES) as u64)?;
-    fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW)?;
-    // SAFETY: private, sealed, fixed-size memfd, only written here and only after the
-    // compositor releases the corresponding buffer. Cannot be resized during use.
-    let mut pixels = unsafe { memmap2::MmapMut::map_mut(&fd)? };
-    let pool = shm.create_pool(fd.as_fd(), (2 * BYTES) as i32, &q, ());
-    let make_buffers = || -> [wl_buffer::WlBuffer; 2] {
-        std::array::from_fn(|i| {
-            pool.create_buffer(
-                (i * BYTES) as i32,
-                WIDTH as i32,
-                HEIGHT as i32,
-                (WIDTH * 4) as i32,
-                wl_shm::Format::Argb8888,
-                &q,
-                i,
-            )
-        })
-    };
-    let create_view = || {
-        let surface = comp.create_surface(&q, ());
-        let panel = manager.get_layer_surface(
-            &surface,
-            None,
-            shell::Layer::Overlay,
-            "dropy".into(),
-            &q,
-            (),
-        );
-        panel.set_anchor(layer::Anchor::Top);
-        panel.set_exclusive_zone(-1);
-        panel.set_keyboard_interactivity(layer::KeyboardInteractivity::Exclusive);
-        panel.set_size(WIDTH, HEIGHT);
-        surface.commit();
-        let buffers = make_buffers();
-        (surface, panel, buffers)
-    };
-    let initial_config = crate::config::Config::load();
-    let initial_capture_req = match cmd {
-        ipc::Command::ToggleWithScreen => Some(crate::capture::CaptureRequest::Full),
-        ipc::Command::ToggleRegion => Some(crate::capture::CaptureRequest::Region),
-        _ => crate::capture::CaptureRequest::from_mode(initial_config.screen_capture),
-    };
+    let create_view = || View::new(&shm, &comp, &manager, &q);
+    let (loaded_config, config_reason) = crate::config::Config::load_with_reason();
+    let initial_config_ok = loaded_config.is_some();
+    let initial_config = loaded_config.unwrap_or_default();
+    let initial_capture_req = capture_request(cmd, &initial_config, initial_config_ok);
     let mut starting = initial_capture_req.is_some();
     let mut capture: Option<crate::worker::Worker<crate::capture::CaptureOutcome>> = None;
     let mut was_hidden = false;
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut view = initial_capture_req.is_none().then(create_view);
+    let mut view = initial_capture_req
+        .is_none()
+        .then(create_view)
+        .transpose()?;
     queue.flush()?;
     let data = font::load()?;
     let mut face = font::Font::new(&data)?;
@@ -154,6 +138,9 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let mut st = State::new(Ui::new(Style::load(), Instant::now()));
     st.app.config = initial_config;
     st.app.ui.auto_approve = st.app.config.auto_approve_default;
+    if let Some(reason) = config_reason {
+        st.app.ui.notify(reason);
+    }
     st.pending_capture = initial_capture_req;
     st.app.ui.picker = crate::models::Picker::load();
     crate::log::line("startup: wayland session initialized");
@@ -161,8 +148,13 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     loop {
         queue.dispatch_pending(&mut st)?;
         let now = Instant::now();
+        if st.app.ui.notice.is_some_and(|(_, until)| now >= until) {
+            st.app.ui.notice = None;
+            st.app.dirty = true;
+        }
         if st.done {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            st.capture_cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             if let Some(worker) = capture.take() {
                 // Give an interactive selector time to release its keyboard grab.
                 for _ in 0..25 {
@@ -174,30 +166,30 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             }
             break;
         }
+        // Ignore delayed key events from the unmapped surface during capture.
+        if capture.is_some() {
+            st.pending_capture = None;
+        }
         if let Some(req) = st.pending_capture.take() {
+            st.capture_cancel = Default::default();
             was_hidden = view.is_none();
-            st.repeat = None;
-            st.scroll_accum = 0.;
-            st.devices.serial = None;
-            st.pointer = (-1., -1.);
-            st.bounds = Bounds::new(0., 0.);
-            if let Some(g) = focus.take() {
-                g.destroy();
-            }
-            if let Some((surface, panel, buffers)) = view.take() {
-                for buf in buffers {
-                    buf.destroy();
-                }
-                panel.destroy();
-                surface.destroy();
-            }
-            if !was_hidden {
-                queue.roundtrip(&mut st)?;
-            }
-            cancel.store(false, std::sync::atomic::Ordering::Relaxed);
-            let cancelled = cancel.clone();
+            st.reset_view_interaction(&mut focus);
+            let hidden = view.take().map(|old| {
+                drop(old);
+                let (sent, received) = std::sync::mpsc::channel();
+                conn.display().sync(&q, sent);
+                received
+            });
+            let cancelled = st.capture_cancel.clone();
             let config = st.app.config.clone();
             capture = Some(crate::worker::Worker::spawn("dropy-capture", move || {
+                if let Some(hidden) = hidden
+                    && !view::wait_hidden(hidden, &cancelled, Duration::from_secs(2))
+                {
+                    return crate::capture::CaptureOutcome::Failed(
+                        "Overlay hide was not acknowledged".into(),
+                    );
+                }
                 crate::capture::capture_sync(req, &config, &cancelled)
             })?);
         }
@@ -206,7 +198,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 crate::capture::CaptureOutcome::Failed("Capture worker failed".into())
             });
             let initial = std::mem::take(&mut starting);
-            if cancel.load(std::sync::atomic::Ordering::Relaxed)
+            if st.capture_cancel.load(std::sync::atomic::Ordering::Relaxed)
                 || (matches!(outcome, crate::capture::CaptureOutcome::Cancelled) && was_hidden)
             {
                 if initial {
@@ -223,52 +215,73 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             if st.app.job.is_none() {
                 st.app.warmed = false;
             }
-            st.busy = [false; 2];
             st.buffer_damage = [crate::render::Damage::FULL; 2];
             st.configured = false;
             st.frame = false;
-            view = Some(create_view());
+            view = Some(create_view()?);
             st.app.ui.reopen(Instant::now());
             st.app.dirty = true;
             continue;
         }
+        if st.view_closed {
+            st.view_closed = false;
+            if capture.is_some() || st.pending_capture.is_some() {
+                continue;
+            }
+            let was_configured = st.configured;
+            if view.take().is_some() {
+                st.reset_view_interaction(&mut focus);
+            }
+            if !was_configured {
+                st.unconfigured_closes = st.unconfigured_closes.saturating_add(1);
+            } else {
+                st.unconfigured_closes = 0;
+            }
+            if !st.app.ui.closing() && !st.done {
+                if st.unconfigured_closes >= 3 {
+                    crate::log::line(
+                        "wayland: surface closed repeatedly without configure; hiding overlay",
+                    );
+                    st.unconfigured_closes = 0;
+                    st.app.ui.close(now);
+                } else if let Ok(recreated) = create_view() {
+                    view = Some(recreated);
+                    st.app.dirty = true;
+                } else {
+                    crate::log::line(
+                        "wayland: failed to recreate layer surface after output removal",
+                    );
+                    st.app.ui.close(now);
+                }
+            }
+        }
         if st.grab_cleared || st.app.ui.closing() {
             if let Some(g) = focus.take() {
+                st.focus_gen = st.focus_gen.wrapping_add(1);
                 g.destroy();
             }
             st.grab_cleared = false;
         }
-        if st.app.ui.closed(now)
-            && let Some((surface, panel, buffers)) = view.take()
-        {
-            if let Some(g) = focus.take() {
-                g.destroy();
-            }
-            for buf in buffers {
-                buf.destroy();
-            }
-            panel.destroy();
-            surface.destroy();
-            st.busy = [false; 2];
-            st.buffer_damage = [crate::render::Damage::FULL; 2];
-            st.configured = false;
-            st.frame = false;
-            st.repeat = None;
-            st.scroll_accum = 0.;
-            st.devices.serial = None;
-            st.pointer = (-1., -1.);
-            st.bounds = Bounds::new(0., 0.);
+        if st.app.ui.closed(now) && view.take().is_some() {
+            st.reset_view_interaction(&mut focus);
             st.app.discovery = None;
             st.app.ui.refreshing = false;
         }
         if view.is_none() || st.app.ui.closing() {
             st.app.paste = None;
-        } else if let Some(text) = PasteJob::finish(&mut st.app.paste, &st.app.ui.draft) {
-            st.app.ui.insert(now, &text);
+        } else if let Some(outcome) = PasteJob::finish(&mut st.app.paste, &st.app.ui.draft) {
+            match outcome {
+                PasteOutcome::Text(text) => st.app.ui.insert(now, &text),
+                PasteOutcome::Oversize => st.app.ui.notify("Paste exceeds 8192-byte limit"),
+                PasteOutcome::Empty => st.app.ui.notify("Clipboard has no text"),
+                PasteOutcome::Failed => st.app.ui.notify("Paste failed"),
+                PasteOutcome::Changed => st.app.ui.notify("Draft changed; paste discarded"),
+            }
             st.app.dirty = true;
         }
         let action = CopyJob::finish(&mut st.app.copy);
         st.finish_copy(action, now);
+        st.app.opener.reap();
         if let Some(copied_at) = st.app.copied_at
             && now.saturating_duration_since(copied_at) >= Duration::from_millis(1500)
         {
@@ -291,7 +304,12 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         st.app.check_models();
         // Warm once per conversation. An idle failure is retried only on
         // submission, never in an unattended restart loop.
-        if view.is_some() && !st.app.warmed && !st.app.ui.closing() && !st.app.ui.picker.open {
+        if view.is_some()
+            && st.app.stopping.is_none()
+            && !st.app.warmed
+            && !st.app.ui.closing()
+            && !st.app.ui.picker.open
+        {
             st.app.warmed = true;
             if st.app.ensure_session().is_err() {
                 crate::log::line("agy: session warmup failed");
@@ -303,11 +321,18 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             st.press(key);
             st.repeat = st.period.map(|delay| (key, now + delay));
         }
-        if let Some((surface, _, buffers)) = &view
+        if let Some(View {
+            surface,
+            buffers,
+            pixels,
+            ..
+        }) = &mut view
             && st.configured
             && st.app.dirty
             && !st.frame
-            && let Some(i) = st.busy.iter().position(|b| !*b)
+            && let Some(i) = buffers
+                .iter()
+                .position(|(_, busy)| !busy.load(std::sync::atomic::Ordering::Relaxed))
         {
             st.app.flush_stream();
             let b = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
@@ -325,8 +350,10 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 region.destroy();
             }
             st.bounds = b;
-            st.busy[i] = true;
-            surface.attach(Some(&buffers[i]), 0, 0);
+            buffers[i]
+                .1
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            surface.attach(Some(&buffers[i].0), 0, 0);
             if !copy_rect.is_empty() {
                 surface.damage_buffer(
                     copy_rect.x as i32,
@@ -343,14 +370,16 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     && st.app.stream_changed);
             st.app.stream_changed = false;
             if st.frame {
-                surface.frame(&q, ());
+                st.frame_gen = st.frame_gen.wrapping_add(1);
+                surface.frame(&q, st.frame_gen);
             }
             surface.commit();
             if focus.is_none()
                 && !st.app.ui.closing()
                 && let Some(manager) = &grab_manager
             {
-                let g = manager.create_grab(&q, ());
+                st.focus_gen = st.focus_gen.wrapping_add(1);
+                let g = manager.create_grab(&q, st.focus_gen);
                 g.add_surface(surface);
                 g.commit();
                 focus = Some(g);
@@ -361,10 +390,12 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let mut fds: [PollFd<'_>; 10] = std::array::from_fn(|_| PollFd::new(&conn, PollFlags::IN));
+        let mut fds: [PollFd<'_>; 16] = std::array::from_fn(|_| PollFd::new(&conn, PollFlags::IN));
         fds[1] = PollFd::new(&ipc_server.listener, PollFlags::IN);
         let mut nfds = 2usize;
         for ready in [
+            st.app.saving.as_ref().map(|w| &w.ready),
+            st.app.stopping.as_ref().map(|w| &w.ready),
             capture.as_ref().map(|w| &w.ready),
             st.app.copy.as_ref().map(|c| &c.worker.ready),
             st.app.paste.as_ref().map(|p| &p.worker.ready),
@@ -440,11 +471,23 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         } else {
             timeout
         };
-        let background_due = ipc_server.pending().then_some(Duration::from_millis(10));
+        let background_due = ipc_server
+            .pending()
+            .then_some(Duration::from_millis(10))
+            .or_else(|| {
+                st.app
+                    .opener
+                    .has_active()
+                    .then_some(Duration::from_millis(250))
+            });
         let copied_due = st.app.copied_at.map(|at| {
             Duration::from_millis(1500).saturating_sub(now_poll.saturating_duration_since(at))
         });
         let timeout = [
+            st.app
+                .ui
+                .notice
+                .map(|(_, until)| until.saturating_duration_since(now_poll)),
             timeout,
             copied_due,
             background_due,
@@ -485,48 +528,40 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 ipc::Command::Toggle
                 | ipc::Command::ToggleWithScreen
                 | ipc::Command::ToggleRegion => {
-                    if capture.is_some() {
-                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                        st.app.ui.close(Instant::now());
-                        return ipc::Reply::Ok;
+                    if capture.is_some() || st.pending_capture.is_some() {
+                        if incoming == ipc::Command::Toggle {
+                            st.dismiss(Instant::now());
+                            return ipc::Reply::Ok;
+                        }
+                        return ipc::Reply::Busy;
                     }
-                    if st.app.ui.closing() {
-                        if view.is_none() || incoming != ipc::Command::Toggle {
-                            st.app.ui.style = Style::load();
-                            st.app.config = crate::config::Config::load();
-                            let cap_req = match incoming {
-                                ipc::Command::ToggleWithScreen => {
-                                    Some(crate::capture::CaptureRequest::Full)
-                                }
-                                ipc::Command::ToggleRegion => {
-                                    Some(crate::capture::CaptureRequest::Region)
-                                }
-                                _ => crate::capture::CaptureRequest::from_mode(
-                                    st.app.config.screen_capture,
-                                ),
-                            };
-                            if let Some(req) = cap_req {
-                                // Queue capture outside poll_commands so the IPC client
-                                // gets its Reply::Ok immediately instead of timing out.
-                                st.pending_capture = Some(req);
-                                return ipc::Reply::Ok;
-                            }
+                    if st.app.ui.closing() || incoming != ipc::Command::Toggle {
+                        let (cfg, reason) = crate::config::Config::load_with_reason();
+                        let config_ok = cfg.is_some();
+                        st.app.reload_config_with_reason(cfg, reason);
+                        st.app.ui.style = Style::load();
+                        st.pending_capture = capture_request(incoming, &st.app.config, config_ok);
+                        if st.pending_capture.is_none() {
                             if st.app.job.is_none() {
                                 st.app.warmed = false;
                             }
-                            st.configured = false;
-                            st.busy = [false; 2];
-                            view = Some(create_view());
+                            st.app.ui.reopen(Instant::now());
                         }
-                        st.app.ui.reopen(Instant::now());
                     } else {
-                        st.pending_capture = None;
-                        st.app.ui.close(Instant::now());
+                        st.dismiss(Instant::now());
                     }
                     st.app.dirty = true;
                     ipc::Reply::Ok
                 }
             });
+        }
+        if view.is_none()
+            && capture.is_none()
+            && st.pending_capture.is_none()
+            && !st.app.ui.closing()
+            && !st.done
+        {
+            view = Some(create_view()?);
         }
         if wayland_ready {
             match guard.read() {
@@ -540,61 +575,97 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     if let Some(g) = focus {
         g.destroy();
     }
-    if let Some((surface, panel, buffers)) = view {
-        for buf in buffers {
-            buf.destroy();
-        }
-        panel.destroy();
-        surface.destroy();
+    st.app.stop_job_async();
+    if let Some(stop) = st.app.stopping.take() {
+        let _ = stop.join();
     }
-    pool.destroy();
+    if let Some(save) = st.app.saving.take() {
+        let _ = save.join();
+    }
+    drop(view);
     queue.flush()?;
     Ok(())
 }
 
 impl State {
-    pub(super) fn finish_copy(&mut self, action: Option<Action>, now: Instant) {
-        match action {
-            Some(Action::Cut(text, range))
+    fn reset_view_interaction(&mut self, focus: &mut Option<grab::HyprlandFocusGrabV1>) {
+        if let Some(g) = focus.take() {
+            g.destroy();
+        }
+        self.buffer_damage = [crate::render::Damage::FULL; 2];
+        self.configured = false;
+        self.frame = false;
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        self.focus_gen = self.focus_gen.wrapping_add(1);
+        self.repeat = None;
+        self.scroll_accum = 0.;
+        self.devices.serial = None;
+        self.pointer = (-1., -1.);
+        self.pressed_link = None;
+        self.app.ui.hovered_url = None;
+        self.bounds = Bounds::new(0., 0.);
+    }
+
+    pub(super) fn finish_copy(&mut self, outcome: Option<CopyOutcome>, now: Instant) {
+        match outcome {
+            Some(CopyOutcome::Done(Action::Cut(text, range)))
                 if self.app.ui.draft.text == text && self.app.ui.draft.range() == range =>
             {
                 self.app.ui.draft.insert("");
                 self.app.dirty = true;
             }
-            Some(Action::Code(idx, code))
+            Some(CopyOutcome::Done(Action::Code(idx, code)))
                 if self
                     .layout
                     .copy_targets
                     .get(idx)
                     .is_some_and(|t| t.code == code) =>
             {
-                self.app.ui.copied_block = Some(code);
+                let live = self.layout.copy_targets[idx].code.clone();
+                self.app.ui.copied_block = Some(live);
                 self.app.copied_at = Some(now);
+                self.app.dirty = true;
+            }
+            Some(CopyOutcome::Failed) => {
+                self.app.ui.notify("Copy failed");
                 self.app.dirty = true;
             }
             _ => {}
         }
     }
 
+    fn dismiss(&mut self, now: Instant) {
+        self.pending_capture = None;
+        self.capture_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.app.ui.close(now);
+        self.app.dirty = true;
+    }
+
     fn new(ui: Ui) -> Self {
         Self {
             app: crate::app::App::new(ui),
             grab_cleared: false,
+            focus_gen: 0,
+            frame_gen: 0,
             devices: Devices::default(),
             layout: Layout::default(),
             bounds: Bounds::new(0., 0.),
             pointer: (-1., -1.),
+            pressed_link: None,
             scroll_accum: 0.,
             caret_timer: Instant::now(),
+            capture_cancel: Default::default(),
             pending_capture: None,
             keyboard: None,
             repeat: None,
             repeat_delay: Duration::from_millis(400),
             period: None,
-            busy: [false; 2],
             buffer_damage: [crate::render::Damage::FULL; 2],
             configured: false,
             frame: false,
+            view_closed: false,
+            unconfigured_closes: 0,
             done: false,
         }
     }

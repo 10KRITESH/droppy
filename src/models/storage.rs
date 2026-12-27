@@ -1,4 +1,4 @@
-use super::{Choice, validate_id};
+use super::Choice;
 use anyhow::{Result, bail};
 use rustix::fs::OFlags;
 use std::{fs, os::unix::fs::OpenOptionsExt, path::PathBuf};
@@ -25,18 +25,12 @@ fn read_choice(path: &std::path::Path) -> Option<Choice> {
     if buf.len() > 4096 {
         return None;
     }
-    let choice: Choice = serde_json::from_slice(&buf).ok()?;
-    if !validate_id(&choice.id)
-        || choice.family.trim().is_empty()
-        || choice.family.len() > 128
-        || choice.effort.len() > 64
-    {
+    let Ok(choice) = serde_json::from_slice::<Choice>(&buf) else {
+        crate::log::line("models: invalid saved model.json; using default");
         return None;
-    }
-    if choice.id.chars().any(char::is_control)
-        || choice.family.chars().any(char::is_control)
-        || choice.effort.chars().any(char::is_control)
-    {
+    };
+    if !choice.valid() {
+        crate::log::line("models: saved model.json failed validation; using default");
         return None;
     }
     Some(choice)
@@ -44,8 +38,8 @@ fn read_choice(path: &std::path::Path) -> Option<Choice> {
 pub(super) fn save(path: &std::path::Path, choice: &Choice) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::DirBuilderExt;
-    if !validate_id(&choice.id) {
-        bail!("Invalid model ID");
+    if !choice.valid() {
+        bail!("Invalid model choice");
     }
     let parent = path
         .parent()
@@ -90,5 +84,17 @@ mod tests {
         assert!(read_choice(&link).is_none());
         fs::write(&path, vec![b' '; 4097]).unwrap();
         assert!(read_choice(&path).is_none());
+        let bad = Choice {
+            family: "x".repeat(129),
+            ..Choice::default()
+        };
+        assert!(save(&path, &bad).is_err());
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(read_choice(&path).is_none());
+        let bad_ctrl = Choice {
+            effort: "low\n".into(),
+            ..Choice::default()
+        };
+        assert!(save(&path, &bad_ctrl).is_err());
     }
 }

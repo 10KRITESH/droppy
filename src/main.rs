@@ -34,7 +34,7 @@ fn main() -> Result<()> {
         Some("--preview") => devtools::preview(args.get(2).map(std::path::Path::new)),
         Some("--bench") => devtools::benchmark(),
         _ => anyhow::bail!(
-            "Usage: dropy [--toggle | --with-screen | --region | --status | --quit | --preview [frames-directory] | --bench]"
+            "Usage: dropy [--toggle | --with-screen | --region | --status | --quit | --preview frames-directory | --bench]"
         ),
     }
 }

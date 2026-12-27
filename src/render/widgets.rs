@@ -201,69 +201,77 @@ pub fn header(
     if t > 0. {
         let m = &ui.picker.active;
         let x = b.x + 56.;
-        let hc = match cache.as_mut() {
-            Some(c) if c.id == m.id && c.family == m.family && c.effort == m.effort => c,
-            _ => {
-                let (name, name_w) = fitted(
-                    f,
-                    m.title(),
-                    -15.5,
-                    if m.effort.is_empty() { 178. } else { 136. },
+        if let Some((message, _)) = ui.notice {
+            let (text, _) = fitted(f, message, 13., 234.);
+            label(p, f, &text, x, cy + 4., 13., &paint(s.blue, t));
+        } else if let Some(url) = &ui.hovered_url {
+            let (text, _) = fitted(f, url, 12.5, 234.);
+            label(p, f, &text, x, cy + 4., 12.5, &paint(s.blue, t * 0.9));
+        } else {
+            let hc = match cache.as_mut() {
+                Some(c) if c.id == m.id && c.family == m.family && c.effort == m.effort => c,
+                _ => {
+                    let (name, name_w) = fitted(
+                        f,
+                        m.title(),
+                        -15.5,
+                        if m.effort.is_empty() { 178. } else { 136. },
+                    );
+                    let effort_src = if m.effort.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {}", m.effort)
+                    };
+                    let (effort_label, effort_w) = fitted(f, &effort_src, 14., 62.);
+                    *cache = Some(HeaderCache {
+                        id: m.id.clone(),
+                        family: m.family.clone(),
+                        effort: m.effort.clone(),
+                        name,
+                        name_w,
+                        effort_label,
+                        effort_w,
+                    });
+                    cache.as_mut().expect("header cached")
+                }
+            };
+            let (w, ew) = (hc.name_w, hc.effort_w);
+            if ui.hover == Hit::Model || ui.picker.open {
+                fill(
+                    p,
+                    &round(x - 7., cy - 15., w + ew + 38., 30., 10.),
+                    &paint(s.ink, t * 0.085),
                 );
-                let effort_src = if m.effort.is_empty() {
-                    String::new()
-                } else {
-                    format!("  {}", m.effort)
-                };
-                let (effort_label, effort_w) = fitted(f, &effort_src, 14., 62.);
-                *cache = Some(HeaderCache {
-                    id: m.id.clone(),
-                    family: m.family.clone(),
-                    effort: m.effort.clone(),
-                    name,
-                    name_w,
-                    effort_label,
-                    effort_w,
-                });
-                cache.as_mut().expect("header cached")
             }
-        };
-        let (w, ew) = (hc.name_w, hc.effort_w);
-        if ui.hover == Hit::Model || ui.picker.open {
-            fill(
+            label(p, f, &hc.name, x, cy + 5., -15.5, &paint(s.ink, t));
+            label(
                 p,
-                &round(x - 7., cy - 15., w + ew + 38., 30., 10.),
-                &paint(s.ink, t * 0.085),
-            );
-        }
-        label(p, f, &hc.name, x, cy + 5., -15.5, &paint(s.ink, t));
-        label(
-            p,
-            f,
-            &hc.effort_label,
-            x + w,
-            cy + 5.,
-            14.,
-            &paint(s.ink, t * 0.68),
-        );
-        let chevron = x + w + ew + 13.;
-        let d = if ui.picker.open { -1.65 } else { 1.65 };
-        if !ui.chat.waiting {
-            line(
-                p,
-                &[
-                    (chevron - 3.5, cy - d),
-                    (chevron, cy + d),
-                    (chevron + 3.5, cy - d),
-                ],
-                1.5,
+                f,
+                &hc.effort_label,
+                x + w,
+                cy + 5.,
+                14.,
                 &paint(s.ink, t * 0.68),
             );
+            let chevron = x + w + ew + 13.;
+            let d = if ui.picker.open { -1.65 } else { 1.65 };
+            if !ui.chat.waiting {
+                line(
+                    p,
+                    &[
+                        (chevron - 3.5, cy - d),
+                        (chevron, cy + d),
+                        (chevron + 3.5, cy - d),
+                    ],
+                    1.5,
+                    &paint(s.ink, t * 0.68),
+                );
+            }
         }
         let badge_w = b.badge_width();
         let badge_x = right - 92. - badge_w;
         let pill = round(badge_x - 8., cy - 13., badge_w + 6., 26., 10.);
-        if ui.hover == Hit::AutoApprove && !ui.chat.waiting {
+        if ui.hover == Hit::AutoApprove && ui.approval_available() {
             fill(p, &pill, &paint(s.ink, t * 0.085));
         } else {
             stroke(

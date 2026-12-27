@@ -1,17 +1,17 @@
 # Dropy
 
-Press **Super + I** for the Rust chat overlay. Press **Enter** to send and **Shift + Enter** for a line break. Click the arrow to send or the square to stop. Scroll through replies with the wheel, touchpad, or Page Up and Page Down. Details shows the full error when a turn fails.
+Press **Super + I** for the Rust chat overlay. Press **Enter** to send and **Shift + Enter** for a line break. Click the arrow to send or the square to stop. Scroll through replies with the wheel, touchpad, or Page Up and Page Down. Details shows the retained error text (stderr is capped at a 4 KiB tail and long details are truncated for display).
 
 **Click the model name or the orb, or press Ctrl + M**, to open the model picker between turns. Select a model, then a reasoning level. The picker runs `agy models` on demand using exact variant IDs. Refresh shows live progress (`Refreshing…`). Selections persist in `~/.local/state/dropy/model.json`.
 
 ## Screen awareness
 
-When opened, Dropy captures the screen **before** showing its overlay (using native `zwlr_screencopy_manager_v1`, with automatic `grim` fallback) and keeps the downscaled JPEG q80 image in memory until submission or dismissal. Submitted images go to AGY, whose own retention settings apply. A removable thumbnail chip appears above the composer with the active window title.
+Capture is manual by default. With automatic capture enabled, Dropy captures the screen **before** showing its overlay (using native `zwlr_screencopy_manager_v1`, with automatic `grim` fallback) and keeps the downscaled JPEG q80 image in memory until submission or dismissal. Submitted images go to AGY, whose own retention settings apply. A removable thumbnail chip appears above the composer with the active window title.
 
 - Screenshots are **one-shot** per open and clear automatically after your first submitted message.
 - Click the chip (or press **Ctrl + Shift + X**, or **Backspace** on an empty draft) to drop it before sending.
 - Press **Ctrl + Shift + S** to recapture the screen or **Ctrl + Shift + R** for interactive region capture (`slurp`).
-- Full-screen and window capture require Hyprland window information. Dropy checks before and after capture and skips the attachment if any visible window on any display matches the ignore list, the focused window or monitor changes, or the checks fail. Older compositors without visibility information may cause extra skips. Window mode requires valid geometry.
+- Full-screen and window capture require Hyprland window information. Dropy checks before and after capture and skips the attachment if any visible window on any display matches the ignore list, the focused window or monitor changes, or the checks fail. Older compositors without visibility information may cause extra skips. Window mode captures a composited rectangle and requires valid geometry. Because checks run outside the compositor, transient private windows between snapshots and layer-shell overlays (such as notification popups or `pinentry`) may still appear in the image.
 - Region selection is explicit and bypasses the window filter. Check the selected area before sending. Use manual mode for sensitive desktops because window titles and visibility checks cannot detect every private pixel.
 - Image bytes are never counted toward Dropy's local context rollover limits.
 
@@ -21,12 +21,12 @@ Optional `~/.config/dropy/config.toml`:
 
 ```toml
 auto_approve_default = false
-screen_capture = "auto" # "auto" | "window" | "manual"
+screen_capture = "manual" # "auto" | "window" | "manual"
 max_image_width = 1280
 ignore_windows = ["keepassxc", "1password", "bitwarden", "seahorse", "private browsing", "incognito"]
 ```
 
-Missing settings use the defaults above. Invalid or unreadable configuration, including unknown keys, disables automatic capture and auto-approval. Custom ignore patterns extend the built-in list.
+Missing settings use the defaults above. Invalid or unreadable configuration, including unknown keys, disables automatic capture and auto-approval. Custom ignore patterns extend the built-in list. At most 64 nonblank entries of up to 128 UTF-8 bytes each are accepted. Exceeding either limit invalidates the whole configuration. An invalid reload also stops an elevated AGY client.
 
 Diagnostic events (no prompts, replies, or screenshots) are written to a capped rotating log at `~/.local/state/dropy/dropy.log`.
 
@@ -35,8 +35,8 @@ Diagnostic events (no prompts, replies, or screenshots) are written to a capped 
 | Input | Effect |
 | --- | --- |
 | Super + I or outside click | Toggle or hide the UI. Submitted work keeps running. |
-| Enter / Shift + Enter | Send (or retry on error) / insert a line break. |
-| Ctrl + C / Ctrl + Shift + C | Copy selection (or latest answer) / always copy latest answer. |
+| Enter / Shift + Enter | Send / insert a line break. After an error, Enter on an empty draft restores the question for review and discards any attachment. Press Enter again to send. |
+| Ctrl + C / Ctrl + Shift + C | Copy selection (or latest non-error answer) / copy latest non-error answer. Editing and copy shortcuts are disabled while the model picker is open. |
 | Ctrl + X / Ctrl + V | Cut / paste via `wl-copy` and `wl-paste`. |
 | Ctrl + Z / Ctrl + Shift + Z | Undo / redo in the draft input. |
 | Ctrl + Left/Right, Ctrl + Backspace/W/Delete | Word navigation and word deletion. |
@@ -44,8 +44,8 @@ Diagnostic events (no prompts, replies, or screenshots) are written to a capped 
 | Esc | Close the model menu, otherwise stop the current local request and hide. |
 | Ctrl + N | Stop the local request and start a clean conversation. |
 | Ctrl + Q or × | Quit both Dropy and the local AGY client. |
-| `~/personal_apps/dropy/toggle --with-screen` | Open with full-screen capture via Unix socket IPC. |
-| `~/personal_apps/dropy/toggle --region` | Open with `slurp` region capture via Unix socket IPC. |
+| `~/personal_apps/dropy/toggle --with-screen` | Open or recapture with full-screen capture via Unix socket IPC (returns `{"status":"busy"}` if a capture is already active). |
+| `~/personal_apps/dropy/toggle --region` | Open or recapture with `slurp` region capture via Unix socket IPC (returns `{"status":"busy"}` if a capture is already active). |
 | `~/personal_apps/dropy/toggle --status` | Print live JSON status from the running instance. |
 | `~/personal_apps/dropy/toggle --quit` | Quit even when hidden. |
 
@@ -53,13 +53,13 @@ Dropy requires a private, user-owned runtime directory. Single-instance IPC runs
 
 ## Safe mode & auto-approval
 
-**Safe mode is enabled by default.** Click the **Safe mode** / **Auto-approve** badge in the header between turns to toggle `--dangerously-skip-permissions` for the current session (restarts AGY while keeping Dropy's conversation ID). You can change the startup default with `auto_approve_default` in `~/.config/dropy/config.toml`.
+**Safe mode is enabled by default.** Click the fully expanded **Safe mode** badge before the first message of a new text-only chat to enable `--dangerously-skip-permissions`. Click **Auto-approve** between turns to turn it off. Sending an image, pressing Ctrl + N or reaching context rollover switches back to safe mode. Auto-approval allows AGY to act without asking. Use it only with trusted inputs. You can change the startup default with `auto_approve_default` in `~/.config/dropy/config.toml`.
 
 ## Runtime and privacy
 
-Use an AGY version with ACP image input, session resume and model selection. Dropy checks ~/.local/bin/agy and then PATH. Install the agent definition alongside the executable or set DROPY_DIR to the installation root. Both approval modes use the AGY terminal sandbox. Dropy cancels interactive permission requests it cannot display.
+Use an AGY version with ACP image input, session resume and model selection. Dropy checks ~/.local/bin/agy and then PATH. Install the agent definition alongside the executable or set DROPY_DIR to the installation root. The installation root must be absolute and contain `.agents/agents/dropy-chat.md`. Dropy passes `--sandbox` in both modes. AGY controls enforcement. Dropy cancels interactive permission requests it cannot display.
 
-After 32 completed turns or 96 KiB of conversation text, Dropy starts a new session with short quoted excerpts of the last three user requests. Model output cannot trigger rollover through a handoff tag. Responses stop with a visible notice at 1 MiB.
+After 32 completed turns or 96 KiB of conversation text, Dropy starts a new session with short quoted excerpts of the last three user requests. Model output cannot trigger rollover through a handoff tag. Responses stop at a UTF-8 boundary with a visible notice at 1 MiB. After a local stop, interrupted request or response cutoff, the next message starts a fresh AGY session. Earlier messages may remain visible locally. Stopping the local client cannot confirm that remote work has stopped.
 
 Absolute XDG_CONFIG_HOME, XDG_STATE_HOME and XDG_CACHE_HOME override the home directory defaults. Dropy optionally reads ryoku/colors.json from the cache directory and ryoku/shell.json from the configuration directory. Fontconfig supplies fallback fonts when the preferred local fonts are absent.
 
@@ -83,4 +83,4 @@ mv -f .toggle-new toggle
 ./toggle --preview "$(mktemp -d)"
 ```
 
-The renderer uses Rust, Wayland layer shell, Hyprland focus-grab, `zwlr_screencopy_manager_v1`, `tiny-skia`, cached glyph alpha masks, Inter + JetBrains Mono (lazy-loaded), and `libxkbcommon`. Code blocks render in monospace with a clickable **Copy** button; `http(s)://` links open via `xdg-open` while `file://` URLs and raw HTML tags are stripped.
+The renderer uses Rust, Wayland layer shell, Hyprland focus-grab, `zwlr_screencopy_manager_v1`, `tiny-skia`, cached glyph alpha masks, Inter + JetBrains Mono (font files resolved at startup, glyphs rasterized on demand), and `libxkbcommon`. Code blocks render in monospace with a clickable **Copy** button; `http(s)://` links open via `xdg-open` for supported Markdown links and preview their destination in the header on hover. Only HTTP and HTTPS destinations can launch an opener. Other URLs may remain visible as text.

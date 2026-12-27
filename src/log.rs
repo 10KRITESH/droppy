@@ -33,14 +33,24 @@ fn write_line(path: &Path, message: &str) {
     {
         return;
     }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let sanitized: String = message
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(512)
+        .collect();
+    let record = format!("[{ts}] {sanitized}\n");
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.is_file() {
             return;
         }
-        if meta.len() >= MAX_LOG_BYTES {
+        if meta.len().saturating_add(record.len() as u64) > MAX_LOG_BYTES {
             let rotated = path.with_extension("log.1");
-            let _ = fs::remove_file(&rotated);
-            let _ = fs::rename(path, rotated);
+            if fs::rename(path, rotated).is_err() {
+                return;
+            }
         }
     }
     let Ok(mut file) = fs::File::options()
@@ -52,20 +62,14 @@ fn write_line(path: &Path, message: &str) {
     else {
         return;
     };
-    if !file.metadata().is_ok_and(|m| m.is_file())
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len().saturating_add(record.len() as u64) <= MAX_LOG_BYTES)
         || rustix::fs::fchmod(&file, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).is_err()
     {
         return;
     }
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let sanitized: String = message
-        .chars()
-        .filter(|c| !c.is_control() || *c == ' ')
-        .take(512)
-        .collect();
-    let _ = writeln!(file, "[{ts}] {sanitized}");
+    let _ = file.write_all(record.as_bytes());
 }
 
 #[cfg(test)]
@@ -89,5 +93,14 @@ mod tests {
                 .unwrap()
                 .contains("after rotation")
         );
+        // Blocked rotation target (nonempty dir at log.1) must stop appending.
+        let blocked = dir.join("blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        let b_log = blocked.join("dropy.log");
+        let b_rot = blocked.join("dropy.log.1");
+        fs::create_dir_all(b_rot.join("keep")).unwrap();
+        fs::write(&b_log, vec![b'x'; MAX_LOG_BYTES as usize]).unwrap();
+        write_line(&b_log, "must not append");
+        assert_eq!(fs::metadata(&b_log).unwrap().len(), MAX_LOG_BYTES);
     }
 }

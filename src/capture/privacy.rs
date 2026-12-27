@@ -43,7 +43,21 @@ fn allowed(config: &Config, win: &ActiveWindow, clients: &[Client]) -> bool {
     found && !config.is_ignored_window(&win.class, &win.title)
 }
 
-pub(super) fn checked_desktop(config: &Config) -> Option<(ActiveWindow, HyprMonitor)> {
+pub(super) struct DesktopSnapshot {
+    pub(super) win: ActiveWindow,
+    pub(super) monitor: HyprMonitor,
+    visible_clients: Vec<(String, String, String)>,
+}
+
+impl PartialEq for DesktopSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.win == other.win
+            && self.monitor == other.monitor
+            && self.visible_clients == other.visible_clients
+    }
+}
+
+pub(super) fn checked_desktop(config: &Config) -> Option<DesktopSnapshot> {
     let win = active_window()?;
     let monitor = focused_monitor()?;
     let mut cmd = Command::new("hyprctl");
@@ -51,7 +65,20 @@ pub(super) fn checked_desktop(config: &Config) -> Option<(ActiveWindow, HyprMoni
     let bytes =
         crate::agy::run_stdout_bounded(cmd, 4 * 1024 * 1024, Duration::from_millis(300)).ok()?;
     let clients: Vec<Client> = serde_json::from_slice(&bytes).ok()?;
-    (!monitor.name.is_empty() && allowed(config, &win, &clients)).then_some((win, monitor))
+    if monitor.name.is_empty() || !allowed(config, &win, &clients) {
+        return None;
+    }
+    let mut visible_clients: Vec<_> = clients
+        .into_iter()
+        .filter(|c| c.mapped && !c.hidden && c.visible != Some(false))
+        .map(|c| (c.address, c.class, c.title))
+        .collect();
+    visible_clients.sort();
+    Some(DesktopSnapshot {
+        win,
+        monitor,
+        visible_clients,
+    })
 }
 
 fn active_window() -> Option<ActiveWindow> {

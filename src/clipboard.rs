@@ -1,21 +1,28 @@
 use crate::worker::Worker;
 // Clipboard & URL helpers backed by wl-copy / wl-paste / xdg-open.
-// Uses explicit argv (never shell interpolation) and bounded timeouts.
+// Uses explicit argv (never shell interpolation). Copy/paste enforce bounded timeouts;
+// URL openers are tracked in a bounded nonblocking reaper without killing detached browsers.
 use std::{
     io::Write,
     os::unix::process::CommandExt,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
 const MAX_PASTE_BYTES: usize = 64 * 1024;
 const PASTE_TIMEOUT: Duration = Duration::from_millis(500);
 const COPY_TIMEOUT: Duration = Duration::from_millis(300);
+const MAX_OPENERS: usize = 16;
 
 pub enum Action {
     Copy,
     Cut(String, std::ops::Range<usize>),
     Code(usize, std::sync::Arc<str>),
+}
+
+pub enum CopyOutcome {
+    Done(Action),
+    Failed,
 }
 
 pub struct CopyJob {
@@ -24,29 +31,29 @@ pub struct CopyJob {
 }
 
 impl CopyJob {
-    pub fn start(slot: &mut Option<Self>, text: &str, action: Action) {
+    pub fn start(slot: &mut Option<Self>, text: &str, action: Action) -> Result<(), &'static str> {
         if slot.is_some() {
-            return;
+            return Err("Copy already in progress");
         }
         let text = text.to_owned();
         let worker = Worker::spawn("dropy-copy", move || {
             copy_with(Command::new("wl-copy"), text.as_bytes())
-        });
-        if let Ok(worker) = worker {
-            *slot = Some(Self { worker, action });
-        }
+        })
+        .map_err(|_| "Copy failed to start")?;
+        *slot = Some(Self { worker, action });
+        Ok(())
     }
 
-    pub fn finish(slot: &mut Option<Self>) -> Option<Action> {
+    pub fn finish(slot: &mut Option<Self>) -> Option<CopyOutcome> {
         if !slot.as_ref()?.worker.is_finished() {
             return None;
         }
         let job = slot.take()?;
         if job.worker.join().unwrap_or(false) {
-            Some(job.action)
+            Some(CopyOutcome::Done(job.action))
         } else {
             crate::log::line("clipboard: copy failed");
-            None
+            Some(CopyOutcome::Failed)
         }
     }
 }
@@ -93,6 +100,15 @@ fn copy_with(mut command: Command, mut bytes: &[u8]) -> bool {
     false
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum PasteOutcome {
+    Text(String),
+    Changed,
+    Oversize,
+    Empty,
+    Failed,
+}
+
 pub struct PasteJob {
     pub worker: Worker<Option<String>>,
     draft: String,
@@ -100,29 +116,34 @@ pub struct PasteJob {
 }
 
 impl PasteJob {
-    pub fn start(draft: &crate::ui::Draft) -> Option<Self> {
-        let worker = Worker::spawn("dropy-paste", paste_text).ok()?;
-        Some(Self {
+    pub fn start(draft: &crate::ui::Draft) -> Result<Self, &'static str> {
+        let worker =
+            Worker::spawn("dropy-paste", paste_text).map_err(|_| "Paste failed to start")?;
+        Ok(Self {
             worker,
             draft: draft.text.clone(),
             range: draft.range(),
         })
     }
 
-    pub fn finish(slot: &mut Option<Self>, draft: &crate::ui::Draft) -> Option<String> {
+    pub fn finish(slot: &mut Option<Self>, draft: &crate::ui::Draft) -> Option<PasteOutcome> {
         if !slot.as_ref()?.worker.is_finished() {
             return None;
         }
         let job = slot.take()?;
         if draft.text != job.draft || draft.range() != job.range {
-            return None;
+            return Some(PasteOutcome::Changed);
         }
-        let text = job.worker.join().ok()??;
+        let text = match job.worker.join() {
+            Ok(Some(text)) => text,
+            Ok(None) => return Some(PasteOutcome::Empty),
+            Err(_) => return Some(PasteOutcome::Failed),
+        };
         if !draft.fits(&text) {
             crate::log::line("clipboard: paste exceeds draft capacity");
-            return None;
+            return Some(PasteOutcome::Oversize);
         }
-        Some(text)
+        Some(PasteOutcome::Text(text))
     }
 }
 
@@ -144,27 +165,55 @@ pub fn is_safe_url(url: &str) -> bool {
         && !url.chars().any(char::is_control)
 }
 
-pub fn open_url(url: &str) -> bool {
-    if !is_safe_url(url) {
-        return false;
+#[derive(Default)]
+pub struct UrlOpener {
+    active: Vec<Child>,
+}
+
+impl UrlOpener {
+    pub fn has_active(&self) -> bool {
+        !self.active.is_empty()
     }
-    let child = Command::new("xdg-open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
-    let Ok(mut child) = child else {
-        crate::log::line("clipboard: xdg-open failed to spawn");
-        return false;
-    };
-    std::thread::Builder::new()
-        .name("dropy-url".into())
-        .spawn(move || {
-            let _ = child.wait();
-        })
-        .is_ok()
+
+    pub fn reap(&mut self) {
+        self.active
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+
+    pub fn open(&mut self, url: &str) -> Result<(), &'static str> {
+        if !is_safe_url(url) {
+            return Err("Blocked unsafe link");
+        }
+        self.reap();
+        if self.active.len() >= MAX_OPENERS {
+            crate::log::line("clipboard: too many active xdg-open processes");
+            return Err("Too many links opening; try again");
+        }
+        let child = Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        match child {
+            Ok(child) => {
+                self.active.push(child);
+                Ok(())
+            }
+            Err(_) => {
+                crate::log::line("clipboard: xdg-open failed to spawn");
+                Err("Couldn’t open link")
+            }
+        }
+    }
+}
+
+impl Drop for UrlOpener {
+    fn drop(&mut self) {
+        // Reap finished wrappers without killing detached browsers.
+        self.reap();
+    }
 }
 
 #[cfg(test)]
@@ -193,7 +242,9 @@ mod tests {
         });
         draft.insert("new");
         while job.is_some() {
-            assert_eq!(PasteJob::finish(&mut job, &draft), None);
+            if let Some(outcome) = PasteJob::finish(&mut job, &draft) {
+                assert_eq!(outcome, PasteOutcome::Changed);
+            }
             std::thread::yield_now();
         }
         assert_eq!(draft.text, "new");

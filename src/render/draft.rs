@@ -2,7 +2,11 @@ use super::*;
 
 impl Layout {
     pub(super) fn prepare(&mut self, f: &mut Font, d: &Draft) -> usize {
-        self.stops.clear();
+        if self.stops_text == d.text && !self.stops_base.is_empty() {
+            return self.stops_rows;
+        }
+        self.stops_text.clone_from(&d.text);
+        self.stops_base.clear();
         let mut row = 0;
         let mut x = 0.;
         for (i, ch) in d.text.char_indices() {
@@ -11,7 +15,7 @@ impl Layout {
                 row += 1;
                 x = 0.;
             }
-            self.stops.push((i, x, row as f32 * ROW));
+            self.stops_base.push((i, x, row as f32 * ROW));
             if ch == '\n' {
                 row += 1;
                 x = 0.;
@@ -19,8 +23,9 @@ impl Layout {
                 x += w
             }
         }
-        self.stops.push((d.text.len(), x, row as f32 * ROW));
-        (row + 1).min(3)
+        self.stops_base.push((d.text.len(), x, row as f32 * ROW));
+        self.stops_rows = (row + 1).min(3);
+        self.stops_rows
     }
     pub(super) fn draft(
         &mut self,
@@ -50,19 +55,21 @@ impl Layout {
             (b.x + 57., TOP + 30., b.w - 148., 0.)
         };
         let (_, cx, caret) = self
-            .stops
+            .stops_base
             .iter()
             .copied()
             .find(|s| s.0 == d.cursor)
-            .or_else(|| self.stops.last().copied())
+            .or_else(|| self.stops_base.last().copied())
             .unwrap_or((0, 0., 0.));
         let lookahead = 16_f32.min(limit * 0.25);
         let dx = x - (cx - (limit - lookahead)).max(0.);
         let dy = y - (caret - lines * ROW).max(0.);
-        for s in &mut self.stops {
-            s.1 += dx;
-            s.2 += dy
-        }
+        self.stops.clear();
+        self.stops.extend(
+            self.stops_base
+                .iter()
+                .map(|&(i, px, py)| (i, px + dx, py + dy)),
+        );
         if alpha <= f32::EPSILON {
             return;
         }
@@ -93,7 +100,7 @@ impl Layout {
         }
         if d.text.is_empty() {
             let placeholder = if ui.retry() {
-                "Retry or ask something else…"
+                "Enter to review failed question…"
             } else if ui.chat.waiting {
                 "Draft a follow-up…"
             } else if ui.carried {

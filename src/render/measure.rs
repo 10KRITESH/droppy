@@ -17,6 +17,11 @@ impl Layout {
         self.revision = ui.revision;
         self.last_stream_format = Some(now);
         if self.history_revision != Some(ui.turn) {
+            if ui.history.is_empty() {
+                self.history_seqs.clear();
+                self.history_blocks.clear();
+            }
+            let min_retained = self.history_seqs.first().copied();
             let mut new_seqs = Vec::with_capacity(ui.history.len());
             let mut new_groups = Vec::with_capacity(ui.history.len());
             let mut prev_groups: Vec<Option<Vec<Block>>> = std::mem::take(&mut self.history_blocks)
@@ -26,6 +31,10 @@ impl Layout {
             let mut prev_seqs = std::mem::take(&mut self.history_seqs);
             let mut total = 0_f32;
             for past in &ui.history {
+                // Skip turns already evicted on an earlier measure so they are never re-parsed.
+                if min_retained.is_some_and(|min| past.seq < min) {
+                    continue;
+                }
                 new_seqs.push(past.seq);
                 if let Some(idx) = prev_seqs.iter().position(|&s| s == past.seq)
                     && let Some(mut group) = prev_groups[idx].take()
@@ -52,6 +61,33 @@ impl Layout {
                     total = next_top;
                     group.extend(ans_blocks);
                     new_groups.push(group);
+                }
+            }
+            // Enforce an aggregate row/span budget across cached history groups.
+            const MAX_HISTORY_COST: usize = 16_384;
+            let mut total_cost: usize = new_groups
+                .iter()
+                .map(|g| g.iter().map(transcript::block_cost).sum::<usize>())
+                .sum();
+            while new_groups.len() > 1 && total_cost > MAX_HISTORY_COST {
+                let dropped: usize = new_groups
+                    .remove(0)
+                    .iter()
+                    .map(transcript::block_cost)
+                    .sum();
+                new_seqs.remove(0);
+                total_cost = total_cost.saturating_sub(dropped);
+            }
+            if new_groups.len() < ui.history.len() {
+                total = 0.;
+                for (gi, group) in new_groups.iter_mut().enumerate() {
+                    for (index, blk) in group.iter_mut().enumerate() {
+                        if gi > 0 || blk.kind != Kind::Question {
+                            total += if index <= 1 { 14. } else { 10. };
+                        }
+                        blk.top = total;
+                        total += blk.height();
+                    }
                 }
             }
             self.history_seqs = new_seqs;

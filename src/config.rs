@@ -18,11 +18,11 @@ const DEFAULT_IMAGE_WIDTH: u32 = 1280;
 #[serde(rename_all = "lowercase")]
 pub enum ScreenMode {
     /// Capture the active monitor when opening Dropy via the keybind.
-    #[default]
     Auto,
     /// Capture only the focused window rectangle when opening Dropy.
     Window,
     /// Never auto-capture; capture only on explicit request/shortcut.
+    #[default]
     Manual,
 }
 
@@ -43,7 +43,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             auto_approve_default: false,
-            screen_capture: ScreenMode::Auto,
+            screen_capture: ScreenMode::Manual,
             max_image_width: DEFAULT_IMAGE_WIDTH,
             ignore_windows: vec![
                 "keepassxc".into(),
@@ -58,33 +58,42 @@ impl Default for Config {
 }
 
 impl Config {
-    pub fn load() -> Self {
+    pub fn load_with_reason() -> (Option<Self>, Option<&'static str>) {
         let Some(path) = config_path() else {
-            return Self::default();
+            return (None, Some("Config path unavailable; safe mode enabled"));
         };
-        Self::load_from(&path)
+        let (cfg, reason) = Self::load_from_with_reason(&path);
+        if cfg.is_none() {
+            crate::log::line(
+                "config: invalid or unreadable config.toml, automatic/--with-screen capture and approval disabled",
+            );
+        }
+        (cfg, reason)
     }
 
-    pub fn load_from(path: &Path) -> Self {
-        let safe = Self {
-            screen_capture: ScreenMode::Manual,
-            ..Self::default()
-        };
+    #[cfg(test)]
+    pub fn load_from(path: &Path) -> Option<Self> {
+        Self::load_from_with_reason(path).0
+    }
+
+    pub fn load_from_with_reason(path: &Path) -> (Option<Self>, Option<&'static str>) {
         let file = match fs::File::options()
             .read(true)
             .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
             .open(path)
         {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-            Err(_) => return safe,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Some(Self::default()), None);
+            }
+            Err(_) => return (None, Some("Config unreadable; safe mode enabled")),
         };
         let Ok(meta) = file.metadata() else {
-            return safe;
+            return (None, Some("Config unreadable; safe mode enabled"));
         };
         if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
             crate::log::line("config: skipped non-regular or oversized config.toml");
-            return safe;
+            return (None, Some("Config rejected; safe mode enabled"));
         }
         let mut text = String::new();
         if file
@@ -94,34 +103,29 @@ impl Config {
             || text.len() as u64 > MAX_CONFIG_BYTES
         {
             crate::log::line("config: failed reading config.toml");
-            return safe;
+            return (None, Some("Config unreadable; safe mode enabled"));
         }
-        match toml::from_str::<Config>(&text) {
-            Ok(mut cfg) => {
-                cfg.sanitize();
-                cfg
-            }
-            Err(_) => {
-                crate::log::line("config: invalid config.toml, automatic capture disabled");
-                safe
-            }
+        let Ok(mut cfg) = toml::from_str::<Config>(&text) else {
+            return (None, Some("Invalid config.toml; safe mode enabled"));
+        };
+        cfg.max_image_width = cfg.max_image_width.clamp(MIN_IMAGE_WIDTH, MAX_IMAGE_WIDTH);
+        cfg.ignore_windows.retain(|s| !s.trim().is_empty());
+        if cfg.ignore_windows.len() > 64 || cfg.ignore_windows.iter().any(|s| s.len() > 128) {
+            crate::log::line(
+                "config: ignore_windows permits 64 nonempty entries of at most 128 bytes each",
+            );
+            return (None, Some("ignore_windows limit exceeded; safe mode"));
         }
-    }
-
-    pub fn sanitize(&mut self) {
-        self.max_image_width = self.max_image_width.clamp(MIN_IMAGE_WIDTH, MAX_IMAGE_WIDTH);
-        self.ignore_windows
-            .retain(|s| !s.trim().is_empty() && s.len() <= 128);
-        self.ignore_windows.truncate(64);
         for pattern in Self::default().ignore_windows {
-            if !self
+            if !cfg
                 .ignore_windows
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(&pattern))
             {
-                self.ignore_windows.push(pattern);
+                cfg.ignore_windows.push(pattern);
             }
         }
+        (Some(cfg), None)
     }
 
     pub fn is_ignored_window(&self, class: &str, title: &str) -> bool {
@@ -162,7 +166,7 @@ mod tests {
             "screen_capture = \"window\"\nmax_image_width = 99999\nignore_windows = [\"vault\", \"\"]\n",
         )
         .unwrap();
-        let cfg = Config::load_from(&path);
+        let cfg = Config::load_from(&path).unwrap();
         assert_eq!(cfg.screen_capture, ScreenMode::Window);
         assert_eq!(cfg.max_image_width, MAX_IMAGE_WIDTH);
         assert!(!cfg.auto_approve_default);
@@ -173,15 +177,34 @@ mod tests {
     }
 
     #[test]
-    fn defaults_on_invalid_toml() {
+    fn rejects_invalid_toml() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_owned();
         let path = dir.join("config.toml");
         fs::write(&path, "screen_capture = invalid").unwrap();
-        let cfg = Config::load_from(&path);
-        assert_eq!(cfg.screen_capture, ScreenMode::Manual);
+        assert!(Config::load_from(&path).is_none());
         fs::write(&path, "screen_captur = 'manual'").unwrap();
-        assert_eq!(Config::load_from(&path).screen_capture, ScreenMode::Manual);
+        assert!(Config::load_from(&path).is_none());
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn privacy_policy_limits_are_atomic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        assert_eq!(
+            Config::load_from(&path).unwrap().screen_capture,
+            ScreenMode::Manual
+        );
+        for (count, size, valid) in [(64, 64, true), (65, 1, false), (1, 65, false)] {
+            let config = Config {
+                auto_approve_default: true,
+                screen_capture: ScreenMode::Auto,
+                ignore_windows: vec!["é".repeat(size); count],
+                ..Default::default()
+            };
+            fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+            assert_eq!(Config::load_from(&path).is_some(), valid);
+        }
     }
 }
