@@ -165,13 +165,17 @@ fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanP
     let mut x = 0_f32;
     let mut longest = 0_f32;
 
-    let flush_row = |rows: &mut Vec<Vec<SpanPiece>>,
+    let flush_row = |f: &mut Font,
+                     rows: &mut Vec<Vec<SpanPiece>>,
                      current: &mut Vec<SpanPiece>,
                      x: &mut f32,
                      longest: &mut f32| {
         if let Some(last) = current.last_mut() {
             let trimmed = last.text.trim_end_matches(' ');
             if trimmed.len() < last.text.len() {
+                let (kind, size) = span_face(last.style);
+                let spaces = (last.text.len() - trimmed.len()) as f32;
+                last.w = (last.w - spaces * f.advance_kind(' ', kind) * size / f.em).max(0.);
                 last.text.truncate(trimmed.len());
             }
         }
@@ -191,7 +195,7 @@ fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanP
         };
         for (line_idx, para) in span.text.split('\n').enumerate() {
             if line_idx > 0 {
-                flush_row(&mut rows, &mut current, &mut x, &mut longest);
+                flush_row(f, &mut rows, &mut current, &mut x, &mut longest);
             }
             for word in para.split_inclusive(' ') {
                 let word_w: f32 = word
@@ -200,7 +204,7 @@ fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanP
                     .sum::<f32>()
                     + if word.trim().is_empty() { 0. } else { pad * 2. };
                 if x + word_w > max_w && !current.is_empty() {
-                    flush_row(&mut rows, &mut current, &mut x, &mut longest);
+                    flush_row(f, &mut rows, &mut current, &mut x, &mut longest);
                 }
                 let start_x = x + if span.style == SpanStyle::Code {
                     pad
@@ -222,7 +226,7 @@ fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanP
                                 w: piece_w,
                             });
                         }
-                        flush_row(&mut rows, &mut current, &mut x, &mut longest);
+                        flush_row(f, &mut rows, &mut current, &mut x, &mut longest);
                         cur_x = if span.style == SpanStyle::Code {
                             pad
                         } else {
@@ -265,7 +269,7 @@ fn styled_rows(f: &mut Font, spans: &[StyledSpan], max_w: f32) -> (Vec<Vec<SpanP
         }
     }
     if !current.is_empty() || rows.is_empty() {
-        flush_row(&mut rows, &mut current, &mut x, &mut longest);
+        flush_row(f, &mut rows, &mut current, &mut x, &mut longest);
     }
     (rows, longest.ceil())
 }
@@ -381,7 +385,7 @@ pub fn draw_grouped(
             Hit::Link(i) => Some(i),
             _ => None,
         },
-        copied_idx: ui.copied_block,
+        copied_idx: ui.copied_block.as_ref().map(|c| c.as_ptr() as usize),
         waiting_tick: if ui.chat.waiting && ui.chat.answer.is_empty() {
             (ctx.seconds, (ctx.phase * 120.).round() as i32)
         } else {
@@ -446,7 +450,11 @@ pub fn draw_grouped(
             }
             if y >= top - 4. && y + 20. <= top + view {
                 let copy_idx = ctx.copy_targets.len();
-                let is_copied = ui.copied_block == Some(copy_idx);
+                let is_copied = ui
+                    .copied_block
+                    .as_ref()
+                    .zip(block.raw_code.as_ref())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
                 let is_hot = ui.hover == Hit::CopyCode(copy_idx);
                 let btn_label = if is_copied { "Copied" } else { "Copy" };
                 let bx = right - if is_copied { 48. } else { 36. };

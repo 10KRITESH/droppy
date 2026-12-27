@@ -2,9 +2,7 @@ use anyhow::{Result, bail};
 use rustix::fs::{OFlags, fcntl_setfl};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    os::unix::{fs::OpenOptionsExt, process::CommandExt},
-    path::PathBuf,
+    os::unix::process::CommandExt,
     process::{Child, ChildStderr, ChildStdout, Stdio},
     time::{Duration, Instant},
 };
@@ -23,7 +21,7 @@ pub struct Choice {
 impl Default for Choice {
     fn default() -> Self {
         Self {
-            id: "Gemini Helium (Low)".into(),
+            id: "gemini-helium-low".into(),
             family: "Gemini Helium".into(),
             effort: "Low".into(),
         }
@@ -47,67 +45,20 @@ pub fn validate_id(id: &str) -> bool {
         return false;
     }
     id.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "._- /()".contains(c))
+        .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
         && !id.chars().any(|c| c.is_control())
 }
 
 fn validate_catalog_id(id: &str) -> bool {
-    id.contains('-') && !id.contains([' ', '(', ')']) && validate_id(id)
+    validate_id(id)
+        && !matches!(
+            id.to_ascii_lowercase().as_str(),
+            "available" | "models" | "model" | "id" | "name"
+        )
 }
 
-fn location() -> Option<PathBuf> {
-    Some(crate::config::state_dir()?.join("model.json"))
-}
-fn saved() -> Option<Choice> {
-    let choice: Choice = serde_json::from_slice(&fs::read(location()?).ok()?).ok()?;
-    if !validate_id(&choice.id)
-        || choice.family.trim().is_empty()
-        || choice.family.len() > 128
-        || choice.effort.len() > 64
-    {
-        return None;
-    }
-    if choice.id.chars().any(char::is_control)
-        || choice.family.chars().any(char::is_control)
-        || choice.effort.chars().any(char::is_control)
-    {
-        return None;
-    }
-    Some(choice)
-}
-fn save(choice: &Choice) {
-    if !validate_id(&choice.id) {
-        return;
-    }
-    if let Some(path) = location()
-        && let Some(parent) = path.parent()
-        && fs::create_dir_all(parent).is_ok()
-    {
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let Ok(payload) = serde_json::to_vec(choice) else {
-            return;
-        };
-        let opened = fs::File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(&tmp);
-        if let Ok(mut f) = opened {
-            use std::io::Write;
-            if f.write_all(&payload).is_ok() && f.sync_all().is_ok() {
-                drop(f);
-                if fs::rename(&tmp, path).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                }
-            } else {
-                drop(f);
-                let _ = fs::remove_file(&tmp);
-            }
-        }
-    }
-}
-
+mod storage;
+use storage::{location, save, saved};
 pub type Catalog = Vec<Vec<Choice>>;
 pub fn parse(text: &str) -> Catalog {
     let mut groups: Catalog = vec![];
@@ -140,13 +91,14 @@ pub fn parse(text: &str) -> Catalog {
             .to_lowercase();
         let (family, effort) = if levels.contains(&level.as_str()) {
             let mut family = paren.map_or(label, |(base, _)| base).to_owned();
-            for sep in ["-", " "] {
+            for sep in [" - ", "-", " "] {
                 let ending = format!("{sep}{level}");
                 if family.len() >= ending.len()
                     && family.is_char_boundary(family.len() - ending.len())
                     && family[family.len() - ending.len()..].eq_ignore_ascii_case(&ending)
                 {
                     family.truncate(family.len() - ending.len());
+                    break;
                 }
             }
             let mut name = level;
@@ -199,11 +151,15 @@ impl Discovery {
             .spawn()?;
         let out = child.stdout.take();
         let err = child.stderr.take();
-        if let Some(ref o) = out {
-            let _ = fcntl_setfl(o, OFlags::NONBLOCK);
-        }
-        if let Some(ref e) = err {
-            let _ = fcntl_setfl(e, OFlags::NONBLOCK);
+        if out
+            .as_ref()
+            .is_none_or(|o| fcntl_setfl(o, OFlags::NONBLOCK).is_err())
+            || err
+                .as_ref()
+                .is_none_or(|e| fcntl_setfl(e, OFlags::NONBLOCK).is_err())
+        {
+            crate::agy::terminate_group(child, false);
+            bail!("Could not configure model discovery pipes");
         }
         Ok(Self {
             child: Some(child),
@@ -215,7 +171,7 @@ impl Discovery {
         })
     }
     pub fn check(&mut self) -> Result<Option<Catalog>> {
-        crate::agy::drain_pipe(&mut self.out, &mut self.data, MAX_CATALOG_BYTES, false);
+        crate::agy::drain_pipe(&mut self.out, &mut self.data, MAX_CATALOG_BYTES + 1, false);
         crate::agy::drain_pipe(&mut self.err, &mut self.stderr, MAX_ERR_BYTES, true);
         if self.start.elapsed() > Duration::from_secs(20) {
             bail!("Model lookup timed out")
@@ -227,7 +183,15 @@ impl Discovery {
             return Ok(None);
         };
         self.child = None;
-        crate::agy::drain_pipe(&mut self.out, &mut self.data, MAX_CATALOG_BYTES, false);
+        // The child has exited. Drain all remaining buffered output, with a hard cap.
+        if let Some(out) = self.out.take() {
+            use std::io::Read;
+            let remaining = MAX_CATALOG_BYTES + 1 - self.data.len();
+            out.take(remaining as u64).read_to_end(&mut self.data)?;
+        }
+        if self.data.len() > MAX_CATALOG_BYTES {
+            bail!("Model catalog too large");
+        }
         crate::agy::drain_pipe(&mut self.err, &mut self.stderr, MAX_ERR_BYTES, true);
         if !status.success() {
             let msg = String::from_utf8_lossy(&self.stderr).trim().to_owned();
@@ -295,6 +259,9 @@ impl Picker {
             self.first = self.first.min(i).max((i + 1).saturating_sub(VISIBLE));
         }
     }
+    pub fn first_level(&self) -> usize {
+        (self.level + 1).saturating_sub(VISIBLE)
+    }
     pub fn step(&mut self, delta: isize) {
         if self.groups.is_empty() {
             return;
@@ -322,13 +289,32 @@ impl Picker {
             return false;
         }
         self.active = choice.clone();
-        save(&self.active);
+        if !location().is_some_and(|path| save(&path, &self.active).is_ok()) {
+            crate::log::line("models: could not persist selection");
+        }
         true
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_and_paging() {
+        assert_eq!(Choice::default().id, "gemini-helium-low");
+        let groups = parse("o3  Reasoner\nfoo-low  Foo - Low\nfoo-high  Foo - High");
+        assert_eq!(groups[0][0].id, "o3");
+        assert_eq!(groups[1][0].family, "Foo");
+        assert_eq!(groups[1].len(), 2);
+        let mut p = Picker {
+            groups: vec![vec![Choice::default(); 8]],
+            right: true,
+            ..Default::default()
+        };
+        p.step(7);
+        assert_eq!(p.first_level(), 2);
+        p.step(-7);
+        assert_eq!(p.first_level(), 0);
+    }
     #[test]
     fn exact_variant_ids() {
         let c = parse(
@@ -355,7 +341,7 @@ mod tests {
         assert!(!validate_id("trailing-slash/"));
         assert!(!validate_id("double//slash"));
         assert!(validate_id("gemini-helium-low"));
-        assert!(validate_id("Gemini Helium (Low)"));
+        assert!(!validate_id("Gemini Helium (Low)"));
         assert!(validate_id("google/gemini-2.5-flash"));
         let parsed = parse("--evil-flag Evil\n../bad Bad\nok-low Ok (Low)\n");
         assert_eq!(parsed.len(), 1);

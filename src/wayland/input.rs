@@ -1,0 +1,332 @@
+use super::*;
+
+impl State {
+    pub(super) fn scroll(&mut self, delta: isize) {
+        if self.app.ui.picker.open {
+            self.app.ui.picker.right = self.pointer.0 >= self.bounds.x + 325.;
+            self.app.ui.picker.step(delta.signum());
+            self.app.dirty = true;
+            return;
+        }
+        let c = &mut self.app.ui.chat;
+        let next = c
+            .scroll
+            .saturating_add(delta)
+            .clamp(self.layout.min_scroll, self.layout.max_scroll);
+        if c.scroll != next {
+            c.scroll = next;
+            self.app.dirty = true
+        }
+    }
+    pub(super) fn press(&mut self, key: u32) {
+        use xkb::keysyms as k;
+        let Some(state) = self.keyboard.as_ref() else {
+            return;
+        };
+        let Some(raw_code) = key.checked_add(8) else {
+            return;
+        };
+        let code = xkb::Keycode::new(raw_code);
+        let sym = state.key_get_one_sym(code).raw();
+        let active = |name: &str| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
+        let shift = active(xkb::MOD_NAME_SHIFT);
+        let now = Instant::now();
+        self.app.dirty = true;
+        self.app.ui.caret_on = true;
+        self.caret_timer = now;
+        if self.app.ui.closing() {
+            return;
+        }
+        let ctrl = active(xkb::MOD_NAME_CTRL);
+        if ctrl && matches!(sym, k::KEY_q | k::KEY_Q) {
+            self.done = true;
+            return;
+        }
+        if ctrl && matches!(sym, k::KEY_n | k::KEY_N) {
+            let style = Style::load();
+            self.app.ui.reset_chat(style);
+            self.app.paste = None;
+            self.layout = Layout::default();
+            self.app.conversation = None;
+            self.app.context = Default::default();
+            self.app.stream.clear();
+            self.app.stream_changed = false;
+            self.app.stream_dirty = false;
+            self.app.stop_job_async();
+            self.app.discovery = None;
+            self.app.copied_at = None;
+            self.app.warmed = false;
+            self.repeat = None;
+            return;
+        }
+        if ctrl && matches!(sym, k::KEY_m | k::KEY_M) {
+            if self.app.ui.picker.open {
+                self.app.ui.picker.open = false
+            } else {
+                self.app.open_picker()
+            }
+            return;
+        }
+        if self.app.ui.picker.open && !active(xkb::MOD_NAME_LOGO) {
+            let p = &mut self.app.ui.picker;
+            match sym {
+                k::KEY_Escape => p.open = false,
+                k::KEY_Left => p.right = false,
+                k::KEY_Right => {
+                    if p.groups.get(p.family).is_some_and(|g| g.len() > 1) {
+                        p.right = true;
+                    }
+                }
+                k::KEY_Tab => {
+                    if p.groups.get(p.family).is_some_and(|g| g.len() > 1) {
+                        p.right = !p.right;
+                    }
+                }
+                k::KEY_Up => p.step(-1),
+                k::KEY_Down => p.step(1),
+                k::KEY_Return | k::KEY_KP_Enter | k::KEY_space => {
+                    let level = p.level;
+                    self.app.choose(level);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let d = &mut self.app.ui.draft;
+        if sym == k::KEY_Escape
+            || (active(xkb::MOD_NAME_LOGO) && matches!(sym, k::KEY_i | k::KEY_I))
+        {
+            if sym == k::KEY_Escape && self.app.ui.chat.waiting {
+                self.app.stop_job_async();
+                self.app.ui.answered("Stopped by you.".into(), true);
+            }
+            self.app.ui.close(now);
+        } else if ctrl {
+            match sym {
+                k::KEY_a | k::KEY_A => {
+                    d.anchor = 0;
+                    d.cursor = d.text.len();
+                }
+                k::KEY_c | k::KEY_C if shift => {
+                    if !self.app.ui.chat.answer.is_empty() && !self.app.ui.chat.error {
+                        CopyJob::start(&mut self.app.copy, &self.app.ui.chat.answer, Action::Copy);
+                    }
+                }
+                k::KEY_c | k::KEY_C => {
+                    let sel = d.selected();
+                    if !sel.is_empty() {
+                        CopyJob::start(&mut self.app.copy, sel, Action::Copy);
+                    } else if !self.app.ui.chat.answer.is_empty() && !self.app.ui.chat.error {
+                        CopyJob::start(&mut self.app.copy, &self.app.ui.chat.answer, Action::Copy);
+                    }
+                }
+                k::KEY_s | k::KEY_S if shift => {
+                    self.pending_capture = Some(crate::capture::CaptureRequest::Full);
+                }
+                k::KEY_r | k::KEY_R if shift => {
+                    self.pending_capture = Some(crate::capture::CaptureRequest::Region);
+                }
+                k::KEY_x | k::KEY_X if shift => {
+                    self.app.ui.attachment = Attachment::None;
+                }
+                k::KEY_x | k::KEY_X => {
+                    let sel = d.selected();
+                    if !sel.is_empty() {
+                        CopyJob::start(
+                            &mut self.app.copy,
+                            sel,
+                            Action::Cut(d.text.clone(), d.range()),
+                        );
+                    }
+                }
+                k::KEY_v | k::KEY_V => {
+                    if self.app.paste.is_none() && self.app.copy.is_none() {
+                        self.app.paste = PasteJob::start(d);
+                    }
+                }
+                k::KEY_z | k::KEY_Z if shift => {
+                    d.redo();
+                }
+                k::KEY_z | k::KEY_Z => {
+                    d.undo();
+                }
+                k::KEY_Left => d.step_word(false, shift),
+                k::KEY_Right => d.step_word(true, shift),
+                k::KEY_BackSpace | k::KEY_w | k::KEY_W => d.erase_word(false),
+                k::KEY_Delete => d.erase_word(true),
+                _ => {}
+            }
+        } else if !active(xkb::MOD_NAME_ALT) && !active(xkb::MOD_NAME_LOGO) {
+            match sym {
+                k::KEY_Return | k::KEY_KP_Enter if shift => self.app.ui.insert(now, "\n"),
+                k::KEY_Return | k::KEY_KP_Enter => {
+                    if self.app.ui.retry() {
+                        self.app.ui.draft.insert(&self.app.ui.chat.question);
+                    }
+                    self.app.submit(now);
+                }
+                k::KEY_Page_Up => self.scroll(-7),
+                k::KEY_Page_Down => self.scroll(7),
+                k::KEY_Left => d.step(false, shift),
+                k::KEY_Right => d.step(true, shift),
+                k::KEY_Up | k::KEY_Down => d.move_to(
+                    self.layout
+                        .vertical(d.cursor, if sym == k::KEY_Up { -1. } else { 1. }),
+                    shift,
+                ),
+                k::KEY_Home => d.move_to(0, shift),
+                k::KEY_End => d.move_to(d.text.len(), shift),
+                k::KEY_BackSpace if d.text.is_empty() && self.app.ui.attachment.visible() => {
+                    self.app.ui.attachment = Attachment::None;
+                }
+                k::KEY_BackSpace => d.erase(false),
+                k::KEY_Delete => d.erase(true),
+                _ => {
+                    let text = state.key_get_utf8(code);
+                    if !text.is_empty() && !text.chars().any(char::is_control) {
+                        self.app.ui.insert(now, &text)
+                    }
+                }
+            }
+        }
+    }
+    pub(super) fn hit_at(&self, x: f32, y: f32) -> Hit {
+        if self.app.ui.expanded() && !self.app.ui.closing() && !self.bounds.menu {
+            for (i, t) in self.layout.copy_targets.iter().enumerate() {
+                if x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h {
+                    return Hit::CopyCode(i);
+                }
+            }
+            for (i, l) in self.layout.link_targets.iter().enumerate() {
+                if x >= l.x && x <= l.x + l.w && y >= l.y && y <= l.y + l.h {
+                    return Hit::Link(i);
+                }
+            }
+        }
+        self.bounds.hit(x, y)
+    }
+    pub(super) fn motion(&mut self, x: f64, y: f64) {
+        self.pointer = (x as f32, y as f32);
+        let hit = self.hit_at(x as f32, y as f32);
+        if self.app.ui.hover != hit {
+            self.app.ui.hover = hit;
+            self.app.dirty = true;
+            if let (Some(cursor), Some(serial)) = (&self.devices.cursor, self.devices.serial) {
+                cursor.set_shape(
+                    serial,
+                    match hit {
+                        Hit::Draft => cursor::Shape::Text,
+                        Hit::Model
+                        | Hit::AutoApprove
+                        | Hit::ClearAttachment
+                        | Hit::Family(_)
+                        | Hit::Level(_)
+                        | Hit::Refresh
+                        | Hit::Expand
+                        | Hit::Close
+                        | Hit::Send
+                        | Hit::CopyCode(_)
+                        | Hit::Link(_)
+                        | Hit::Details => cursor::Shape::Pointer,
+                        Hit::Transcript => cursor::Shape::Default,
+                        Hit::None => cursor::Shape::Default,
+                    },
+                );
+            }
+        }
+        if self.app.ui.pressed == Hit::Draft {
+            let at = self.layout.nearest(self.pointer.0, self.pointer.1);
+            if self.app.ui.draft.cursor != at {
+                self.app.ui.draft.move_to(at, true);
+                self.app.dirty = true;
+            }
+        }
+    }
+    pub(super) fn click(&mut self, down: bool) {
+        let hit = self.hit_at(self.pointer.0, self.pointer.1);
+        let now = Instant::now();
+        self.app.ui.caret_on = true;
+        self.caret_timer = now;
+        if down {
+            self.app.ui.pressed = hit;
+            if hit == Hit::Draft {
+                if !self.app.ui.expanded() {
+                    self.app.ui.set_expanded(now, true);
+                }
+                let pos = self.layout.nearest(self.pointer.0, self.pointer.1);
+                self.app.ui.draft.move_to(pos, false)
+            }
+        } else {
+            if hit == self.app.ui.pressed {
+                match hit {
+                    Hit::Expand => {
+                        self.app.ui.picker.open = false;
+                        self.app.ui.set_expanded(now, !self.app.ui.expanded());
+                    }
+                    Hit::AutoApprove if !self.app.ui.chat.waiting => {
+                        self.app.ui.auto_approve = !self.app.ui.auto_approve;
+                        crate::log::line(if self.app.ui.auto_approve {
+                            "approval: automatic"
+                        } else {
+                            "approval: safe"
+                        });
+                        self.app.stop_job_async();
+                        self.app.warmed = false;
+                    }
+                    Hit::ClearAttachment => {
+                        self.app.ui.attachment = Attachment::None;
+                    }
+                    Hit::CopyCode(idx) => {
+                        if let Some(target) = self.layout.copy_targets.get(idx) {
+                            CopyJob::start(
+                                &mut self.app.copy,
+                                &target.code,
+                                Action::Code(idx, target.code.clone()),
+                            );
+                        }
+                    }
+                    Hit::Link(idx) => {
+                        if let Some(target) = self.layout.link_targets.get(idx) {
+                            crate::clipboard::open_url(&target.url);
+                        }
+                    }
+                    Hit::Model => {
+                        if self.app.ui.picker.open {
+                            self.app.ui.picker.open = false
+                        } else {
+                            self.app.open_picker()
+                        }
+                    }
+                    Hit::Refresh if !self.app.ui.refreshing => self.app.discover(),
+                    Hit::Family(row) => {
+                        let p = &mut self.app.ui.picker;
+                        let index = p.first + row;
+                        if index < p.groups.len() {
+                            p.select(index);
+                            p.right = true;
+                            if p.groups[index].len() == 1 {
+                                self.app.choose(0)
+                            }
+                        }
+                    }
+                    Hit::Level(i) => self.app.choose(self.app.ui.picker.first_level() + i),
+                    Hit::Close => self.done = true,
+                    Hit::Details => self.app.ui.toggle_details(),
+                    Hit::Send if self.app.ui.chat.waiting => {
+                        self.app.stop_job_async();
+                        self.app.ui.answered("Stopped by you.".into(), true);
+                    }
+                    Hit::Send => {
+                        if self.app.ui.retry() {
+                            self.app.ui.draft.insert(&self.app.ui.chat.question);
+                        }
+                        self.app.submit(now);
+                    }
+                    _ => {}
+                }
+            }
+            self.app.ui.pressed = Hit::None;
+        }
+        self.app.dirty = true;
+    }
+}

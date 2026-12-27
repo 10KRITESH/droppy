@@ -14,6 +14,13 @@ pub enum FaceKind {
     Mono,
 }
 
+fn system_font(pattern: &str) -> Option<Vec<u8>> {
+    let mut cmd = std::process::Command::new("fc-match");
+    cmd.args(["-f", "%{file}", pattern]);
+    let bytes =
+        crate::agy::run_stdout_bounded(cmd, 4096, std::time::Duration::from_millis(500)).ok()?;
+    std::fs::read(std::str::from_utf8(&bytes).ok()?).ok()
+}
 pub fn load() -> Result<Vec<u8>> {
     [
         "/usr/share/fonts/inter/InterVariable.ttf",
@@ -22,6 +29,7 @@ pub fn load() -> Result<Vec<u8>> {
     ]
     .iter()
     .find_map(|p| std::fs::read(p).ok())
+    .or_else(|| system_font("sans-serif"))
     .context("Install Inter or Noto Sans")
 }
 
@@ -36,6 +44,7 @@ fn bold_fallback_bytes() -> Option<&'static [u8]> {
             ]
             .iter()
             .find_map(|p| std::fs::read(p).ok())
+            .or_else(|| system_font("sans-serif:style=Bold"))
         })
         .as_deref()
 }
@@ -53,6 +62,7 @@ fn mono_face() -> Option<Face<'static>> {
             ]
             .iter()
             .find_map(|p| std::fs::read(p).ok())
+            .or_else(|| system_font("monospace"))
         })
         .as_deref()?;
     Face::parse(bytes, 0).ok()
@@ -69,6 +79,7 @@ fn symbol_fallback_face() -> Option<Face<'static>> {
             ]
             .iter()
             .find_map(|p| std::fs::read(p).ok())
+            .or_else(|| system_font("sans-serif"))
         })
         .as_deref()?;
     Face::parse(bytes, 0).ok()
@@ -193,6 +204,9 @@ impl<'a> Font<'a> {
 
     #[inline]
     pub fn advance_kind(&mut self, ch: char, kind: FaceKind) -> f32 {
+        if ch == '\t' {
+            return self.advance_kind(' ', kind) * 4.;
+        }
         if kind == FaceKind::Mono {
             self.ensure_mono();
             if ch.is_ascii()
@@ -208,11 +222,6 @@ impl<'a> Font<'a> {
             };
         }
         self.glyph_kind(ch, kind).advance
-    }
-
-    #[allow(dead_code)]
-    pub fn get(&mut self, ch: char) -> &Glyph {
-        self.glyph_kind(ch, FaceKind::Regular)
     }
 
     pub fn weight(&mut self, ch: char, strong: bool) -> &Glyph {
@@ -236,7 +245,15 @@ impl<'a> Font<'a> {
         };
         if !self.bitmaps.contains_key(&key) {
             if self.bitmaps.len() >= 2048 {
-                self.bitmaps.clear();
+                let mut left = 512;
+                self.bitmaps.retain(|_, _| {
+                    if left == 0 {
+                        true
+                    } else {
+                        left -= 1;
+                        false
+                    }
+                });
             }
             let scale = (size_half as f32 * 0.5) / self.em;
             let (advance, has_path) = {
@@ -327,7 +344,15 @@ impl<'a> Font<'a> {
             ),
         };
         if cache.len() >= 1024 && !cache.contains_key(&ch) {
-            cache.clear();
+            let mut left = 256;
+            cache.retain(|_, _| {
+                if left == 0 {
+                    true
+                } else {
+                    left -= 1;
+                    false
+                }
+            });
         }
         match cache.entry(ch) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),

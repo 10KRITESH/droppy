@@ -5,7 +5,6 @@ use crate::config::{Config, ScreenMode};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
-use serde::Deserialize;
 use std::{
     io,
     os::fd::AsFd,
@@ -26,7 +25,6 @@ pub const THUMB_H: usize = 22;
 const MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
 const CMD_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone)]
 pub struct Screenshot {
     pub jpeg_b64: String,
     pub window_label: Option<String>,
@@ -38,6 +36,15 @@ pub enum CaptureRequest {
     Full,
     Window,
     Region,
+}
+
+impl Drop for Screenshot {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.jpeg_b64.zeroize();
+        self.thumb.zeroize();
+        self.window_label.zeroize();
+    }
 }
 
 impl CaptureRequest {
@@ -57,82 +64,50 @@ pub enum CaptureOutcome {
     Failed(String),
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct ActiveWindow {
-    class: String,
-    title: String,
-    at: Option<[i32; 2]>,
-    size: Option<[i32; 2]>,
-}
+mod privacy;
+use privacy::{checked_desktop, window_label};
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct HyprMonitor {
-    name: String,
-    x: i32,
-    y: i32,
-    focused: bool,
-}
-
-fn active_window() -> Option<ActiveWindow> {
-    let mut cmd = Command::new("hyprctl");
-    cmd.args(["activewindow", "-j"]);
-    let bytes = crate::agy::run_stdout_bounded(cmd, 64 * 1024, Duration::from_millis(300)).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-fn focused_monitor() -> Option<HyprMonitor> {
-    let mut cmd = Command::new("hyprctl");
-    cmd.args(["monitors", "-j"]);
-    let bytes = crate::agy::run_stdout_bounded(cmd, 64 * 1024, Duration::from_millis(300)).ok()?;
-    let list: Vec<HyprMonitor> = serde_json::from_slice(&bytes).ok()?;
-    list.into_iter().find(|m| m.focused)
-}
-
-fn window_label(win: &ActiveWindow) -> Option<String> {
-    let class = win.class.trim();
-    let title = win.title.trim();
-    if class.is_empty() && title.is_empty() {
-        return None;
-    }
-    let raw = if !class.is_empty() && !title.is_empty() {
-        format!("{class} — {title}")
-    } else if !class.is_empty() {
-        class.to_owned()
-    } else {
-        title.to_owned()
-    };
-    let end = raw.floor_char_boundary(raw.len().min(160));
-    Some(raw[..end].to_owned())
-}
-
-pub fn capture_sync(req: CaptureRequest, config: &Config) -> CaptureOutcome {
+pub fn capture_sync(
+    req: CaptureRequest,
+    config: &Config,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> CaptureOutcome {
     let started = Instant::now();
-    let win = active_window();
-    if let Some(ref w) = win
-        && !matches!(req, CaptureRequest::Region)
-        && config.is_ignored_window(&w.class, &w.title)
-    {
-        crate::log::line("capture: skipped private window");
-        return CaptureOutcome::SkippedPrivate;
-    }
-    let monitor = focused_monitor();
-    let label = win.as_ref().and_then(window_label);
+    // A manually selected region is an explicit opt-in, without window metadata.
+    let desktop = if matches!(req, CaptureRequest::Region) {
+        None
+    } else {
+        let Some(snapshot) = checked_desktop(config) else {
+            return CaptureOutcome::SkippedPrivate;
+        };
+        Some(snapshot)
+    };
+    let monitor = desktop.as_ref().map(|(_, m)| m);
+    let label = desktop.as_ref().and_then(|(w, _)| window_label(w));
     let region_geom = match req {
-        CaptureRequest::Region => match select_region() {
+        CaptureRequest::Region => match select_region(cancel) {
             Ok(Some(g)) => Some(g),
             Ok(None) => return CaptureOutcome::Cancelled,
             Err(e) => return CaptureOutcome::Failed(format!("{e:#}")),
         },
-        CaptureRequest::Window => win.as_ref().and_then(|w| {
-            let [x, y] = w.at?;
-            let [rw, rh] = w.size?;
-            (rw > 0 && rh > 0).then_some((x, y, rw, rh))
-        }),
+        CaptureRequest::Window => {
+            let Some((win, _)) = &desktop else {
+                return CaptureOutcome::SkippedPrivate;
+            };
+            let (Some([x, y]), Some([w, h])) = (win.at, win.size) else {
+                return CaptureOutcome::SkippedPrivate;
+            };
+            if w <= 0 || h <= 0 || x.checked_add(w).is_none() || y.checked_add(h).is_none() {
+                return CaptureOutcome::SkippedPrivate;
+            }
+            Some((x, y, w, h))
+        }
         CaptureRequest::Full => None,
     };
 
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return CaptureOutcome::Cancelled;
+    }
     let encoded = if matches!(req, CaptureRequest::Region) {
         let g = region_geom.map(|(x, y, w, h)| format!("{x},{y} {w}x{h}"));
         capture_grim(g.as_deref(), None).and_then(|(rgb, w, h)| {
@@ -140,7 +115,7 @@ pub fn capture_sync(req: CaptureRequest, config: &Config) -> CaptureOutcome {
         })
     } else {
         let local_region = region_geom.map(|(x, y, w, h)| match monitor.as_ref() {
-            Some(m) => (x - m.x, y - m.y, w, h),
+            Some(m) => (x.saturating_sub(m.x), y.saturating_sub(m.y), w, h),
             None => (x, y, w, h),
         });
         capture_screencopy(
@@ -164,6 +139,9 @@ pub fn capture_sync(req: CaptureRequest, config: &Config) -> CaptureOutcome {
 
     match encoded {
         Ok((shot, sw, sh)) => {
+            if desktop.is_some() && checked_desktop(config) != desktop {
+                return CaptureOutcome::SkippedPrivate;
+            }
             crate::log::line(&format!(
                 "capture: ok ({sw}x{sh} -> {} B b64) in {}ms",
                 shot.jpeg_b64.len(),
@@ -178,23 +156,27 @@ pub fn capture_sync(req: CaptureRequest, config: &Config) -> CaptureOutcome {
     }
 }
 
-fn select_region() -> Result<Option<(i32, i32, i32, i32)>> {
+fn select_region(cancel: &std::sync::atomic::AtomicBool) -> Result<Option<(i32, i32, i32, i32)>> {
     let mut cmd = Command::new("slurp");
     cmd.args(["-f", "%x,%y %wx%h"]);
-    let out = match crate::agy::run_stdout_bounded(cmd, 1024, Duration::from_secs(60)) {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(None),
-    };
+    let (out, status) =
+        crate::agy::collect_stdout(cmd, 1024, Duration::from_secs(60), Some(cancel))?;
+    if status.code() == Some(1) && out.is_empty() {
+        return Ok(None);
+    }
+    if !status.success() {
+        bail!("Region selector exited with {status}");
+    }
     let text = String::from_utf8_lossy(&out);
     let mut parts = text.trim().split(' ');
     let (Some(pos), Some(size)) = (parts.next(), parts.next()) else {
-        return Ok(None);
+        bail!("Invalid region selection");
     };
     let Some((x, y)) = pos.split_once(',') else {
-        return Ok(None);
+        bail!("Invalid region selection");
     };
     let Some((w, h)) = size.split_once('x') else {
-        return Ok(None);
+        bail!("Invalid region selection");
     };
     let parsed = (
         x.parse::<i32>()?,
@@ -211,6 +193,8 @@ fn capture_grim(geometry: Option<&str>, output: Option<&str>) -> Result<(Vec<u8>
         cmd.args(["-g", g]);
     } else if let Some(o) = output {
         cmd.args(["-o", o]);
+    } else {
+        bail!("Missing capture target");
     }
     cmd.arg("-");
     let png_bytes =
@@ -221,6 +205,11 @@ fn capture_grim(geometry: Option<&str>, output: Option<&str>) -> Result<(Vec<u8>
     let buf_size = reader
         .output_buffer_size()
         .context("PNG output size missing")?;
+    let (w, h) = reader.info().size();
+    validate_dimensions(w, h)?;
+    if buf_size > 64 * 1024 * 1024 {
+        bail!("Oversized PNG");
+    }
     let mut buf = vec![0u8; buf_size];
     let info = reader.next_frame(&mut buf).context("Read PNG frame")?;
     let pixels = &buf[..info.buffer_size()];
@@ -334,6 +323,24 @@ impl Dispatch<sc_frame::ZwlrScreencopyFrameV1, ()> for ScState {
     }
 }
 
+fn interrupt_after(conn: &Connection, timeout: Duration) -> Result<std::sync::mpsc::Sender<()>> {
+    // Cover registry initialization and both roundtrips as well as frame dispatch.
+    // Shutdown interrupts reads on this dedicated connection only.
+    let socket = std::os::unix::net::UnixStream::from(conn.as_fd().try_clone_to_owned()?);
+    let (keep_alive, finished) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("dropy-screencopy-timeout".into())
+        .spawn(move || {
+            if matches!(
+                finished.recv_timeout(timeout),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        })?;
+    Ok(keep_alive)
+}
+
 fn capture_screencopy(
     output_name: Option<&str>,
     region: Option<(i32, i32, i32, i32)>,
@@ -341,10 +348,11 @@ fn capture_screencopy(
     window_label: Option<String>,
 ) -> Result<(Screenshot, u32, u32)> {
     let conn = Connection::connect_to_env().context("Connect Wayland for screencopy")?;
+    let _guard = interrupt_after(&conn, Duration::from_secs(2))?;
     let (globals, mut queue) = registry_queue_init::<ScState>(&conn)?;
     let q = queue.handle();
     let shm: wl_shm::WlShm = globals.bind(&q, 1..=2, ())?;
-    let mgr: sc_mgr::ZwlrScreencopyManagerV1 = globals.bind(&q, 1..=3, ())?;
+    let mgr: sc_mgr::ZwlrScreencopyManagerV1 = globals.bind(&q, 3..=3, ())?;
 
     let mut st = ScState::default();
     globals.contents().with_list(|list| {
@@ -369,7 +377,7 @@ fn capture_screencopy(
                 .find(|(_, n)| n.as_deref() == Some(wanted))
                 .map(|(o, _)| o)
         })
-        .unwrap_or(&st.outputs[0].0);
+        .context("Focused output unavailable")?;
 
     let frame = match region {
         Some((x, y, w, h)) => mgr.capture_output_region(0, target, x, y, w, h, &q, ()),
@@ -383,6 +391,7 @@ fn capture_screencopy(
         bail!("Screencopy rejected by compositor");
     }
     let fmt = st.format.context("Unsupported screencopy SHM format")?;
+    validate_shm(st.width, st.height, st.stride)?;
     let size = (st.stride as usize)
         .checked_mul(st.height as usize)
         .context("Screencopy buffer overflow")?;
@@ -441,6 +450,26 @@ fn capture_screencopy(
 
 // --- Direct SHM → scaled RGB + fast box resampling + JPEG q80 + thumbnail ---
 
+fn validate_dimensions(w: u32, h: u32) -> Result<()> {
+    if w == 0
+        || h == 0
+        || w > u16::MAX as u32
+        || h > u16::MAX as u32
+        || u64::from(w) * u64::from(h) > 16 * 1024 * 1024
+    {
+        bail!("Invalid image dimensions");
+    }
+    Ok(())
+}
+
+fn validate_shm(w: u32, h: u32, stride: u32) -> Result<()> {
+    validate_dimensions(w, h)?;
+    if stride < w * 4 || stride > i32::MAX as u32 {
+        bail!("Invalid screencopy stride");
+    }
+    Ok(())
+}
+
 fn span_table(src_len: usize, dst_len: usize) -> Vec<(usize, usize)> {
     (0..dst_len)
         .map(|d| {
@@ -481,33 +510,28 @@ fn shm_to_rgb_scaled(
         return (rgb, dw as u32, dh as u32);
     }
 
-    let x_spans = span_table(sw, dw);
-    let y_spans = span_table(sh, dh);
-    let mut dst = Vec::with_capacity(dw * dh * 3);
-    for &(y0, y1) in &y_spans {
-        let rows_n = (y1 - y0) as u32;
-        for &(x0, x1) in &x_spans {
-            let count = rows_n * (x1 - x0) as u32;
-            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-            for dy in y0..y1 {
-                let sy = if y_invert { sh - 1 - dy } else { dy };
-                let row = &map[sy * stride..];
-                for sx in x0..x1 {
-                    let i = sx * 4;
-                    r += row[i + ri] as u32;
-                    g += row[i + gi] as u32;
-                    b += row[i + bi] as u32;
-                }
-            }
-            dst.push((r / count) as u8);
-            dst.push((g / count) as u8);
-            dst.push((b / count) as u8);
-        }
-    }
+    let dst = box_filter(sw, sh, dw, dh, |x, y| {
+        let sy = if y_invert { sh - 1 - y } else { y };
+        let i = sy * stride + x * 4;
+        [map[i + ri], map[i + gi], map[i + bi]]
+    });
     (dst, dw as u32, dh as u32)
 }
 
 fn resample_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    box_filter(sw, sh, dw, dh, |x, y| {
+        let i = (y * sw + x) * 3;
+        [src[i], src[i + 1], src[i + 2]]
+    })
+}
+
+fn box_filter(
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    pixel: impl Fn(usize, usize) -> [u8; 3],
+) -> Vec<u8> {
     let x_spans = span_table(sw, dw);
     let y_spans = span_table(sh, dh);
     let mut dst = Vec::with_capacity(dw * dh * 3);
@@ -517,12 +541,11 @@ fn resample_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u
             let count = rows_n * (x1 - x0) as u32;
             let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
             for sy in y0..y1 {
-                let row = sy * sw * 3;
                 for sx in x0..x1 {
-                    let i = row + sx * 3;
-                    r += src[i] as u32;
-                    g += src[i + 1] as u32;
-                    b += src[i + 2] as u32;
+                    let [red, green, blue] = pixel(sx, sy);
+                    r += u32::from(red);
+                    g += u32::from(green);
+                    b += u32::from(blue);
                 }
             }
             dst.push((r / count) as u8);
@@ -548,11 +571,20 @@ fn encode_jpeg_with_thumb(
     dh: u32,
     window_label: Option<String>,
 ) -> Result<Screenshot> {
+    validate_dimensions(dw, dh)?;
+    if scaled.len() != dw as usize * dh as usize * 3 {
+        bail!("Invalid JPEG input");
+    }
     let thumb = make_thumbnail(scaled, dw, dh);
     let mut jpeg = Vec::with_capacity(128 * 1024);
     let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 80);
     encoder
-        .encode(scaled, dw as u16, dh as u16, jpeg_encoder::ColorType::Rgb)
+        .encode(
+            scaled,
+            dw.try_into()?,
+            dh.try_into()?,
+            jpeg_encoder::ColorType::Rgb,
+        )
         .context("Encode screenshot JPEG")?;
     let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
     Ok(Screenshot {
@@ -569,7 +601,11 @@ fn encode_from_rgb(
     max_w: u32,
     window_label: Option<String>,
 ) -> Result<(Screenshot, u32, u32)> {
-    let (scaled, dw, dh) = if sw > max_w && sw > 0 && sh > 0 {
+    validate_dimensions(sw, sh)?;
+    if max_w == 0 || rgb.len() != sw as usize * sh as usize * 3 {
+        bail!("Invalid RGB input");
+    }
+    let (scaled, dw, dh) = if sw > max_w {
         let dw = max_w;
         let dh = ((sh as u64 * dw as u64) / sw as u64).max(1) as u32;
         (
@@ -587,6 +623,29 @@ fn encode_from_rgb(
 mod tests {
     use super::*;
 
+    #[test]
+    fn stalled_wayland_connection_is_interrupted() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let _guard = interrupt_after(&conn, Duration::from_millis(50)).unwrap();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+            drop(server);
+        });
+        let start = Instant::now();
+        assert!(registry_queue_init::<ScState>(&conn).is_err());
+        drop(done);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+    #[test]
+    fn reject_invalid_buffers() {
+        assert!(validate_shm(10, 10, 39).is_err());
+        assert!(validate_shm(0, 1, 4).is_err());
+        assert!(validate_shm(1, 65536, 4).is_err());
+        assert!(encode_from_rgb(&[], 0, 0, 320, None).is_err());
+        assert!(encode_from_rgb(&[], 10, 10, 320, None).is_err());
+    }
     #[test]
     fn downscales_and_encodes_jpeg_with_thumbnail() {
         let sw = 640u32;

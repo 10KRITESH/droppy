@@ -27,7 +27,7 @@ pub enum ScreenMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Start sessions with --dangerously-skip-permissions enabled.
     pub auto_approve_default: bool,
@@ -66,37 +66,44 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let Ok(file) = fs::File::options()
+        let safe = Self {
+            screen_capture: ScreenMode::Manual,
+            ..Self::default()
+        };
+        let file = match fs::File::options()
             .read(true)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
             .open(path)
-        else {
-            return Self::default();
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => return safe,
         };
         let Ok(meta) = file.metadata() else {
-            return Self::default();
+            return safe;
         };
         if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
             crate::log::line("config: skipped non-regular or oversized config.toml");
-            return Self::default();
+            return safe;
         }
         let mut text = String::new();
         if file
-            .take(MAX_CONFIG_BYTES)
+            .take(MAX_CONFIG_BYTES + 1)
             .read_to_string(&mut text)
             .is_err()
+            || text.len() as u64 > MAX_CONFIG_BYTES
         {
             crate::log::line("config: failed reading config.toml");
-            return Self::default();
+            return safe;
         }
         match toml::from_str::<Config>(&text) {
             Ok(mut cfg) => {
                 cfg.sanitize();
                 cfg
             }
-            Err(e) => {
-                crate::log::line(&format!("config: invalid config.toml: {e}"));
-                Self::default()
+            Err(_) => {
+                crate::log::line("config: invalid config.toml, automatic capture disabled");
+                safe
             }
         }
     }
@@ -106,27 +113,36 @@ impl Config {
         self.ignore_windows
             .retain(|s| !s.trim().is_empty() && s.len() <= 128);
         self.ignore_windows.truncate(64);
+        for pattern in Self::default().ignore_windows {
+            if !self
+                .ignore_windows
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&pattern))
+            {
+                self.ignore_windows.push(pattern);
+            }
+        }
     }
 
     pub fn is_ignored_window(&self, class: &str, title: &str) -> bool {
-        let class_l = class.to_ascii_lowercase();
-        let title_l = title.to_ascii_lowercase();
+        let class_l = class.to_lowercase();
+        let title_l = title.to_lowercase();
         self.ignore_windows.iter().any(|pat| {
-            let p = pat.trim().to_ascii_lowercase();
+            let p = pat.trim().to_lowercase();
             !p.is_empty() && (class_l.contains(&p) || title_l.contains(&p))
         })
     }
 }
 
 pub fn state_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| Path::new(v).is_absolute()) {
         return Some(PathBuf::from(xdg).join("dropy"));
     }
     Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state/dropy"))
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute()) {
         return Some(PathBuf::from(xdg).join("dropy/config.toml"));
     }
     Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/dropy/config.toml"))
@@ -138,8 +154,8 @@ mod tests {
 
     #[test]
     fn parses_partial_and_clamps() {
-        let dir = std::env::temp_dir().join(format!("dropy-cfg-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
         let path = dir.join("config.toml");
         fs::write(
             &path,
@@ -150,22 +166,22 @@ mod tests {
         assert_eq!(cfg.screen_capture, ScreenMode::Window);
         assert_eq!(cfg.max_image_width, MAX_IMAGE_WIDTH);
         assert!(!cfg.auto_approve_default);
-        assert_eq!(cfg.ignore_windows, vec!["vault"]);
+        assert!(cfg.is_ignored_window("KeePassXC", ""));
         assert!(cfg.is_ignored_window("MyVault", "Home"));
         assert!(!cfg.is_ignored_window("kitty", "bash"));
         fs::remove_file(&path).unwrap();
-        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
     fn defaults_on_invalid_toml() {
-        let dir = std::env::temp_dir().join(format!("dropy-cfg-bad-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
         let path = dir.join("config.toml");
         fs::write(&path, "screen_capture = invalid").unwrap();
         let cfg = Config::load_from(&path);
-        assert_eq!(cfg, Config::default());
+        assert_eq!(cfg.screen_capture, ScreenMode::Manual);
+        fs::write(&path, "screen_captur = 'manual'").unwrap();
+        assert_eq!(Config::load_from(&path).screen_capture, ScreenMode::Manual);
         fs::remove_file(&path).unwrap();
-        fs::remove_dir(&dir).unwrap();
     }
 }

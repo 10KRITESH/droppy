@@ -1,3 +1,5 @@
+mod draft;
+mod measure;
 mod orb;
 mod shell;
 mod transcript;
@@ -434,227 +436,15 @@ impl Layout {
             .find(|s| s.0 == at)
             .map_or(at, |s| self.nearest(s.1, s.2 + direction * ROW))
     }
-    fn measure(&mut self, f: &mut Font, ui: &Ui, now: Instant) {
-        if self.revision == ui.revision {
-            return;
-        }
-        let c = &ui.chat;
-        if c.waiting
-            && c.answer.len() > 2048
-            && self.history_revision == Some(ui.turn)
-            && self
-                .last_stream_format
-                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(50))
-        {
-            return;
-        }
-        self.revision = ui.revision;
-        self.last_stream_format = Some(now);
-        if self.history_revision != Some(ui.turn) {
-            let mut new_seqs = Vec::with_capacity(ui.history.len());
-            let mut new_groups = Vec::with_capacity(ui.history.len());
-            let mut prev_groups: Vec<Option<Vec<Block>>> = std::mem::take(&mut self.history_blocks)
-                .into_iter()
-                .map(Some)
-                .collect();
-            let mut prev_seqs = std::mem::take(&mut self.history_seqs);
-            let mut total = 0_f32;
-            for past in &ui.history {
-                new_seqs.push(past.seq);
-                if let Some(idx) = prev_seqs.iter().position(|&s| s == past.seq)
-                    && let Some(mut group) = prev_groups[idx].take()
-                {
-                    prev_seqs[idx] = u64::MAX;
-                    for blk in &mut group {
-                        if !new_groups.is_empty() || blk.kind != Kind::Question {
-                            total += if blk.kind == Kind::Question { 14. } else { 10. };
-                        }
-                        blk.top = total;
-                        total += blk.height();
-                    }
-                    new_groups.push(group);
-                } else {
-                    let mut group = Vec::new();
-                    if !new_groups.is_empty() {
-                        total += 14.;
-                    }
-                    let q = build_plain_block(f, Kind::Question, &past.question, total);
-                    total += q.height();
-                    group.push(q);
-                    total += 14.;
-                    let (ans_blocks, next_top) = build_doc_blocks(f, &past.answer, total);
-                    total = next_top;
-                    group.extend(ans_blocks);
-                    new_groups.push(group);
-                }
-            }
-            self.history_seqs = new_seqs;
-            self.history_blocks = new_groups;
-            self.blocks.clear();
-            self.total = total;
-            self.latest = if self.history_blocks.is_empty() {
-                0.
-            } else {
-                total + 14.
-            };
-            if !self.history_blocks.is_empty() {
-                self.total += 14.;
-            }
-            let q = build_plain_block(f, Kind::Question, &c.question, self.total);
-            self.total += q.height();
-            self.blocks.push(q);
-            self.history_revision = Some(ui.turn);
-        }
-
-        self.blocks.truncate(1);
-        self.total = self.blocks[0].top + self.blocks[0].height();
-        if c.waiting && c.answer.is_empty() {
-            self.total += 14.;
-            let blk = build_plain_block(
-                f,
-                Kind::Waiting,
-                if ui.tool { "Using tools" } else { "Thinking" },
-                self.total,
-            );
-            self.total += blk.height();
-            self.blocks.push(blk);
-        } else if c.error {
-            self.total += 14.;
-            let err_blk = build_plain_block(f, Kind::Error, explanation(&c.answer), self.total);
-            self.total += err_blk.height();
-            self.blocks.push(err_blk);
-            if ui.details {
-                self.total += 14.;
-                let det = build_plain_block(f, Kind::Details, &c.answer, self.total);
-                self.total += det.height();
-                self.blocks.push(det);
-            }
-        } else {
-            self.total += 14.;
-            let (ans_blocks, next_top) = build_doc_blocks(f, &c.answer, self.total);
-            self.total = next_top;
-            self.blocks.extend(ans_blocks);
-        }
-    }
-    fn prepare(&mut self, f: &mut Font, d: &Draft) -> usize {
-        self.stops.clear();
-        let mut row = 0;
-        let mut x = 0.;
-        for (i, ch) in d.text.char_indices() {
-            let w = f.advance(ch) * 16. / f.em;
-            if ch != '\n' && x + w > 424. {
-                row += 1;
-                x = 0.;
-            }
-            self.stops.push((i, x, row as f32 * ROW));
-            if ch == '\n' {
-                row += 1;
-                x = 0.;
-            } else {
-                x += w
-            }
-        }
-        self.stops.push((d.text.len(), x, row as f32 * ROW));
-        (row + 1).min(3)
-    }
-    fn draft(&mut self, p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32, e: f32) {
-        let d = &ui.draft;
-        let s = &ui.style;
-        let open = e > 0.55;
-        let cy = TOP + b.h - 12. - b.field_h + 22.;
-        let alpha = a * if open {
-            ((e - 0.55) / 0.33).min(1.)
-        } else {
-            (1. - e * 3.).max(0.)
-        };
-        let (x, y, limit, lines) = if open {
-            let well = round(b.x + 12., cy - 22., b.w - 24., b.field_h, 22.);
-            fill(p, &well, &paint(s.ink, alpha * 0.075));
-            stroke(p, &well, &paint(s.ink, alpha * 0.095), 1.);
-            widgets::send(p, ui, b, alpha);
-            (b.x + 29., cy, b.w - 96., ((b.field_h - 44.) / ROW).round())
-        } else {
-            (b.x + 57., TOP + 30., b.w - 148., 0.)
-        };
-        let (_, cx, caret) = self
-            .stops
-            .iter()
-            .copied()
-            .find(|s| s.0 == d.cursor)
-            .or_else(|| self.stops.last().copied())
-            .unwrap_or((0, 0., 0.));
-        let lookahead = 16_f32.min(limit * 0.25);
-        let dx = x - (cx - (limit - lookahead)).max(0.);
-        let dy = y - (caret - lines * ROW).max(0.);
-        for s in &mut self.stops {
-            s.1 += dx;
-            s.2 += dy
-        }
-        if alpha == 0. {
-            return;
-        }
-        let ink_a = (alpha * 255.) as u32;
-        let selection = paint(s.blue, alpha * 0.28);
-        let scale = 16. / f.em;
-        for ((i, ch), &(_, px, py)) in d.text.char_indices().zip(&self.stops) {
-            if py < y || py > y + lines * ROW || ch == '\n' || px < x {
-                continue;
-            }
-            let adv = f.advance(ch) * scale;
-            if px + adv > x + limit {
-                continue;
-            }
-            if d.range().contains(&i) {
-                rect(p, px, py - 10., adv, 21., &selection)
-            }
-            let mut ix = px.floor() as i32;
-            let mut sub = ((px - ix as f32) * 4.).round() as u8;
-            if sub == 4 {
-                ix += 1;
-                sub = 0;
-            }
-            let bm = f.bitmap(ch, 16., sub, FaceKind::Regular);
-            if bm.w > 0 {
-                blit_glyph(p, bm, ix, (py + 6.).round() as i32, s.ink, ink_a);
-            }
-        }
-        if d.text.is_empty() {
-            let placeholder = if ui.retry() {
-                "Retry or ask something else…"
-            } else if ui.chat.waiting {
-                "Draft a follow-up…"
-            } else if ui.carried {
-                "New chat · context carried over"
-            } else if !ui.chat.answer.is_empty() {
-                "Ask a follow-up…"
-            } else {
-                "Ask anything…"
-            };
-            label(
-                p,
-                f,
-                placeholder,
-                x + 3.,
-                y + 5.5,
-                16.,
-                &paint(s.ink, alpha * if s.contrast { 1. } else { 0.60 }),
-            );
-        }
-        if d.range().is_empty() && ui.caret_on {
-            rect(
-                p,
-                (dx + cx).round(),
-                dy + caret - 9.5,
-                1.6,
-                19.5,
-                &paint([82, 165, 255], alpha),
-            )
-        }
+    pub fn needs_measure(&self, ui: &Ui) -> bool {
+        self.revision != ui.revision
     }
     pub fn draw(&mut self, p: &mut Pixmap, f: &mut Font, ui: &Ui, now: Instant) -> Bounds {
+        self.copy_targets.clear();
+        self.link_targets.clear();
         let since = *self.since.get_or_insert(now);
         self.phase = if ui.chat.waiting && ui.style.speed > 0. {
-            now.duration_since(since).as_secs_f32() * 5.
+            (now.duration_since(since).as_secs_f64() * 5. % std::f64::consts::TAU) as f32
         } else {
             0.
         };
@@ -694,6 +484,8 @@ impl Layout {
         }
         b.h += ((resize.at(now) * 232. + b.field_h - 44. + chip_h).min(232.) * show * e).round();
         b.menu = ui.picker.open;
+        b.auto_approve = ui.auto_approve;
+        b.refreshing = ui.refreshing;
         if b.menu {
             b.family_count = ui
                 .picker
@@ -779,6 +571,28 @@ impl Layout {
     }
 }
 
+pub fn bgra_rect(src: &[u8], dst: &mut [u8], rect: Damage) {
+    if rect.is_empty() {
+        return;
+    }
+    let stride = WIDTH as usize * 4;
+    let x0 = rect.x as usize * 4;
+    let x1 = (rect.x + rect.w) as usize * 4;
+    for y in rect.y as usize..(rect.y + rect.h) as usize {
+        let row = y * stride;
+        for (s, d) in src[row + x0..row + x1]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst[row + x0..row + x1].as_chunks_mut::<4>().0)
+        {
+            let px = u32::from_ne_bytes(*s);
+            *d = ((px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16))
+                .to_ne_bytes();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,6 +637,45 @@ mod tests {
         assert!(tall.h > b.h && tall.h + TOP < HEIGHT as f32);
         assert!(layout.max_scroll > 0 && layout.min_scroll < 0);
         assert_eq!(ui.history.len(), 1);
+    }
+    #[test]
+    fn throttled_stream_requests_another_frame() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut ui = Ui::new(Style::load(), now);
+        ui.insert(now, "test");
+        ui.submitted(now);
+        layout.measure(&mut f, &ui, now);
+        ui.chat.answer = "stream ".repeat(400);
+        ui.revision += 1;
+        layout.measure(&mut f, &ui, now);
+        assert!(layout.needs_measure(&ui));
+        layout.measure(&mut f, &ui, now + Duration::from_millis(51));
+        assert!(!layout.needs_measure(&ui));
+    }
+    #[test]
+    fn hidden_transcript_has_no_targets() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "test");
+        ui.submitted(now);
+        ui.answered(
+            "[link](https://example.com)\n\n~~~\ncode\n~~~".into(),
+            false,
+        );
+        layout.draw(&mut p, &mut f, &ui, now);
+        assert!(!layout.link_targets.is_empty() && !layout.copy_targets.is_empty());
+        ui.set_expanded(now, false);
+        layout.draw(&mut p, &mut f, &ui, now);
+        assert!(layout.link_targets.is_empty() && layout.copy_targets.is_empty());
     }
     #[test]
     fn wrap_preserves_indent_and_explanation_is_generic() {

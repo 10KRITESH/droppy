@@ -134,14 +134,19 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
             &paint(s.ink, a * 0.32),
         )
     }
-    for (i, choice) in current.iter().take(crate::models::VISIBLE).enumerate() {
+    for (i, choice) in current
+        .iter()
+        .skip(m.first_level())
+        .take(crate::models::VISIBLE)
+        .enumerate()
+    {
         let y = t + 36. * i as f32;
         if y + 33. > bottom {
             break;
         }
         let checked = choice.id == m.active.id
             || (choice.family == m.active.family && choice.effort == m.active.effort);
-        let hot = ui.hover == Hit::Level(i) || (m.right && i == m.level);
+        let hot = ui.hover == Hit::Level(i) || (m.right && i + m.first_level() == m.level);
         if hot || checked {
             fill(
                 p,
@@ -255,7 +260,7 @@ pub fn header(
                 &paint(s.ink, t * 0.68),
             );
         }
-        let badge_w = if ui.auto_approve { 112. } else { 96. };
+        let badge_w = b.badge_width();
         let badge_x = right - 92. - badge_w;
         let pill = round(badge_x - 8., cy - 13., badge_w + 6., 26., 10.);
         if ui.hover == Hit::AutoApprove && !ui.chat.waiting {

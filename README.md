@@ -6,12 +6,13 @@ Press **Super + I** for the Rust chat overlay. Press **Enter** to send and **Shi
 
 ## Screen awareness
 
-When opened, Dropy captures the screen **before** showing its overlay (using native `zwlr_screencopy_manager_v1`, with automatic `grim` fallback) and keeps the downscaled JPEG q80 image purely in memory — never written to disk. A removable thumbnail chip appears above the composer with the active window title.
+When opened, Dropy captures the screen **before** showing its overlay (using native `zwlr_screencopy_manager_v1`, with automatic `grim` fallback) and keeps the downscaled JPEG q80 image in memory until submission or dismissal. Submitted images go to AGY, whose own retention settings apply. A removable thumbnail chip appears above the composer with the active window title.
 
 - Screenshots are **one-shot** per open and clear automatically after your first submitted message.
 - Click the chip (or press **Ctrl + Shift + X**, or **Backspace** on an empty draft) to drop it before sending.
 - Press **Ctrl + Shift + S** to recapture the screen or **Ctrl + Shift + R** for interactive region capture (`slurp`).
-- Active windows matching `ignore_windows` in `~/.config/dropy/config.toml` (password managers, private/incognito browsing) are skipped automatically.
+- Full-screen and window capture require Hyprland window information. Dropy checks before and after capture and skips the attachment if any visible window on any display matches the ignore list, the focused window or monitor changes, or the checks fail. Older compositors without visibility information may cause extra skips. Window mode requires valid geometry.
+- Region selection is explicit and bypasses the window filter. Check the selected area before sending. Use manual mode for sensitive desktops because window titles and visibility checks cannot detect every private pixel.
 - Image bytes are never counted toward Dropy's local context rollover limits.
 
 ## Configuration
@@ -24,6 +25,8 @@ screen_capture = "auto" # "auto" | "window" | "manual"
 max_image_width = 1280
 ignore_windows = ["keepassxc", "1password", "bitwarden", "seahorse", "private browsing", "incognito"]
 ```
+
+Missing settings use the defaults above. Invalid or unreadable configuration, including unknown keys, disables automatic capture and auto-approval. Custom ignore patterns extend the built-in list.
 
 Diagnostic events (no prompts, replies, or screenshots) are written to a capped rotating log at `~/.local/state/dropy/dropy.log`.
 
@@ -46,11 +49,26 @@ Diagnostic events (no prompts, replies, or screenshots) are written to a capped 
 | `~/personal_apps/dropy/toggle --status` | Print live JSON status from the running instance. |
 | `~/personal_apps/dropy/toggle --quit` | Quit even when hidden. |
 
-Single-instance IPC runs over a private `0o600` Unix domain socket (`$XDG_RUNTIME_DIR/dropy.sock`) guarded by `$XDG_RUNTIME_DIR/dropy.lock` so stale sockets self-heal cleanly.
+Dropy requires a private, user-owned runtime directory. Single-instance IPC runs over a private `0o600` Unix domain socket (`$XDG_RUNTIME_DIR/dropy.sock`) guarded by `$XDG_RUNTIME_DIR/dropy.lock` so stale sockets self-heal cleanly.
 
 ## Safe mode & auto-approval
 
 **Safe mode is enabled by default.** Click the **Safe mode** / **Auto-approve** badge in the header between turns to toggle `--dangerously-skip-permissions` for the current session (restarts AGY while keeping Dropy's conversation ID). You can change the startup default with `auto_approve_default` in `~/.config/dropy/config.toml`.
+
+## Runtime and privacy
+
+Use an AGY version with ACP image input, session resume and model selection. Dropy checks ~/.local/bin/agy and then PATH. Install the agent definition alongside the executable or set DROPY_DIR to the installation root. Both approval modes use the AGY terminal sandbox. Dropy cancels interactive permission requests it cannot display.
+
+After 32 completed turns or 96 KiB of conversation text, Dropy starts a new session with short quoted excerpts of the last three user requests. Model output cannot trigger rollover through a handoff tag. Responses stop with a visible notice at 1 MiB.
+
+Absolute XDG_CONFIG_HOME, XDG_STATE_HOME and XDG_CACHE_HOME override the home directory defaults. Dropy optionally reads ryoku/colors.json from the cache directory and ryoku/shell.json from the configuration directory. Fontconfig supplies fallback fonts when the preferred local fonts are absent.
+
+## Code layout
+
+- The Wayland loop owns surfaces, scheduling, and IPC. Its dispatch module translates compositor events, input handles shortcuts and pointer actions, and the platform-independent app module manages AGY turns and model discovery.
+- The renderer owns pixel conversion and damage tracking. Draft layout, transcript layout, widgets, and shell drawing live in separate modules.
+- Capture checks the desktop through the privacy module and shares one box filter between native and PNG image paths.
+- The model picker parses AGY catalog IDs and delegates state reads and atomic writes to the storage module. Preview and benchmark commands live in devtools.
 
 ## Build and verification
 

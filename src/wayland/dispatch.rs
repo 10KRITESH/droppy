@@ -1,0 +1,246 @@
+use super::*;
+
+fn read_keymap(file: File, size: u32) -> Option<xkb::State> {
+    if !(2..16 * 1024 * 1024).contains(&size) {
+        return None;
+    }
+    let mut bytes = vec![0; size as usize - 1];
+    file.read_exact_at(&mut bytes, 0).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_string(
+        &ctx,
+        String::from_utf8(bytes).ok()?,
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )?;
+    Some(xkb::State::new(&map))
+}
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(
+        st: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        ev: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wl_keyboard::Event::*;
+        match ev {
+            Keymap {
+                fd,
+                size,
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+            } => {
+                st.keyboard = read_keymap(File::from(fd), size);
+            }
+            Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(k) = &mut st.keyboard {
+                    k.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                }
+            }
+            RepeatInfo { rate, delay } => {
+                st.period = (rate > 0).then(|| Duration::from_secs_f64(1. / rate.min(100) as f64));
+                st.repeat_delay = Duration::from_millis(delay.max(0) as u64);
+            }
+            Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                st.press(key);
+                if key != 28
+                    && key != 96
+                    && st.period.is_some()
+                    && let Some(raw_code) = key.checked_add(8)
+                    && st
+                        .keyboard
+                        .as_ref()
+                        .is_some_and(|s| s.get_keymap().key_repeats(xkb::Keycode::new(raw_code)))
+                {
+                    st.repeat = Some((key, Instant::now() + st.repeat_delay));
+                }
+            }
+            Key { key, .. } if st.repeat.is_some_and(|v| v.0 == key) => st.repeat = None,
+            Leave { .. } => st.repeat = None,
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(
+        st: &mut Self,
+        _: &wl_pointer::WlPointer,
+        ev: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wl_pointer::Event::*;
+        match ev {
+            Enter {
+                serial,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                st.devices.serial = Some(serial);
+                st.motion(surface_x, surface_y)
+            }
+            Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => st.motion(surface_x, surface_y),
+            Leave { .. } => {
+                st.devices.serial = None;
+                st.app.ui.pressed = Hit::None;
+                st.motion(-1., -1.)
+            }
+            Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } if value != 0. => {
+                // Accumulate fractional touchpad/smooth-wheel deltas (~10 units per line).
+                st.scroll_accum += value;
+                let lines = (st.scroll_accum / 10.).trunc() as isize;
+                if lines != 0 {
+                    st.scroll_accum -= lines as f64 * 10.;
+                    st.scroll(lines.clamp(-6, 6));
+                }
+            }
+            Button {
+                button: 0x110,
+                state: WEnum::Value(state),
+                ..
+            } => st.click(state == wl_pointer::ButtonState::Pressed),
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        st: &mut Self,
+        seat: &wl_seat::WlSeat,
+        ev: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        q: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(c),
+        } = ev
+        {
+            let d = &mut st.devices;
+            if c.contains(wl_seat::Capability::Keyboard) {
+                d.keys.get_or_insert_with(|| seat.get_keyboard(q, ()));
+            } else if let Some(keys) = d.keys.take() {
+                keys.release();
+                st.repeat = None;
+                st.keyboard = None;
+            }
+            if c.contains(wl_seat::Capability::Pointer) {
+                if d.pointer.is_none() {
+                    let pointer = seat.get_pointer(q, ());
+                    d.cursor = d.manager.as_ref().map(|m| m.get_pointer(&pointer, q, ()));
+                    d.pointer = Some(pointer);
+                }
+            } else if let Some(pointer) = d.pointer.take() {
+                if let Some(cursor) = d.cursor.take() {
+                    cursor.destroy()
+                }
+                pointer.release();
+                d.serial = None;
+            }
+        }
+    }
+}
+impl Dispatch<layer::ZwlrLayerSurfaceV1, ()> for State {
+    fn event(
+        st: &mut Self,
+        p: &layer::ZwlrLayerSurfaceV1,
+        ev: layer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match ev {
+            layer::Event::Configure { serial, .. } => {
+                p.ack_configure(serial);
+                st.configured = true;
+                st.app.dirty = true;
+            }
+            layer::Event::Closed => st.done = true,
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_buffer::WlBuffer, usize> for State {
+    fn event(
+        st: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        _: wl_buffer::Event,
+        i: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        st.busy[*i] = false;
+    }
+}
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(
+        st: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        st.frame = false;
+        st.app.dirty = true;
+    }
+}
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+delegate_noop!(State: ignore cm::WpCursorShapeManagerV1);
+delegate_noop!(State: ignore cursor::WpCursorShapeDeviceV1);
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(State: ignore wl_region::WlRegion);
+delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore shell::ZwlrLayerShellV1);
+
+delegate_noop!(State:ignore GrabManager);
+impl Dispatch<grab::HyprlandFocusGrabV1, ()> for State {
+    fn event(
+        st: &mut Self,
+        _: &grab::HyprlandFocusGrabV1,
+        _: grab::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        st.grab_cleared = true;
+        st.app.ui.close(Instant::now());
+        st.app.dirty = true;
+    }
+}

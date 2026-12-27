@@ -6,7 +6,7 @@ pub const WIDTH: u32 = 608;
 pub const HEIGHT: u32 = 402;
 pub const TOP: f32 = 13.;
 pub const ROW: f32 = 23.;
-pub const MAX_ANSWER_CHARS: usize = 32768;
+pub const MAX_ANSWER_CHARS: usize = 1024 * 1024 + 128;
 
 pub fn sanitize_into(dst: &mut String, message: &str, max_chars: usize) {
     dst.clear();
@@ -73,6 +73,8 @@ pub struct Bounds {
     pub chip_h: f32,
     pub chip_rect: Option<(f32, f32, f32, f32)>,
     pub menu: bool,
+    pub auto_approve: bool,
+    pub refreshing: bool,
     pub family_count: usize,
     pub level_count: usize,
     pub details: Option<(f32, f32)>,
@@ -89,10 +91,15 @@ impl Bounds {
             chip_h: 0.,
             chip_rect: None,
             menu: false,
+            auto_approve: false,
+            refreshing: false,
             family_count: 0,
             level_count: 0,
             details: None,
         }
+    }
+    pub fn badge_width(self) -> f32 {
+        if self.auto_approve { 112. } else { 96. }
     }
     pub fn hit(self, x: f32, y: f32) -> Hit {
         let right = self.x + self.w - x;
@@ -106,7 +113,10 @@ impl Bounds {
             if (right - 67.).abs() <= 17. {
                 return Hit::Expand;
             }
-            if self.h > 95. && (92. ..210.).contains(&right) {
+            if self.h > 95.
+                && (94. ..100. + self.badge_width()).contains(&right)
+                && (y - TOP - 30.).abs() <= 13.
+            {
                 return Hit::AutoApprove;
             }
         }
@@ -115,7 +125,10 @@ impl Bounds {
         }
         if self.menu {
             let row = y - TOP - 87.;
-            if (TOP + 57. ..TOP + 87.).contains(&y) && right < 100. {
+            if (TOP + 57. ..TOP + 87.).contains(&y)
+                && !self.refreshing
+                && (12. ..74.).contains(&right)
+            {
                 return Hit::Refresh;
             }
             if row >= 0. && row < crate::models::VISIBLE as f32 * 36. {
@@ -194,11 +207,30 @@ struct RyokuSettings {
 impl Style {
     pub fn load() -> Self {
         let home = std::env::var_os("HOME").unwrap_or_default();
-        let read = |name: &str| fs::read(Path::new(&home).join(name)).ok();
-        let palette: RyokuPalette = read(".cache/ryoku/colors.json")
+        let read = |var: &str, default: &str, name: &str| {
+            use std::{io::Read, os::unix::fs::OpenOptionsExt};
+            let root = std::env::var_os(var)
+                .filter(|p| Path::new(p).is_absolute())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| Path::new(&home).join(default));
+            let file = fs::File::options()
+                .read(true)
+                .custom_flags(
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+                )
+                .open(root.join(name))
+                .ok()?;
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            let mut buf = Vec::new();
+            file.take(1048577).read_to_end(&mut buf).ok()?;
+            (buf.len() <= 1048576).then_some(buf)
+        };
+        let palette: RyokuPalette = read("XDG_CACHE_HOME", ".cache", "ryoku/colors.json")
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        let settings: RyokuSettings = read(".config/ryoku/shell.json")
+        let settings: RyokuSettings = read("XDG_CONFIG_HOME", ".config", "ryoku/shell.json")
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         let color = |hex: Option<&str>, default: u32| parse_hex_color(hex.unwrap_or(""), default);
@@ -315,6 +347,7 @@ impl Draft {
         true
     }
     pub fn move_to(&mut self, pos: usize, select: bool) {
+        self.last_edit_word = false;
         self.cursor = pos;
         if !select {
             self.anchor = pos
@@ -371,10 +404,13 @@ impl Draft {
         };
         self.move_to(pos, select);
     }
+    pub fn fits(&self, s: &str) -> bool {
+        s.len() <= 8192usize.saturating_sub(self.text.len() - self.range().len())
+    }
     pub fn insert(&mut self, s: &str) {
         let range = self.range();
         let end = range.start + s.len();
-        if self.text.len() - range.len() + s.len() > 8192 {
+        if !self.fits(s) {
             return;
         }
         let is_word_char_insert = range.is_empty()
@@ -384,9 +420,9 @@ impl Draft {
         if (!s.is_empty() || !range.is_empty()) && !(is_word_char_insert && self.last_edit_word) {
             self.snapshot();
         }
-        self.last_edit_word = is_word_char_insert;
         self.text.replace_range(range, s);
-        self.move_to(end, false)
+        self.move_to(end, false);
+        self.last_edit_word = is_word_char_insert;
     }
     pub fn erase(&mut self, right: bool) {
         if self.anchor == self.cursor {
@@ -438,7 +474,7 @@ pub struct Ui {
     pub auto_approve: bool,
     pub refreshing: bool,
     pub caret_on: bool,
-    pub copied_block: Option<usize>,
+    pub copied_block: Option<std::sync::Arc<str>>,
     pub tool: bool,
     pub carried: bool,
     pub started: Option<Instant>,
@@ -595,6 +631,18 @@ mod tests {
         m.go(mid, 0., 200.);
         assert!((m.at(mid) - v).abs() < 1e-6);
         assert_eq!(m.at(mid + Duration::from_secs(1)), 0.);
+    }
+    #[test]
+    fn cursor_navigation_starts_an_undo_group() {
+        let mut d = Draft::default();
+        d.insert("a");
+        d.insert("b");
+        d.step(false, false);
+        d.insert("x");
+        d.undo();
+        assert_eq!(d.text, "ab");
+        d.undo();
+        assert!(d.text.is_empty());
     }
     #[test]
     fn hit_test() {

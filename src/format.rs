@@ -25,7 +25,7 @@ pub enum DocBlock {
 }
 
 fn keep_url(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
+    crate::clipboard::is_safe_url(url)
 }
 
 fn is_plain_fast(text: &str) -> bool {
@@ -109,7 +109,8 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
     let mut active_link: Option<Arc<str>> = None;
     let mut code_block: Option<String> = None;
 
-    for event in Parser::new(text) {
+    let mut cell = 0;
+    for event in Parser::new_ext(text, pulldown_cmark::Options::ENABLE_TABLES) {
         if let Some(ref mut code) = code_block {
             match event {
                 Event::Text(s) => code.push_str(&s),
@@ -132,8 +133,10 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                 flush_prose(&mut blocks, &mut spans);
                 code_block = Some(String::new());
             }
-            Event::Start(Tag::Strong) => strong_depth += 1,
-            Event::End(TagEnd::Strong) => strong_depth = strong_depth.saturating_sub(1),
+            Event::Start(Tag::Strong | Tag::Emphasis) => strong_depth += 1,
+            Event::End(TagEnd::Strong | TagEnd::Emphasis) => {
+                strong_depth = strong_depth.saturating_sub(1)
+            }
             Event::Start(Tag::Heading { .. }) => heading_depth += 1,
             Event::End(TagEnd::Heading(_)) => {
                 heading_depth = heading_depth.saturating_sub(1);
@@ -158,10 +161,43 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                 push_span(&mut spans, &s, style, url);
             }
             Event::Code(s) => {
-                push_span(&mut spans, &s, SpanStyle::Code, active_link.as_ref());
+                push_span(
+                    &mut spans,
+                    &s,
+                    if active_link.is_some() {
+                        SpanStyle::Link
+                    } else {
+                        SpanStyle::Code
+                    },
+                    active_link.as_ref(),
+                );
             }
             Event::InlineHtml(_) | Event::Html(_) => {}
-            Event::SoftBreak => push_span(&mut spans, " ", SpanStyle::Normal, None),
+            Event::SoftBreak => push_span(
+                &mut spans,
+                " ",
+                if active_link.is_some() {
+                    SpanStyle::Link
+                } else if strong_depth + heading_depth > 0 {
+                    SpanStyle::Bold
+                } else {
+                    SpanStyle::Normal
+                },
+                active_link.as_ref(),
+            ),
+            Event::Start(Tag::TableCell) => {
+                if cell > 0 {
+                    push_span(&mut spans, " | ", SpanStyle::Normal, None);
+                }
+                cell += 1;
+            }
+            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
+                cell = 0;
+                push_span(&mut spans, "\n", SpanStyle::Normal, None);
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                push_span(&mut spans, "› ", SpanStyle::Normal, None)
+            }
             Event::HardBreak | Event::Rule => push_span(&mut spans, "\n", SpanStyle::Normal, None),
             Event::Start(Tag::List(n)) => list.push(n),
             Event::Start(Tag::Item) => {
@@ -170,6 +206,14 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                     .is_some_and(|s| !s.text.is_empty() && !s.text.ends_with('\n'));
                 if needs_nl {
                     push_span(&mut spans, "\n", SpanStyle::Normal, None);
+                }
+                if list.len() > 1 {
+                    push_span(
+                        &mut spans,
+                        &"  ".repeat((list.len() - 1).min(12)),
+                        SpanStyle::Normal,
+                        None,
+                    );
                 }
                 if let Some(Some(i)) = list.last_mut() {
                     push_span(&mut spans, &format!("{i}. "), SpanStyle::Normal, None);
@@ -239,5 +283,15 @@ fn parses_links_code_bold_and_blocks() {
         panic!("expected prose");
     }
     assert_eq!(plain("Safe <b>text</b> here"), "Safe text here");
-    assert_eq!(plain("- a\n  - b\n- c"), "• a\n• b\n• c");
+    assert_eq!(plain("- a\n  - b\n- c"), "• a\n  • b\n• c");
+}
+
+#[test]
+fn multiline_and_code_links() {
+    let blocks = parse("[one\ntwo](https://example.org) [\x60code\x60](https://example.com)");
+    let DocBlock::Prose(spans) = &blocks[0] else {
+        panic!()
+    };
+    assert_eq!(spans[0].text, "one two");
+    assert_eq!(spans.last().unwrap().style, SpanStyle::Link);
 }

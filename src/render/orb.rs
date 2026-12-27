@@ -107,8 +107,13 @@ pub fn draw(
             let r = lerp_u8(hr, c[0], inner_w);
             let g = lerp_u8(hg, c[1], inner_w);
             let b = lerp_u8(hb, c[2], inner_w);
-            *pixel = PremultipliedColorU8::from_rgba(r, g, b, 255)
-                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+            *pixel = PremultipliedColorU8::from_rgba(
+                r,
+                g,
+                b,
+                lerp_u8(lerp_u8(pixel.alpha(), 255, halo_w), 255, inner_w),
+            )
+            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
     }
 }

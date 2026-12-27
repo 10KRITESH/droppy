@@ -1,0 +1,115 @@
+use super::Config;
+use serde::Deserialize;
+use std::{process::Command, time::Duration};
+
+#[derive(Default, Deserialize, PartialEq)]
+pub(super) struct ActiveWindow {
+    address: String,
+    class: String,
+    title: String,
+    pub(super) at: Option<[i32; 2]>,
+    pub(super) size: Option<[i32; 2]>,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+pub(super) struct HyprMonitor {
+    pub(super) name: String,
+    pub(super) x: i32,
+    pub(super) y: i32,
+    focused: bool,
+}
+
+#[derive(Deserialize)]
+struct Client {
+    address: String,
+    class: String,
+    title: String,
+    mapped: bool,
+    hidden: bool,
+    visible: Option<bool>,
+}
+
+fn allowed(config: &Config, win: &ActiveWindow, clients: &[Client]) -> bool {
+    let mut found = false;
+    for c in clients
+        .iter()
+        .filter(|c| c.mapped && !c.hidden && c.visible != Some(false))
+    {
+        if config.is_ignored_window(&c.class, &c.title) {
+            return false;
+        }
+        found |= !win.address.is_empty() && c.address == win.address;
+    }
+    found && !config.is_ignored_window(&win.class, &win.title)
+}
+
+pub(super) fn checked_desktop(config: &Config) -> Option<(ActiveWindow, HyprMonitor)> {
+    let win = active_window()?;
+    let monitor = focused_monitor()?;
+    let mut cmd = Command::new("hyprctl");
+    cmd.args(["clients", "-j"]);
+    let bytes =
+        crate::agy::run_stdout_bounded(cmd, 4 * 1024 * 1024, Duration::from_millis(300)).ok()?;
+    let clients: Vec<Client> = serde_json::from_slice(&bytes).ok()?;
+    (!monitor.name.is_empty() && allowed(config, &win, &clients)).then_some((win, monitor))
+}
+
+fn active_window() -> Option<ActiveWindow> {
+    let mut cmd = Command::new("hyprctl");
+    cmd.args(["activewindow", "-j"]);
+    let bytes = crate::agy::run_stdout_bounded(cmd, 64 * 1024, Duration::from_millis(300)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn focused_monitor() -> Option<HyprMonitor> {
+    let mut cmd = Command::new("hyprctl");
+    cmd.args(["monitors", "-j"]);
+    let bytes = crate::agy::run_stdout_bounded(cmd, 64 * 1024, Duration::from_millis(300)).ok()?;
+    let list: Vec<HyprMonitor> = serde_json::from_slice(&bytes).ok()?;
+    list.into_iter().find(|m| m.focused)
+}
+
+pub(super) fn window_label(win: &ActiveWindow) -> Option<String> {
+    let class = win.class.trim();
+    let title = win.title.trim();
+    if class.is_empty() && title.is_empty() {
+        return None;
+    }
+    let raw = if !class.is_empty() && !title.is_empty() {
+        format!("{class} — {title}")
+    } else if !class.is_empty() {
+        class.to_owned()
+    } else {
+        title.to_owned()
+    };
+    let end = raw.floor_char_boundary(raw.len().min(160));
+    Some(raw[..end].to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_unknown_or_private_desktop() {
+        let cfg = Config::default();
+        let win = ActiveWindow {
+            address: "1".into(),
+            class: "editor".into(),
+            ..Default::default()
+        };
+        let mut clients = vec![];
+        assert!(!allowed(&cfg, &win, &clients));
+        let client = |address: &str, class: &str| Client {
+            address: address.into(),
+            class: class.into(),
+            title: String::new(),
+            mapped: true,
+            hidden: false,
+            visible: Some(true),
+        };
+        clients.push(client("1", "editor"));
+        assert!(allowed(&cfg, &win, &clients));
+        clients.push(client("2", "KeePassXC"));
+        assert!(!allowed(&cfg, &win, &clients));
+    }
+}

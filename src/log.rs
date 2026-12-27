@@ -4,7 +4,7 @@ use rustix::fs::OFlags;
 use std::{
     fs,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -25,12 +25,16 @@ fn write_line(path: &Path, message: &str) {
         return;
     };
     if let Some(parent) = path.parent()
-        && fs::create_dir_all(parent).is_err()
+        && fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .is_err()
     {
         return;
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+        if !meta.is_file() {
             return;
         }
         if meta.len() >= MAX_LOG_BYTES {
@@ -43,11 +47,16 @@ fn write_line(path: &Path, message: &str) {
         .create(true)
         .append(true)
         .mode(0o600)
-        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
         .open(path)
     else {
         return;
     };
+    if !file.metadata().is_ok_and(|m| m.is_file())
+        || rustix::fs::fchmod(&file, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).is_err()
+    {
+        return;
+    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -65,8 +74,8 @@ mod tests {
 
     #[test]
     fn rotates_and_strips_control_chars() {
-        let dir = std::env::temp_dir().join(format!("dropy-log-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
         let path = dir.join("dropy.log");
         write_line(&path, "hello\nworld\x07!");
         let content = fs::read_to_string(&path).unwrap();
@@ -80,6 +89,5 @@ mod tests {
                 .unwrap()
                 .contains("after rotation")
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }
