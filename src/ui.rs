@@ -7,12 +7,21 @@ pub const TOP: f32 = 13.;
 pub const ROW: f32 = 23.;
 pub const MAX_ANSWER_CHARS: usize = 32768;
 
+pub fn sanitize_into(dst: &mut String, message: &str, max_chars: usize) {
+    dst.clear();
+    dst.extend(
+        message
+            .chars()
+            .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+            .take(max_chars),
+    );
+}
+
+#[cfg(test)]
 pub fn sanitize_text(message: &str, max_chars: usize) -> String {
-    message
-        .chars()
-        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
-        .take(max_chars)
-        .collect()
+    let mut out = String::with_capacity(message.len().min(max_chars));
+    sanitize_into(&mut out, message, max_chars);
+    out
 }
 
 pub fn parse_hex_color(raw: &str, default: u32) -> [u8; 3] {
@@ -266,6 +275,7 @@ impl Draft {
 
 #[derive(Default)]
 pub struct Chat {
+    pub seq: u64,
     pub waiting: bool,
     pub question: String,
     pub answer: String,
@@ -275,6 +285,7 @@ pub struct Chat {
 pub struct Ui {
     pub picker: crate::models::Picker,
     pub auto_approve: bool,
+    pub refreshing: bool,
     pub tool: bool,
     pub carried: bool,
     pub started: Option<Instant>,
@@ -300,6 +311,7 @@ impl Ui {
             history: Vec::new(),
             picker: Default::default(),
             auto_approve: false,
+            refreshing: false,
             tool: false,
             carried: false,
             started: None,
@@ -320,6 +332,7 @@ impl Ui {
         self.history.clear();
         self.draft = Draft::default();
         self.tool = false;
+        self.refreshing = false;
         self.carried = false;
         self.started = None;
         self.details = false;
@@ -367,6 +380,7 @@ impl Ui {
             }
         }
         self.chat = Chat {
+            seq: self.turn,
             waiting: true,
             question: std::mem::take(&mut self.draft).text,
             ..Default::default()
@@ -379,7 +393,8 @@ impl Ui {
         self.started = None;
         self.chat.error = error;
         self.chat.scroll = 0;
-        self.chat.answer = sanitize_text(&message, MAX_ANSWER_CHARS);
+        self.chat.answer.clear();
+        sanitize_into(&mut self.chat.answer, &message, MAX_ANSWER_CHARS);
     }
     pub fn retry(&self) -> bool {
         self.chat.error && self.draft.text.is_empty()

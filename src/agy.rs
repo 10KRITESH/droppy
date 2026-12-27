@@ -93,8 +93,72 @@ fn configure(cmd: &mut Command, model: &str, conversation: Option<&str>, auto_ap
     }
 }
 
+pub fn drain_pipe(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, limit: usize, keep_tail: bool) {
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
+    let mut chunk = [0u8; 4096];
+    for _ in 0..8 {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                *pipe = None;
+                break;
+            }
+            Ok(n) => {
+                if keep_tail {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > limit {
+                        buf.drain(..buf.len() - limit);
+                    }
+                } else if buf.len() < limit {
+                    let take = (limit - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                *pipe = None;
+                break;
+            }
+        }
+    }
+}
+
+pub fn terminate_group(mut child: Child, wait_inline: bool) {
+    if !matches!(child.try_wait(), Ok(None)) {
+        return;
+    }
+    let pid = Pid::from_raw(child.id() as i32);
+    if let Some(pgid) = pid {
+        let _ = kill_process_group(pgid, Signal::TERM);
+    }
+    let finish = move |mut c: Child| {
+        for _ in 0..20 {
+            if !matches!(c.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(pgid) = pid {
+            let _ = kill_process_group(pgid, Signal::KILL);
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+    };
+    if wait_inline {
+        finish(child);
+    } else if std::thread::Builder::new()
+        .name("handy-reap".into())
+        .spawn(move || finish(child))
+        .is_err()
+        && let Some(pgid) = pid
+    {
+        let _ = kill_process_group(pgid, Signal::KILL);
+    }
+}
+
 pub struct Job {
-    child: Child,
+    child: Option<Child>,
     pub output: ChildStdout,
     pub input: ChildStdin,
     pub err: Option<ChildStderr>,
@@ -171,7 +235,7 @@ impl Job {
         let output = child.stdout.take().context("Missing AGY stdout")?;
         let err = child.stderr.take();
         let session = Self {
-            child,
+            child: Some(child),
             input,
             output,
             err,
@@ -187,29 +251,11 @@ impl Job {
         Ok(session)
     }
     pub fn drain_stderr(&mut self) {
-        let Some(reader) = self.err.as_mut() else {
-            return;
-        };
-        let mut buf = [0u8; 4096];
-        for _ in 0..8 {
-            match reader.read(&mut buf) {
-                Ok(0) => {
-                    self.err = None;
-                    break;
-                }
-                Ok(n) => {
-                    self.stderr.extend_from_slice(&buf[..n]);
-                    if self.stderr.len() > MAX_STDERR_BYTES {
-                        let drop_n = self.stderr.len() - MAX_STDERR_BYTES;
-                        self.stderr.drain(..drop_n);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    self.err = None;
-                    break;
-                }
-            }
+        drain_pipe(&mut self.err, &mut self.stderr, MAX_STDERR_BYTES, true);
+    }
+    pub fn stop_async(&mut self) {
+        if let Some(child) = self.child.take() {
+            terminate_group(child, false);
         }
     }
     pub fn pending(&self) -> bool {
@@ -278,19 +324,8 @@ impl Job {
 }
 impl Drop for Job {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            if let Some(pid) = Pid::from_raw(self.child.id() as i32) {
-                let _ = kill_process_group(pid, Signal::TERM);
-                for _ in 0..10 {
-                    if !matches!(self.child.try_wait(), Ok(None)) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let _ = kill_process_group(pid, Signal::KILL);
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if let Some(child) = self.child.take() {
+            terminate_group(child, true);
         }
     }
 }
@@ -365,7 +400,7 @@ mod tests {
         let mut mock = Command::new("/usr/bin/awk");
         mock.args(["-W","interactive",r#"{ print "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"" NR "\"}}"; fflush() }"#]);
         let mut job = Job::launch(mock).unwrap();
-        let id = job.child.id();
+        let id = job.child.as_ref().unwrap().id();
         for i in 1..=2 {
             job.send("line 1\nline 2").unwrap();
             let mut events = vec![];
@@ -377,7 +412,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             assert_eq!(events, vec![Event::Done(i.to_string())]);
-            assert_eq!(job.child.id(), id);
+            assert_eq!(job.child.as_ref().unwrap().id(), id);
         }
     }
 }

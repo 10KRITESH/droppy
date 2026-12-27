@@ -53,23 +53,161 @@ fn stroke(p: &mut Pixmap, path: &Path, brush: &Paint, w: f32) {
         None,
     )
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Damage {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+impl Damage {
+    pub const FULL: Self = Self {
+        x: 0,
+        y: 0,
+        w: WIDTH,
+        h: HEIGHT,
+    };
+    pub const EMPTY: Self = Self {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+    pub fn is_empty(self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+    pub fn from_bounds(b: Bounds) -> Self {
+        let x0 = (b.x as i32 - 16).clamp(0, WIDTH as i32) as u32;
+        let y0 = (TOP as i32 - 16).clamp(0, HEIGHT as i32) as u32;
+        let x1 = ((b.x + b.w) as i32 + 16).clamp(0, WIDTH as i32) as u32;
+        let y1 = ((TOP + b.h) as i32 + 22).clamp(0, HEIGHT as i32) as u32;
+        Self {
+            x: x0,
+            y: y0,
+            w: x1.saturating_sub(x0),
+            h: y1.saturating_sub(y0),
+        }
+    }
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = (self.x + self.w).max(other.x + other.w);
+        let y1 = (self.y + self.h).max(other.y + other.h);
+        Self {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShellKey {
+    w: u32,
+    h: u32,
+    x: u32,
+    show: u32,
+    expand: u32,
+    surface: Rgb,
+    ink: Rgb,
+    blue: Rgb,
+    contrast: bool,
+}
+struct ShellCache {
+    key: ShellKey,
+    rect: Damage,
+    pixels: Vec<PremultipliedColorU8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OrbKey {
+    phase_q: i32,
+    alpha_q: u32,
+    blue: Rgb,
+    lilac: Rgb,
+}
+struct OrbCache {
+    key: OrbKey,
+    /// Per pixel: (pre-halo base, inner rgb, halo weight [0..1], inner weight [0..1])
+    samples: Box<[(Rgb, Rgb, f32, f32); 56 * 56]>,
+}
+
+struct HeaderCache {
+    id: String,
+    family: String,
+    effort: String,
+    name: String,
+    name_w: f32,
+    effort_label: String,
+    effort_w: f32,
+}
+
+fn format_secs(mut n: u64, buf: &mut [u8; 21]) -> &str {
+    let mut i = buf.len() - 1;
+    buf[i] = b's';
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while n > 0 && i > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("0s")
+}
+
 // The middle of each scanline has one colour. Compute the signed distance
 // only in the rounded ends, mirroring the result for the other side.
-fn shell(p: &mut Pixmap, b: Bounds, s: &Style, show: f32, expand: f32) {
+fn shell(
+    p: &mut Pixmap,
+    b: Bounds,
+    s: &Style,
+    show: f32,
+    expand: f32,
+    cache: &mut Option<ShellCache>,
+) {
+    let rect = Damage::from_bounds(b);
+    let key = ShellKey {
+        w: b.w as u32,
+        h: b.h as u32,
+        x: b.x as u32,
+        show: (show * 1000.).round() as u32,
+        expand: (expand * 1000.).round() as u32,
+        surface: s.surface,
+        ink: s.ink,
+        blue: s.blue,
+        contrast: s.contrast,
+    };
+    let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
+    if let Some(c) = cache.as_ref()
+        && c.key == key
+    {
+        let w = c.rect.w as usize;
+        let x0 = c.rect.x as usize;
+        for dy in 0..c.rect.h as usize {
+            let src = &c.pixels[dy * w..(dy + 1) * w];
+            rows[c.rect.y as usize + dy][x0..x0 + w].copy_from_slice(src);
+        }
+        return;
+    }
+
     let r = (b.h / 2.).min(30. - expand * 4.);
     let a = (show * 2.4).min(1.);
-    let first = b.x as usize - 14;
-    let end = (b.x + b.w) as usize + 14;
+    let first = (b.x as usize).saturating_sub(14);
+    let end = ((b.x + b.w) as usize + 14).min(WIDTH as usize);
     let edge = r.ceil() as usize + 14;
     let hy = b.h / 2. - r;
-    for (y, row) in p
-        .pixels_mut()
-        .as_chunks_mut::<{ WIDTH as usize }>()
-        .0
-        .iter_mut()
-        .enumerate()
-        .take((TOP + b.h) as usize + 19)
-    {
+    let h_end = ((TOP + b.h) as usize + 19).min(HEIGHT as usize);
+    for (y, row) in rows.iter_mut().enumerate().take(h_end) {
         let v = y as f32 + 0.5 - TOP;
         let t = (v / b.h).clamp(0., 1.);
         let base = mix(s.surface, s.ink, 0.052 * (1. - t).powi(2));
@@ -95,56 +233,111 @@ fn shell(p: &mut Pixmap, b: Bounds, s: &Style, show: f32, expand: f32) {
             PremultipliedColorU8::from_rgba(ch(0), ch(1), ch(2), alpha)
                 .unwrap_or(PremultipliedColorU8::TRANSPARENT)
         };
-        row[first + edge..end - edge].fill(pixel(0.));
+        if first + edge < end.saturating_sub(edge) {
+            row[first + edge..end - edge].fill(pixel(0.));
+        }
         for i in 0..edge {
-            let c = pixel((r + 13.5 - i as f32).max(0.));
-            row[first + i] = c;
-            row[end - 1 - i] = c;
+            if first + i < WIDTH as usize && end > i {
+                let c = pixel((r + 13.5 - i as f32).max(0.));
+                row[first + i] = c;
+                row[end - 1 - i] = c;
+            }
         }
     }
+
+    let rw = rect.w as usize;
+    let rh = rect.h as usize;
+    let rx = rect.x as usize;
+    let mut pixels = Vec::with_capacity(rw * rh);
+    for dy in 0..rh {
+        pixels.extend_from_slice(&rows[rect.y as usize + dy][rx..rx + rw]);
+    }
+    *cache = Some(ShellCache { key, rect, pixels });
 }
 // Only shade the small disc and its immediate halo, never the whole surface.
-fn orb(p: &mut Pixmap, x: i32, y: i32, phase: f32, s: &Style, alpha: f32) {
-    let blue = mix(s.blue, [12, 91, 255], 0.71);
-    let violet = mix(s.lilac, [198, 41, 255], 0.76);
-    let waves: [[f32; 3]; 56] = std::array::from_fn(|i| {
-        let u = (i as f32 - 27.5) / 17.;
-        std::array::from_fn(|k| {
-            let t = k as f32;
-            0.45 * (u * 3.4 + phase * 2.75 + t * 1.78).sin() * (1. - u * u) - 0.25 * u
-                + 0.14 * (t - 1.)
-        })
-    });
+// Cache the shader output when phase/alpha/palette are unchanged.
+fn orb(
+    p: &mut Pixmap,
+    x: i32,
+    y: i32,
+    phase: f32,
+    s: &Style,
+    alpha: f32,
+    cache: &mut Option<OrbCache>,
+) {
+    let key = OrbKey {
+        phase_q: (phase * 120.).round() as i32,
+        alpha_q: (alpha * 255.).round() as u32,
+        blue: s.blue,
+        lilac: s.lilac,
+    };
+    let samples = if let Some(c) = cache.as_ref()
+        && c.key == key
+    {
+        &c.samples
+    } else {
+        let blue = mix(s.blue, [12, 91, 255], 0.71);
+        let violet = mix(s.lilac, [198, 41, 255], 0.76);
+        let waves: [[f32; 3]; 56] = std::array::from_fn(|i| {
+            let u = (i as f32 - 27.5) / 17.;
+            std::array::from_fn(|k| {
+                let t = k as f32;
+                0.45 * (u * 3.4 + phase * 2.75 + t * 1.78).sin() * (1. - u * u) - 0.25 * u
+                    + 0.14 * (t - 1.)
+            })
+        });
+        let mut grid = Box::new([([0; 3], [0; 3], 0.0f32, 0.0f32); 56 * 56]);
+        for j in -28..28 {
+            let v = (j as f32 + 0.5) / 17.;
+            for i in -28..28 {
+                let u = (i as f32 + 0.5) / 17.;
+                let r = (u * u + v * v).sqrt();
+                if r > 1.64 {
+                    continue;
+                }
+                let base = mix(blue, violet, (u + v) * 0.45 + 0.5);
+                let mut c = mix([21, 14, 68], base, 0.14 + 0.69 * r * r - 0.16 * v);
+                let rim = (1. - (r - 0.93).abs() * 11.).max(0.);
+                c = mix(c, [198, 238, 255], rim * 0.22);
+                for (k, shade) in [[44, 247, 255], [255, 122, 205], [205, 240, 255]]
+                    .iter()
+                    .enumerate()
+                {
+                    let dy = v - waves[(i + 28) as usize][k];
+                    let glow = (1. - dy.abs() * 2.3).max(0.).powi(2);
+                    c = mix(c, *shade, 0.76 * glow + 0.39 * (1. - dy.abs() * 9.).max(0.));
+                }
+                let light = (1. - ((u + 0.38).powi(2) + (v + 0.57).powi(2)) * 3.1).max(0.);
+                c = mix(c, [230, 252, 255], light * light * 0.84);
+                let halo_w = alpha * 0.25 * ((1.64 - r) / 0.64).clamp(0., 1.).powi(2);
+                let inner_w = alpha * (0.5 + 17. * (1. - r)).clamp(0., 1.);
+                grid[((j + 28) * 56 + i + 28) as usize] = (base, c, halo_w, inner_w);
+            }
+        }
+        *cache = Some(OrbCache { key, samples: grid });
+        &cache.as_ref().expect("orb cached").samples
+    };
+    let pixels = p.pixels_mut();
     for j in -28..28 {
-        let v = (j as f32 + 0.5) / 17.;
+        let py = j + y;
+        if !(0..HEIGHT as i32).contains(&py) {
+            continue;
+        }
+        let row_off = py as usize * WIDTH as usize;
+        let s_off = (j + 28) as usize * 56;
         for i in -28..28 {
-            let u = (i as f32 + 0.5) / 17.;
-            let r = (u * u + v * v).sqrt();
-            if r > 1.64 {
+            let (base, c, halo_w, inner_w) = samples[s_off + (i + 28) as usize];
+            if halo_w == 0. && inner_w == 0. {
                 continue;
             }
-            let base = mix(blue, violet, (u + v) * 0.45 + 0.5);
-            let mut c = mix([21, 14, 68], base, 0.14 + 0.69 * r * r - 0.16 * v);
-            let rim = (1. - (r - 0.93).abs() * 11.).max(0.);
-            c = mix(c, [198, 238, 255], rim * 0.22);
-            for (k, shade) in [[44, 247, 255], [255, 122, 205], [205, 240, 255]]
-                .iter()
-                .enumerate()
-            {
-                let dy = v - waves[(i + 28) as usize][k];
-                let glow = (1. - dy.abs() * 2.3).max(0.).powi(2);
-                c = mix(c, *shade, 0.76 * glow + 0.39 * (1. - dy.abs() * 9.).max(0.));
+            let px = x + i;
+            if !(0..WIDTH as i32).contains(&px) {
+                continue;
             }
-            let light = (1. - ((u + 0.38).powi(2) + (v + 0.57).powi(2)) * 3.1).max(0.);
-            c = mix(c, [230, 252, 255], light * light * 0.84);
-            let pixel = &mut p.pixels_mut()[((j + y) * WIDTH as i32 + x + i) as usize];
+            let pixel = &mut pixels[row_off + px as usize];
             let back = [pixel.red(), pixel.green(), pixel.blue()];
-            let halo = mix(
-                back,
-                base,
-                alpha * 0.25 * ((1.64 - r) / 0.64).clamp(0., 1.).powi(2),
-            );
-            let rgb = mix(halo, c, alpha * (0.5 + 17. * (1. - r)).clamp(0., 1.));
+            let halo = mix(back, base, halo_w);
+            let rgb = mix(halo, c, inner_w);
             *pixel = PremultipliedColorU8::from_rgba(rgb[0], rgb[1], rgb[2], 255)
                 .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
@@ -225,11 +418,21 @@ fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
     label(
         p,
         f,
-        "Refresh",
-        right - 52.,
+        if ui.refreshing {
+            "Refreshing…"
+        } else {
+            "Refresh"
+        },
+        if ui.refreshing {
+            right - 76.
+        } else {
+            right - 52.
+        },
         t - 10.,
         12.5,
-        if ui.hover == Hit::Refresh {
+        if ui.refreshing {
+            &dim
+        } else if ui.hover == Hit::Refresh {
             &ink
         } else {
             &accent
@@ -364,7 +567,15 @@ fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
     }
 }
 
-fn header(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32, e: f32) {
+fn header(
+    p: &mut Pixmap,
+    f: &mut Font,
+    ui: &Ui,
+    b: Bounds,
+    a: f32,
+    e: f32,
+    cache: &mut Option<HeaderCache>,
+) {
     let s = &ui.style;
     let cy = TOP + 30.;
     let right = b.x + b.w;
@@ -372,18 +583,34 @@ fn header(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32, e: f32) {
     if t > 0. {
         let m = &ui.picker.active;
         let x = b.x + 56.;
-        let (name, w) = fitted(
-            f,
-            m.title(),
-            -15.5,
-            if m.effort.is_empty() { 178. } else { 136. },
-        );
-        let effort = if m.effort.is_empty() {
-            String::new()
-        } else {
-            format!("  {}", m.effort)
+        let hc = match cache.as_mut() {
+            Some(c) if c.id == m.id && c.family == m.family && c.effort == m.effort => c,
+            _ => {
+                let (name, name_w) = fitted(
+                    f,
+                    m.title(),
+                    -15.5,
+                    if m.effort.is_empty() { 178. } else { 136. },
+                );
+                let effort_src = if m.effort.is_empty() {
+                    String::new()
+                } else {
+                    format!("  {}", m.effort)
+                };
+                let (effort_label, effort_w) = fitted(f, &effort_src, 14., 62.);
+                *cache = Some(HeaderCache {
+                    id: m.id.clone(),
+                    family: m.family.clone(),
+                    effort: m.effort.clone(),
+                    name,
+                    name_w,
+                    effort_label,
+                    effort_w,
+                });
+                cache.as_mut().expect("header cached")
+            }
         };
-        let (effort, ew) = fitted(f, &effort, 14., 62.);
+        let (w, ew) = (hc.name_w, hc.effort_w);
         if ui.hover == Hit::Model || ui.picker.open {
             fill(
                 p,
@@ -391,8 +618,16 @@ fn header(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32, e: f32) {
                 &paint(s.ink, t * 0.085),
             );
         }
-        label(p, f, &name, x, cy + 5., -15.5, &paint(s.ink, t));
-        label(p, f, &effort, x + w, cy + 5., 14., &paint(s.ink, t * 0.68));
+        label(p, f, &hc.name, x, cy + 5., -15.5, &paint(s.ink, t));
+        label(
+            p,
+            f,
+            &hc.effort_label,
+            x + w,
+            cy + 5.,
+            14.,
+            &paint(s.ink, t * 0.68),
+        );
         let chevron = x + w + ew + 13.;
         let d = if ui.picker.open { -1.65 } else { 1.65 };
         if !ui.chat.waiting {
@@ -407,12 +642,24 @@ fn header(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32, e: f32) {
                 &paint(s.ink, t * 0.68),
             );
         }
-        let badge_x = right - 204.;
-        if ui.hover == Hit::AutoApprove {
-            fill(
+        let badge_w = if ui.auto_approve { 112. } else { 96. };
+        let badge_x = right - 92. - badge_w;
+        let pill = round(badge_x - 8., cy - 13., badge_w + 6., 26., 10.);
+        if ui.hover == Hit::AutoApprove && !ui.chat.waiting {
+            fill(p, &pill, &paint(s.ink, t * 0.085));
+        } else {
+            stroke(
                 p,
-                &round(badge_x - 8., cy - 14., 112., 28., 10.),
-                &paint(s.ink, t * 0.085),
+                &pill,
+                &paint(
+                    if ui.auto_approve {
+                        [255, 194, 113]
+                    } else {
+                        s.ink
+                    },
+                    t * if ui.auto_approve { 0.24 } else { 0.12 },
+                ),
+                1.,
             );
         }
         if ui.auto_approve {
@@ -430,19 +677,20 @@ fn header(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32, e: f32) {
             }
             label(p, f, "Auto-approve", badge_x + 15., cy + 4., 12.5, &auto);
         } else {
-            let safe = paint(s.ink, t * 0.70);
+            let safe = paint(s.ink, t * 0.72);
             let mut shield = PathBuilder::new();
-            shield.move_to(badge_x + 5., cy - 6.5);
-            shield.line_to(badge_x + 10., cy - 4.5);
-            shield.line_to(badge_x + 9.5, cy + 1.5);
-            shield.line_to(badge_x + 5., cy + 6.5);
-            shield.line_to(badge_x + 0.5, cy + 1.5);
-            shield.line_to(badge_x, cy - 4.5);
+            let sx = badge_x + 4.;
+            shield.move_to(sx + 5., cy - 6.5);
+            shield.line_to(sx + 10., cy - 4.5);
+            shield.line_to(sx + 9.5, cy + 1.5);
+            shield.line_to(sx + 5., cy + 6.5);
+            shield.line_to(sx + 0.5, cy + 1.5);
+            shield.line_to(sx, cy - 4.5);
             shield.close();
             if let Some(path) = shield.finish() {
                 stroke(p, &path, &safe, 1.3);
             }
-            label(p, f, "Safe mode", badge_x + 16., cy + 4., 12.5, &safe);
+            label(p, f, "Safe mode", sx + 16., cy + 4., 12.5, &safe);
         }
     }
     for (hit, x) in [(Hit::Expand, right - 65.), (Hit::Close, right - 30.)] {
@@ -530,52 +778,43 @@ fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
 }
 
 fn wrap(f: &mut Font, text: &str, width: f32) -> (Vec<String>, f32) {
+    let scale = 15. / f.em;
     let mut rows = Vec::new();
     let mut longest = 0_f32;
-    let text = text.trim_matches('\n');
-    for para in text.split('\n') {
+    let flush = |row: &mut String,
+                 rows: &mut Vec<String>,
+                 longest: &mut f32,
+                 used: &mut f32,
+                 ink_used: &mut f32| {
+        let len = row.trim_end_matches(' ').len();
+        row.truncate(len);
+        *longest = (*longest).max(*ink_used);
+        rows.push(std::mem::take(row));
+        *used = 0.;
+        *ink_used = 0.;
+    };
+    for para in text.trim_matches('\n').split('\n') {
         let mut row = String::new();
-        let mut used = 0.;
+        let mut used = 0_f32;
+        let mut ink_used = 0_f32;
         for word in para.split_inclusive(' ') {
-            let size = word
-                .chars()
-                .map(|c| f.get(c).advance * 15. / f.em)
-                .sum::<f32>();
-            if used + size > width && !row.is_empty() {
-                let trimmed = row.trim_end_matches(' ');
-                let row_w = trimmed
-                    .chars()
-                    .map(|c| f.get(c).advance * 15. / f.em)
-                    .sum::<f32>();
-                longest = longest.max(row_w);
-                rows.push(trimmed.to_owned());
-                row.clear();
-                used = 0.;
+            let word_w: f32 = word.chars().map(|c| f.advance(c) * scale).sum();
+            if used + word_w > width && !row.is_empty() {
+                flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
             }
             for ch in word.chars() {
-                let w = f.get(ch).advance * 15. / f.em;
+                let w = f.advance(ch) * scale;
                 if used + w > width && !row.is_empty() {
-                    let trimmed = row.trim_end_matches(' ');
-                    let row_w = trimmed
-                        .chars()
-                        .map(|c| f.get(c).advance * 15. / f.em)
-                        .sum::<f32>();
-                    longest = longest.max(row_w);
-                    rows.push(trimmed.to_owned());
-                    row.clear();
-                    used = 0.;
+                    flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
                 }
                 used += w;
+                if ch != ' ' {
+                    ink_used = used;
+                }
                 row.push(ch);
             }
         }
-        let trimmed = row.trim_end_matches(' ');
-        let row_w = trimmed
-            .chars()
-            .map(|c| f.get(c).advance * 15. / f.em)
-            .sum::<f32>();
-        longest = longest.max(row_w);
-        rows.push(trimmed.to_owned());
+        flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
     }
     (rows, longest.ceil())
 }
@@ -617,10 +856,16 @@ fn explanation(text: &str) -> &'static str {
     }
 }
 
-#[derive(Default)]
 pub struct Layout {
     pub max_scroll: isize,
     pub min_scroll: isize,
+    pub last_damage: Damage,
+    prev_damage: Damage,
+    shell_cache: Option<ShellCache>,
+    orb_cache: Option<OrbCache>,
+    header_cache: Option<HeaderCache>,
+    history_seqs: Vec<u64>,
+    history_blocks: Vec<Block>,
     revision: u64,
     history_revision: Option<u64>,
     blocks: Vec<Block>,
@@ -631,6 +876,31 @@ pub struct Layout {
     phase: f32,
     since: Option<Instant>,
     seconds: u64,
+}
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            max_scroll: 0,
+            min_scroll: 0,
+            last_damage: Damage::FULL,
+            prev_damage: Damage::EMPTY,
+            shell_cache: None,
+            orb_cache: None,
+            header_cache: None,
+            history_seqs: Vec::new(),
+            history_blocks: Vec::new(),
+            revision: 0,
+            history_revision: None,
+            blocks: Vec::new(),
+            total: 0.,
+            latest: 0.,
+            stops: Vec::new(),
+            resize: None,
+            phase: 0.,
+            since: None,
+            seconds: 0,
+        }
+    }
 }
 impl Layout {
     pub fn animating(&self, now: Instant) -> bool {
@@ -672,41 +942,111 @@ impl Layout {
             return;
         }
         self.revision = ui.revision;
-        // Rewrap past turns on submission at the fixed conversation width.
-        // Deltas touch only the current answer.
         let c = &ui.chat;
         if self.history_revision != Some(ui.turn) {
-            self.blocks.clear();
-            self.total = 0.;
+            // Reuse already-formatted & wrapped past turns; only wrap newly added turns.
+            let mut new_seqs = Vec::with_capacity(ui.history.len());
+            let mut new_blocks = Vec::with_capacity(ui.history.len() * 2);
+            let mut prev_blocks = std::mem::take(&mut self.history_blocks);
+            let mut prev_seqs = std::mem::take(&mut self.history_seqs);
+            let mut total = 0_f32;
             for past in &ui.history {
-                self.push(f, Kind::Question, &past.question);
-                self.push(f, Kind::Answer, &crate::format::plain(&past.answer));
+                new_seqs.push(past.seq);
+                if let Some(idx) = prev_seqs.iter().position(|&s| s == past.seq) {
+                    let b_idx = idx * 2;
+                    let mut q = std::mem::replace(
+                        &mut prev_blocks[b_idx],
+                        Block {
+                            kind: Kind::Question,
+                            rows: Vec::new(),
+                            width: 0.,
+                            top: 0.,
+                        },
+                    );
+                    let mut a = std::mem::replace(
+                        &mut prev_blocks[b_idx + 1],
+                        Block {
+                            kind: Kind::Answer,
+                            rows: Vec::new(),
+                            width: 0.,
+                            top: 0.,
+                        },
+                    );
+                    prev_seqs[idx] = u64::MAX;
+                    if !new_blocks.is_empty() {
+                        total += 14.;
+                    }
+                    q.top = total;
+                    total += q.height();
+                    new_blocks.push(q);
+                    total += 14.;
+                    a.top = total;
+                    total += a.height();
+                    new_blocks.push(a);
+                } else {
+                    let (q_rows, q_w) = wrap(f, &past.question, 360.);
+                    if !new_blocks.is_empty() {
+                        total += 14.;
+                    }
+                    let q = Block {
+                        kind: Kind::Question,
+                        rows: q_rows,
+                        width: q_w,
+                        top: total,
+                    };
+                    total += q.height();
+                    new_blocks.push(q);
+                    let plain = crate::format::plain(&past.answer);
+                    let (a_rows, a_w) = wrap(f, &plain, 456.);
+                    total += 14.;
+                    let a = Block {
+                        kind: Kind::Answer,
+                        rows: a_rows,
+                        width: a_w,
+                        top: total,
+                    };
+                    total += a.height();
+                    new_blocks.push(a);
+                }
             }
-            self.latest = if self.blocks.is_empty() {
+            self.history_seqs = new_seqs;
+            self.history_blocks = new_blocks;
+            self.blocks.clear();
+            self.total = total;
+            self.latest = if self.history_blocks.is_empty() {
                 0.
             } else {
-                self.total + 14.
+                total + 14.
             };
-            self.push(f, Kind::Question, &c.question);
+            let (q_rows, q_w) = wrap(f, &c.question, 360.);
+            if !self.history_blocks.is_empty() {
+                self.total += 14.;
+            }
+            let q = Block {
+                kind: Kind::Question,
+                rows: q_rows,
+                width: q_w,
+                top: self.total,
+            };
+            self.total += q.height();
+            self.blocks.push(q);
             self.history_revision = Some(ui.turn);
         }
-        self.blocks.truncate(ui.history.len() * 2 + 1);
-        self.total = self.blocks.last().map_or(0., |b| b.top + b.height());
-        {
-            if c.waiting && c.answer.is_empty() {
-                self.push(
-                    f,
-                    Kind::Waiting,
-                    if ui.tool { "Using tools" } else { "Thinking" },
-                );
-            } else if c.error {
-                self.push(f, Kind::Error, explanation(&c.answer));
-                if ui.details {
-                    self.push(f, Kind::Details, &c.answer);
-                }
-            } else {
-                self.push(f, Kind::Answer, &crate::format::plain(&c.answer));
+        self.blocks.truncate(1);
+        self.total = self.blocks[0].top + self.blocks[0].height();
+        if c.waiting && c.answer.is_empty() {
+            self.push(
+                f,
+                Kind::Waiting,
+                if ui.tool { "Using tools" } else { "Thinking" },
+            );
+        } else if c.error {
+            self.push(f, Kind::Error, explanation(&c.answer));
+            if ui.details {
+                self.push(f, Kind::Details, &c.answer);
             }
+        } else {
+            self.push(f, Kind::Answer, &crate::format::plain(&c.answer));
         }
     }
     fn transcript(&self, p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
@@ -723,7 +1063,7 @@ impl Layout {
         let left = b.x + 23.;
         let right = b.x + b.w - 22.;
         let s = &ui.style;
-        for block in &self.blocks {
+        for block in self.history_blocks.iter().chain(self.blocks.iter()) {
             let y = top + block.top - offset;
             if y + block.height() < top || y > top + view {
                 continue;
@@ -754,6 +1094,7 @@ impl Layout {
             let ink = paint(tone, a);
             let start = ((top - y) / 21.).floor().max(0.) as usize;
             let visible_rows = ((view / 21.).ceil() as usize).saturating_add(2);
+            let mut sec_buf = [0u8; 21];
             for (i, row) in block.rows.iter().enumerate().skip(start).take(visible_rows) {
                 let base = y + 16. + if question { 6. } else { 0. } + i as f32 * 21.;
                 if base < top + 12. || base > top + view - 3. {
@@ -764,7 +1105,7 @@ impl Layout {
                     label(
                         p,
                         f,
-                        &format!("{}s", self.seconds),
+                        format_secs(self.seconds, &mut sec_buf),
                         right - 36.,
                         base,
                         13.,
@@ -826,7 +1167,7 @@ impl Layout {
         let mut row = 0;
         let mut x = 0.;
         for (i, ch) in d.text.char_indices() {
-            let w = f.get(ch).advance * 16. / f.em;
+            let w = f.advance(ch) * 16. / f.em;
             if ch != '\n' && x + w > 424. {
                 row += 1;
                 x = 0.;
@@ -868,7 +1209,8 @@ impl Layout {
             .find(|s| s.0 == d.cursor)
             .or_else(|| self.stops.last().copied())
             .unwrap_or((0, 0., 0.));
-        let dx = x - (cx - limit).max(0.);
+        let lookahead = 16_f32.min(limit * 0.25);
+        let dx = x - (cx - (limit - lookahead)).max(0.);
         let dy = y - (caret - lines * ROW).max(0.);
         for s in &mut self.stops {
             s.1 += dx;
@@ -881,10 +1223,13 @@ impl Layout {
         let selection = paint(s.blue, alpha * 0.28);
         let scale = 16. / f.em;
         for ((i, ch), &(_, px, py)) in d.text.char_indices().zip(&self.stops) {
-            if py < y || py > y + lines * ROW || ch == '\n' || px < x || px > x + limit {
+            if py < y || py > y + lines * ROW || ch == '\n' || px < x {
                 continue;
             }
             let g = f.get(ch);
+            if px + g.advance * scale > x + limit {
+                continue;
+            }
             if d.range().contains(&i) {
                 rect(p, px, py - 10., g.advance * scale, 21., &selection)
             }
@@ -984,11 +1329,26 @@ impl Layout {
         let overflow = (self.total - view).max(0.);
         self.min_scroll = -(self.latest.min(overflow) / 21.).ceil() as isize;
         self.max_scroll = ((overflow - self.latest).max(0.) / 21.).ceil() as isize;
-        p.fill(Color::TRANSPARENT);
+        let curr_damage = if show == 0. {
+            Damage::EMPTY
+        } else {
+            Damage::from_bounds(b)
+        };
+        let dirty = self.prev_damage.union(curr_damage);
+        self.last_damage = dirty;
+        self.prev_damage = curr_damage;
+        if !dirty.is_empty() {
+            let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
+            let x0 = dirty.x as usize;
+            let x1 = (dirty.x + dirty.w) as usize;
+            for row in &mut rows[dirty.y as usize..(dirty.y + dirty.h) as usize] {
+                row[x0..x1].fill(PremultipliedColorU8::TRANSPARENT);
+            }
+        }
         if show == 0. {
             return b;
         }
-        shell(p, b, &ui.style, show, e);
+        shell(p, b, &ui.style, show, e, &mut self.shell_cache);
         let a = ((show - 0.71) / 0.29).clamp(0., 1.);
         if a == 0. || b.w < 300. {
             return b;
@@ -1000,8 +1360,9 @@ impl Layout {
             1. - show + e + 0.32 * self.phase.sin(),
             &ui.style,
             a,
+            &mut self.orb_cache,
         );
-        header(p, f, ui, b, a, e);
+        header(p, f, ui, b, a, e, &mut self.header_cache);
         if ui.picker.open {
             if e > 0.85 && b.w >= 500. && b.h >= 127. {
                 menu(p, f, ui, b, a * ((e - 0.85) / 0.15).min(1.));
@@ -1078,6 +1439,7 @@ mod tests {
         let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
         let mut style = Style::load();
         style.contrast = true;
-        shell(&mut p, Bounds::new(1., 1.), &style, 1., 1.);
+        let mut cache = None;
+        shell(&mut p, Bounds::new(1., 1.), &style, 1., 1., &mut cache);
     }
 }

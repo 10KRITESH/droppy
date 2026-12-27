@@ -6,8 +6,35 @@ fn keep_url(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
 
+fn is_plain_fast(text: &str) -> bool {
+    !text.bytes().any(|b| {
+        matches!(
+            b,
+            b'*' | b'_'
+                | b'`'
+                | b'['
+                | b']'
+                | b'<'
+                | b'>'
+                | b'#'
+                | b'\\'
+                | b'-'
+                | b'+'
+                | b'~'
+                | b'!'
+                | b'.'
+                | b'\n'
+                | b'\r'
+                | b'&'
+        )
+    })
+}
+
 pub fn plain(text: &str) -> String {
-    let mut out = String::new();
+    if is_plain_fast(text) {
+        return text.trim_end().to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
     let mut list = Vec::new();
     let mut link: Option<(String, usize)> = None;
     for event in Parser::new(text) {

@@ -9,7 +9,7 @@ anyhow = "1"
 wayland-client = "0.31"
 wayland-scanner = "0.31"
 wayland-backend = "0.3"
-wayland-protocols = { version = "0.32", features = ["client","staging","unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 memmap2 = "0.9"
 xkbcommon = "0.8"

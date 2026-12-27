@@ -110,11 +110,13 @@ struct State {
     layout: Layout,
     bounds: Bounds,
     pointer: (f32, f32),
+    scroll_accum: f64,
     keyboard: Option<xkb::State>,
     repeat: Option<(u32, Instant)>,
     repeat_delay: Duration,
     period: Option<Duration>,
     busy: [bool; 2],
+    buffer_damage: [crate::render::Damage; 2],
     configured: bool,
     frame: bool,
     dirty: bool,
@@ -179,10 +181,7 @@ pub fn run(quit: bool) -> Result<()> {
     let mut view = Some(create_view());
     queue.flush()?;
     let data = font::load()?;
-    let bold_data = font::load_bold_fallback();
-    let fallback_data = font::load_fallback();
-    let mut face =
-        font::Font::with_fallbacks(&data, bold_data.as_deref(), fallback_data.as_deref())?;
+    let mut face = font::Font::new(&data)?;
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).context("Allocate canvas")?;
     let mut st = State::new(Ui::new(Style::load(), Instant::now()));
     st.ui.picker = crate::models::Picker::load();
@@ -211,6 +210,7 @@ pub fn run(quit: bool) -> Result<()> {
             panel.destroy();
             surface.destroy();
             st.busy = [false; 2];
+            st.buffer_damage = [crate::render::Damage::FULL; 2];
             st.configured = false;
             st.frame = false;
             st.repeat = None;
@@ -218,6 +218,7 @@ pub fn run(quit: bool) -> Result<()> {
             st.pointer = (-1., -1.);
             st.bounds = Bounds::new(0., 0.);
             st.discovery = None;
+            st.ui.refreshing = false;
         }
         // While text is streaming, never outpace the compositor.
         st.check_job();
@@ -242,7 +243,13 @@ pub fn run(quit: bool) -> Result<()> {
         {
             st.flush_stream();
             let b = st.layout.draw(&mut canvas, &mut face, &st.ui, now);
-            crate::bgra(canvas.data(), &mut pixels[i * BYTES..(i + 1) * BYTES]);
+            let copy_rect = st.layout.last_damage.union(st.buffer_damage[i]);
+            st.buffer_damage[i] = st.layout.last_damage;
+            crate::bgra_rect(
+                canvas.data(),
+                &mut pixels[i * BYTES..(i + 1) * BYTES],
+                copy_rect,
+            );
             if b.w != st.bounds.w || b.h != st.bounds.h {
                 let region = comp.create_region(&q, ());
                 region.add(b.x as i32, TOP as i32, b.w as i32, b.h as i32);
@@ -252,7 +259,14 @@ pub fn run(quit: bool) -> Result<()> {
             st.bounds = b;
             st.busy[i] = true;
             surface.attach(Some(&buffers[i]), 0, 0);
-            surface.damage_buffer(0, 0, WIDTH as i32, HEIGHT as i32);
+            if !copy_rect.is_empty() {
+                surface.damage_buffer(
+                    copy_rect.x as i32,
+                    copy_rect.y as i32,
+                    copy_rect.w as i32,
+                    copy_rect.h as i32,
+                );
+            }
             st.frame = st.ui.moving(now)
                 || st.layout.animating(now)
                 || (st.ui.chat.waiting && !st.ui.chat.answer.is_empty() && st.stream_changed);
@@ -276,17 +290,29 @@ pub fn run(quit: bool) -> Result<()> {
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let mut fds = vec![
-            PollFd::new(&conn, PollFlags::IN),
-            PollFd::new(&toggle.wake, PollFlags::IN),
-        ];
+        let mut fds: [PollFd<'_>; 7] = std::array::from_fn(|_| PollFd::new(&conn, PollFlags::IN));
+        fds[1] = PollFd::new(&toggle.wake, PollFlags::IN);
+        let mut nfds = 2usize;
         if let Some(job) = &st.job {
-            fds.push(PollFd::new(&job.output, PollFlags::IN));
+            fds[nfds] = PollFd::new(&job.output, PollFlags::IN);
+            nfds += 1;
             if let Some(ref err) = job.err {
-                fds.push(PollFd::new(err, PollFlags::IN));
+                fds[nfds] = PollFd::new(err, PollFlags::IN);
+                nfds += 1;
             }
             if job.pending() {
-                fds.push(PollFd::new(&job.input, PollFlags::OUT));
+                fds[nfds] = PollFd::new(&job.input, PollFlags::OUT);
+                nfds += 1;
+            }
+        }
+        if let Some(disc) = &st.discovery {
+            if let Some(ref out) = disc.out {
+                fds[nfds] = PollFd::new(out, PollFlags::IN);
+                nfds += 1;
+            }
+            if let Some(ref err) = disc.err {
+                fds[nfds] = PollFd::new(err, PollFlags::IN);
+                nfds += 1;
             }
         }
         // A hidden output may stop issuing frame callbacks while closing.
@@ -296,25 +322,33 @@ pub fn run(quit: bool) -> Result<()> {
             st.repeat
                 .map(|(_, at)| at.saturating_duration_since(Instant::now()))
         };
-        let thinking = view.is_some()
+        let waiting_empty = view.is_some()
             && st.ui.chat.waiting
             && st.ui.chat.answer.is_empty()
-            && st.ui.expanded()
-            && st.ui.style.speed > 0.
-            && !st.frame;
-        let timeout = if thinking || st.discovery.is_some() {
+            && st.ui.expanded();
+        let thinking = waiting_empty && st.ui.style.speed > 0. && !st.frame;
+        let timeout = if thinking {
             Some(
                 timeout
                     .unwrap_or(Duration::MAX)
                     .min(Duration::from_millis(60)),
             )
+        } else if waiting_empty && !st.frame {
+            Some(timeout.unwrap_or(Duration::MAX).min(Duration::from_secs(1)))
+        } else if st.discovery.is_some() {
+            // Wake on timeout only as a fallback for the 20s lookup deadline.
+            Some(
+                timeout
+                    .unwrap_or(Duration::MAX)
+                    .min(Duration::from_millis(250)),
+            )
         } else {
             timeout
         }
         .and_then(|duration| Timespec::try_from(duration).ok());
-        match poll(&mut fds, timeout.as_ref()) {
+        match poll(&mut fds[..nfds], timeout.as_ref()) {
             Err(rustix::io::Errno::INTR) => continue,
-            Ok(0) if thinking => st.dirty = true,
+            Ok(0) if waiting_empty => st.dirty = true,
             r => {
                 r?;
             }
@@ -389,11 +423,13 @@ impl State {
             layout: Layout::default(),
             bounds: Bounds::new(0., 0.),
             pointer: (-1., -1.),
+            scroll_accum: 0.,
             keyboard: None,
             repeat: None,
             repeat_delay: Duration::from_millis(400),
             period: None,
             busy: [false; 2],
+            buffer_damage: [crate::render::Damage::FULL; 2],
             configured: false,
             frame: false,
             dirty: true,
@@ -407,8 +443,14 @@ impl State {
         }
         self.stream_dirty = false;
         let visible = self.context.visible(&self.stream);
-        self.ui.chat.answer = sanitize_text(visible, MAX_ANSWER_CHARS);
+        sanitize_into(&mut self.ui.chat.answer, visible, MAX_ANSWER_CHARS);
         self.ui.revision += 1;
+    }
+
+    fn stop_job_async(&mut self) {
+        if let Some(mut job) = self.job.take() {
+            job.stop_async();
+        }
     }
 
     fn ensure_session(&mut self) -> Result<()> {
@@ -512,6 +554,7 @@ impl State {
     }
     fn discover(&mut self) {
         self.discovery = crate::models::Discovery::start().ok();
+        self.ui.refreshing = self.discovery.is_some();
         self.ui.picker.failed = self.discovery.is_none();
         self.dirty = true;
     }
@@ -521,17 +564,19 @@ impl State {
                 Ok(None) => return,
                 Ok(Some(groups)) => {
                     self.ui.picker.groups = groups;
+                    self.ui.picker.failed = false;
                     self.ui.picker.align();
                 }
                 Err(_) => self.ui.picker.failed = true,
             }
             self.discovery = None;
+            self.ui.refreshing = false;
             self.dirty = true
         }
     }
     fn choose(&mut self, i: usize) {
         if self.ui.picker.commit(i) {
-            self.job = None; // next launch resumes Handy's conversation ID
+            self.stop_job_async(); // next launch resumes Handy's conversation ID
             self.warmed = false;
         }
         self.dirty = true;
@@ -583,7 +628,7 @@ impl State {
             self.stream.clear();
             self.stream_changed = false;
             self.stream_dirty = false;
-            self.job = None;
+            self.stop_job_async();
             self.discovery = None;
             self.warmed = false;
             self.repeat = None;
@@ -616,7 +661,7 @@ impl State {
         let d = &mut self.ui.draft;
         if sym == k::KEY_Escape || (active(xkb::MOD_NAME_LOGO) && sym == k::KEY_i) {
             if sym == k::KEY_Escape && self.ui.chat.waiting {
-                self.job = None;
+                self.stop_job_async();
                 self.ui.answered("Stopped by you.".into(), true);
             }
             self.ui.close(now);
@@ -684,8 +729,10 @@ impl State {
         }
         if self.ui.pressed == Hit::Draft {
             let at = self.layout.nearest(self.pointer.0, self.pointer.1);
-            self.ui.draft.move_to(at, true);
-            self.dirty = true;
+            if self.ui.draft.cursor != at {
+                self.ui.draft.move_to(at, true);
+                self.dirty = true;
+            }
         }
     }
     fn click(&mut self, down: bool) {
@@ -704,12 +751,10 @@ impl State {
                         self.ui.picker.open = false;
                         self.ui.set_expanded(now, !self.ui.expanded());
                     }
-                    Hit::AutoApprove => {
+                    Hit::AutoApprove if !self.ui.chat.waiting => {
                         self.ui.auto_approve = !self.ui.auto_approve;
-                        if !self.ui.chat.waiting {
-                            self.job = None;
-                            self.warmed = false;
-                        }
+                        self.stop_job_async();
+                        self.warmed = false;
                     }
                     Hit::Model => {
                         if self.ui.picker.open {
@@ -734,7 +779,7 @@ impl State {
                     Hit::Close => self.done = true,
                     Hit::Details => self.ui.toggle_details(),
                     Hit::Send if self.ui.chat.waiting => {
-                        self.job = None;
+                        self.stop_job_async();
                         self.ui.answered("Stopped by you.".into(), true);
                     }
                     Hit::Send => {
@@ -861,7 +906,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
                 value,
                 ..
-            } if value != 0. => st.scroll(if value > 0. { 2 } else { -2 }),
+            } if value != 0. => {
+                // Accumulate fractional touchpad/smooth-wheel deltas (~10 units per line).
+                st.scroll_accum += value;
+                let lines = (st.scroll_accum / 10.).trunc() as isize;
+                if lines != 0 {
+                    st.scroll_accum -= lines as f64 * 10.;
+                    st.scroll(lines.clamp(-6, 6));
+                }
+            }
             Button {
                 button: 0x110,
                 state: WEnum::Value(state),

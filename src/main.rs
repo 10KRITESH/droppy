@@ -25,9 +25,7 @@ fn main() -> Result<()> {
 
 fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     let data = font::load()?;
-    let bold = font::load_bold_fallback();
-    let fallback = font::load_fallback();
-    let mut face = font::Font::with_fallbacks(&data, bold.as_deref(), fallback.as_deref())?;
+    let mut face = font::Font::new(&data)?;
     let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
     let mut layout = render::Layout::default();
     let start = Instant::now();
@@ -110,6 +108,7 @@ fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     ui.insert(now, "hello");
     ui.submitted(now);
     ui.answered("Connection refused by the local service.".into(), true);
+    p.fill(tiny_skia::Color::TRANSPARENT);
     layout = render::Layout::default();
     layout.draw(&mut p, &mut face, &ui, now);
     p.save_png(out_dir.join("retry.png"))?;
@@ -134,25 +133,79 @@ fn benchmark() -> Result<()> {
         let now = base + Duration::from_millis(i % 60 * 7);
         let clock = Instant::now();
         layout.draw(&mut p, &mut font, &ui, now);
-        bgra(p.data(), &mut dst);
+        bgra_rect(p.data(), &mut dst, layout.last_damage);
         std::hint::black_box(&dst);
         samples.push(clock.elapsed())
     }
     samples.sort_unstable();
     println!(
-        "600 expansion frames incl. BGRA copy: median {:?}, p95 {:?}",
+        "600 expansion frames incl. dirty BGRA copy: median {:?}, p95 {:?}",
         samples[300], samples[570]
+    );
+    let mut static_samples = Vec::new();
+    let settled = base + Duration::from_secs(2);
+    for _ in 0..200 {
+        let clock = Instant::now();
+        layout.draw(&mut p, &mut font, &ui, settled);
+        bgra_rect(p.data(), &mut dst, layout.last_damage);
+        std::hint::black_box(&dst);
+        static_samples.push(clock.elapsed());
+    }
+    static_samples.sort_unstable();
+    println!(
+        "200 settled frames (cached shell+orb): median {:?}, p95 {:?}",
+        static_samples[100], static_samples[190]
+    );
+    let mut chat_style = Style::load();
+    chat_style.speed = 0.;
+    let mut chat_ui = Ui::new(chat_style, settled);
+    for n in 0..12 {
+        chat_ui.insert(settled, &format!("Question {n}?"));
+        chat_ui.submitted(settled);
+        chat_ui.answered(
+            "Here is a sample **reply** with `code` and a [link](https://example.com). ".repeat(4),
+            false,
+        );
+    }
+    let mut chat_layout = render::Layout::default();
+    let mut chat_samples = Vec::new();
+    for s in 0..200 {
+        chat_ui.chat.scroll = -((s % 10) as isize);
+        let clock = Instant::now();
+        chat_layout.draw(&mut p, &mut font, &chat_ui, settled);
+        bgra_rect(p.data(), &mut dst, chat_layout.last_damage);
+        std::hint::black_box(&dst);
+        chat_samples.push(clock.elapsed());
+    }
+    chat_samples.sort_unstable();
+    println!(
+        "200 12-turn transcript scroll frames: median {:?}, p95 {:?}",
+        chat_samples[100], chat_samples[190]
     );
     Ok(())
 }
 
-fn bgra(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<4>().0)
-    {
-        d.copy_from_slice(&[s[2], s[1], s[0], s[3]])
+fn bgra_rect(src: &[u8], dst: &mut [u8], rect: render::Damage) {
+    if rect.is_empty() {
+        return;
+    }
+    let stride = WIDTH as usize * 4;
+    let x0 = rect.x as usize * 4;
+    let x1 = (rect.x + rect.w) as usize * 4;
+    for y in rect.y as usize..(rect.y + rect.h) as usize {
+        let row = y * stride;
+        let s_row = &src[row + x0..row + x1];
+        let d_row = &mut dst[row + x0..row + x1];
+        for (s, d) in s_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(d_row.as_chunks_mut::<4>().0)
+        {
+            let px = u32::from_ne_bytes(*s);
+            let swapped =
+                (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
+            d.copy_from_slice(&swapped.to_ne_bytes());
+        }
     }
 }

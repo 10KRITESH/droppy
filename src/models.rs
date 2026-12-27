@@ -1,12 +1,8 @@
 use anyhow::{Result, bail};
-use rustix::{
-    fs::{OFlags, fcntl_setfl},
-    process::{Pid, Signal, kill_process_group},
-};
+use rustix::fs::{OFlags, fcntl_setfl};
 use serde_json::json;
 use std::{
     fs,
-    io::{self, Read},
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::PathBuf,
     process::{Child, ChildStderr, ChildStdout, Stdio},
@@ -187,43 +183,12 @@ pub fn parse(text: &str) -> Catalog {
     groups
 }
 pub struct Discovery {
-    child: Child,
-    out: Option<ChildStdout>,
-    err: Option<ChildStderr>,
+    child: Option<Child>,
+    pub out: Option<ChildStdout>,
+    pub err: Option<ChildStderr>,
     data: Vec<u8>,
     stderr: Vec<u8>,
     start: Instant,
-}
-fn drain_bounded(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, limit: usize, keep_tail: bool) {
-    let Some(reader) = pipe.as_mut() else {
-        return;
-    };
-    let mut chunk = [0u8; 4096];
-    for _ in 0..8 {
-        match reader.read(&mut chunk) {
-            Ok(0) => {
-                *pipe = None;
-                break;
-            }
-            Ok(n) => {
-                if keep_tail {
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > limit {
-                        let drop_n = buf.len() - limit;
-                        buf.drain(..drop_n);
-                    }
-                } else if buf.len() < limit {
-                    let take = (limit - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => {
-                *pipe = None;
-                break;
-            }
-        }
-    }
 }
 impl Discovery {
     pub fn start() -> Result<Self> {
@@ -243,7 +208,7 @@ impl Discovery {
             let _ = fcntl_setfl(e, OFlags::NONBLOCK);
         }
         Ok(Self {
-            child,
+            child: Some(child),
             out,
             err,
             data: Vec::new(),
@@ -252,16 +217,20 @@ impl Discovery {
         })
     }
     pub fn check(&mut self) -> Result<Option<Catalog>> {
-        drain_bounded(&mut self.out, &mut self.data, MAX_CATALOG_BYTES, false);
-        drain_bounded(&mut self.err, &mut self.stderr, MAX_ERR_BYTES, true);
+        crate::agy::drain_pipe(&mut self.out, &mut self.data, MAX_CATALOG_BYTES, false);
+        crate::agy::drain_pipe(&mut self.err, &mut self.stderr, MAX_ERR_BYTES, true);
         if self.start.elapsed() > Duration::from_secs(20) {
             bail!("Model lookup timed out")
         }
-        let Some(status) = self.child.try_wait()? else {
+        let Some(child) = self.child.as_mut() else {
             return Ok(None);
         };
-        drain_bounded(&mut self.out, &mut self.data, MAX_CATALOG_BYTES, false);
-        drain_bounded(&mut self.err, &mut self.stderr, MAX_ERR_BYTES, true);
+        let Some(status) = child.try_wait()? else {
+            return Ok(None);
+        };
+        self.child = None;
+        crate::agy::drain_pipe(&mut self.out, &mut self.data, MAX_CATALOG_BYTES, false);
+        crate::agy::drain_pipe(&mut self.err, &mut self.stderr, MAX_ERR_BYTES, true);
         if !status.success() {
             let msg = String::from_utf8_lossy(&self.stderr).trim().to_owned();
             if msg.is_empty() {
@@ -279,19 +248,8 @@ impl Discovery {
 }
 impl Drop for Discovery {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            if let Some(pid) = Pid::from_raw(self.child.id() as i32) {
-                let _ = kill_process_group(pid, Signal::TERM);
-                for _ in 0..10 {
-                    if !matches!(self.child.try_wait(), Ok(None)) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let _ = kill_process_group(pid, Signal::KILL);
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if let Some(child) = self.child.take() {
+            crate::agy::terminate_group(child, false);
         }
     }
 }
