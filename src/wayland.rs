@@ -1,17 +1,13 @@
-use crate::{font, render::Layout, ui::*};
+use crate::{font, ipc, render::Layout, ui::*};
 use anyhow::{Context, Result};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, ftruncate, inotify, memfd_create},
-    process::getuid,
+    fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create},
 };
 use std::{
-    fs::{File, TryLockError},
+    fs::File,
     io::ErrorKind,
-    os::{
-        fd::{AsFd, OwnedFd},
-        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
-    },
+    os::{fd::AsFd, unix::fs::FileExt},
     path::Path,
     time::{Duration, Instant},
 };
@@ -34,55 +30,6 @@ use xkbcommon::xkb;
 
 const BYTES: usize = (WIDTH * HEIGHT * 4) as usize;
 
-// One owner per login. A second launch wakes the owner without a daemon,
-// socket server, PID lookup or polling timer. No draft bytes leave memory.
-struct Toggle {
-    lock: File,
-    wake: OwnedFd,
-}
-impl Toggle {
-    fn open(dir: &Path, quit: bool) -> Result<Option<Self>> {
-        let path = dir.join("handy.lock");
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(&path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != getuid().as_raw() {
-            anyhow::bail!("Unsafe lockfile ownership or type");
-        }
-        match file.try_lock() {
-            Ok(()) if quit => Ok(None),
-            Ok(()) => {
-                let _ = file.set_len(0);
-                let wake =
-                    inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-                inotify::add_watch(&wake, &path, inotify::WatchFlags::MODIFY)?;
-                Ok(Some(Self { lock: file, wake }))
-            }
-            Err(TryLockError::WouldBlock) => {
-                file.write_all_at(if quit { b"q" } else { b"1" }, 0)?;
-                Ok(None)
-            }
-            Err(TryLockError::Error(e)) => Err(e.into()),
-        }
-    }
-    fn drain_wake(&self) {
-        let mut buf = [0u8; 512];
-        loop {
-            match rustix::io::read(&self.wake, &mut buf) {
-                Ok(0) => break,
-                Ok(_) => continue,
-                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => break,
-                Err(_) => break,
-            }
-        }
-    }
-}
 #[derive(Default)]
 struct Devices {
     manager: Option<cm::WpCursorShapeManagerV1>,
@@ -123,10 +70,22 @@ struct State {
     dirty: bool,
     done: bool,
 }
-pub fn run(quit: bool) -> Result<()> {
+pub fn run(cmd: ipc::Command) -> Result<()> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").context("No desktop runtime directory")?;
-    let Some(toggle) = Toggle::open(Path::new(&dir), quit)? else {
-        return Ok(());
+    let ipc_server = match ipc::open(Path::new(&dir), cmd)? {
+        ipc::OpenOutcome::Owner(server) => server,
+        ipc::OpenOutcome::Forwarded(reply) => {
+            if matches!(cmd, ipc::Command::Status) {
+                println!("{}", serde_json::to_string(&reply)?);
+            }
+            return Ok(());
+        }
+        ipc::OpenOutcome::NotRunning => {
+            if matches!(cmd, ipc::Command::Status) {
+                println!("{{\"status\":\"not_running\"}}");
+            }
+            return Ok(());
+        }
     };
     let conn = Connection::connect_to_env().context("Connect to Wayland")?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
@@ -295,7 +254,7 @@ pub fn run(quit: bool) -> Result<()> {
             continue;
         };
         let mut fds: [PollFd<'_>; 7] = std::array::from_fn(|_| PollFd::new(&conn, PollFlags::IN));
-        fds[1] = PollFd::new(&toggle.wake, PollFlags::IN);
+        fds[1] = PollFd::new(&ipc_server.listener, PollFlags::IN);
         let mut nfds = 2usize;
         if let Some(job) = &st.job {
             fds[nfds] = PollFd::new(&job.output, PollFlags::IN);
@@ -358,14 +317,20 @@ pub fn run(quit: bool) -> Result<()> {
             }
         }
         if !fds[1].revents().is_empty() {
-            toggle.drain_wake();
-            let mut signal = [0u8];
-            match toggle.lock.read_exact_at(&mut signal, 0) {
-                Ok(()) if signal[0] == b'q' => {
+            ipc_server.poll_commands(|incoming| match incoming {
+                ipc::Command::Quit => {
                     st.done = true;
+                    ipc::Reply::Ok
                 }
-                Ok(()) => {
-                    let _ = toggle.lock.set_len(0);
+                ipc::Command::Status => ipc::Reply::Running {
+                    visible: !st.ui.closing(),
+                    waiting: st.ui.chat.waiting,
+                    model: st.ui.picker.active.id.clone(),
+                    auto_approve: st.ui.auto_approve,
+                },
+                ipc::Command::Toggle
+                | ipc::Command::ToggleWithScreen
+                | ipc::Command::ToggleRegion => {
                     if st.ui.closing() {
                         if view.is_none() {
                             st.ui.style = Style::load();
@@ -381,10 +346,9 @@ pub fn run(quit: bool) -> Result<()> {
                         st.ui.close(Instant::now());
                     }
                     st.dirty = true;
+                    ipc::Reply::Ok
                 }
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => {}
-                Err(e) => return Err(e.into()),
-            }
+            });
         }
         if !fds[0].revents().is_empty() {
             match guard.read() {
@@ -1123,22 +1087,6 @@ mod tests {
         assert!(!st.done);
         st.press(16);
         assert!(st.done);
-    }
-    #[test]
-    fn toggle_wakes_owner() {
-        let dir = std::env::temp_dir().join(format!("handy-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let owner = Toggle::open(&dir, false).unwrap().unwrap();
-        assert!(Toggle::open(&dir, false).unwrap().is_none());
-        assert!(rustix::io::read(&owner.wake, &mut [0u8; 128]).unwrap() > 0);
-        assert!(Toggle::open(&dir, true).unwrap().is_none());
-        let mut code = [0];
-        owner.lock.read_exact_at(&mut code, 0).unwrap();
-        assert_eq!(code, *b"q");
-        drop(owner);
-        assert!(Toggle::open(&dir, false).unwrap().is_some());
-        std::fs::remove_file(dir.join("handy.lock")).unwrap();
-        std::fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn enter_retries_and_ctrl_n_keeps_visibility() {

@@ -4,6 +4,7 @@ mod context;
 mod focus;
 mod font;
 mod format;
+mod ipc;
 mod log;
 mod models;
 mod render;
@@ -17,11 +18,16 @@ use ui::*;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     match args.get(1).and_then(|s| s.to_str()) {
-        None => wayland::run(false),
-        Some("--quit") => wayland::run(true),
+        None | Some("--toggle") => wayland::run(ipc::Command::Toggle),
+        Some("--with-screen") => wayland::run(ipc::Command::ToggleWithScreen),
+        Some("--region") => wayland::run(ipc::Command::ToggleRegion),
+        Some("--quit") => wayland::run(ipc::Command::Quit),
+        Some("--status") => wayland::run(ipc::Command::Status),
         Some("--preview") => preview(args.get(2).map(std::path::Path::new)),
         Some("--bench") => benchmark(),
-        _ => anyhow::bail!("Usage: handy [--quit | --preview [frames-directory] | --bench]"),
+        _ => anyhow::bail!(
+            "Usage: handy [--toggle | --with-screen | --region | --status | --quit | --preview [frames-directory] | --bench]"
+        ),
     }
 }
 
