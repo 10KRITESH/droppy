@@ -1,4 +1,4 @@
-// Tiny capped diagnostic log in ~/.local/state/handy/handy.log.
+// Tiny capped diagnostic log in ~/.local/state/dropy/dropy.log.
 // Never log prompt text, drafts, model outputs, or screenshot contents.
 use rustix::fs::OFlags;
 use std::{
@@ -17,7 +17,7 @@ pub fn line(message: &str) {
     let Some(dir) = crate::config::state_dir() else {
         return;
     };
-    write_line(&dir.join("handy.log"), message);
+    write_line(&dir.join("dropy.log"), message);
 }
 
 fn write_line(path: &Path, message: &str) {
@@ -65,9 +65,9 @@ mod tests {
 
     #[test]
     fn rotates_and_strips_control_chars() {
-        let dir = std::env::temp_dir().join(format!("handy-log-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("dropy-log-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("handy.log");
+        let path = dir.join("dropy.log");
         write_line(&path, "hello\nworld\x07!");
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("helloworld!"));

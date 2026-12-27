@@ -28,7 +28,7 @@ fn main() -> Result<()> {
         Some("--preview") => preview(args.get(2).map(std::path::Path::new)),
         Some("--bench") => benchmark(),
         _ => anyhow::bail!(
-            "Usage: handy [--toggle | --with-screen | --region | --status | --quit | --preview [frames-directory] | --bench]"
+            "Usage: dropy [--toggle | --with-screen | --region | --status | --quit | --preview [frames-directory] | --bench]"
         ),
     }
 }
@@ -63,11 +63,11 @@ fn preview(dir: Option<&std::path::Path>) -> Result<()> {
             }
             89 => ui.submitted(now),
             102 => {
-                ui.chat.answer = "We’re chatting in Handy.".into();
+                ui.chat.answer = "We’re chatting in Dropy.".into();
                 ui.revision += 1;
             }
             113 => ui.answered(
-                "We’re chatting in Handy. What’s on your mind?".into(),
+                "We’re chatting in Dropy. What’s on your mind?".into(),
                 false,
             ),
             140 => ui.set_expanded(now, false),
@@ -144,7 +144,7 @@ fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     }
     ui.attachment = Attachment::Ready(capture::Screenshot {
         jpeg_b64: String::new(),
-        window_label: Some("kitty — ~/personal_apps/handy".into()),
+        window_label: Some("kitty — ~/personal_apps/dropy".into()),
         thumb: thumb.into_boxed_slice(),
     });
     p.fill(tiny_skia::Color::TRANSPARENT);

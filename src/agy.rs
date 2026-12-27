@@ -1,7 +1,8 @@
-// A single AGY stream carries every turn until Handy closes, the user
+// A single AGY stream carries every turn until Dropy closes, the user
 // changes model/approval mode, or the process stops. Never resume an unrelated global chat.
 use anyhow::{Context, Result, bail};
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_setfl},
     process::{Pid, Signal, kill_process_group},
 };
@@ -41,16 +42,16 @@ const ALLOWED_ENV_EXACT: &[&str] = &[
 ];
 
 fn app_dir(home: &Path) -> PathBuf {
-    if let Some(override_dir) = std::env::var_os("HANDY_DIR").filter(|v| !v.is_empty()) {
+    if let Some(override_dir) = std::env::var_os("DROPY_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(override_dir);
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
-        && dir.join(".agents/agents/handy-chat.md").is_file()
+        && dir.join(".agents/agents/dropy-chat.md").is_file()
     {
         return dir.to_path_buf();
     }
-    let default = home.join("personal_apps/handy");
+    let default = home.join("personal_apps/dropy");
     if default.is_dir() {
         return default;
     }
@@ -76,7 +77,7 @@ pub fn command() -> Result<Command> {
 }
 fn configure(cmd: &mut Command, model: &str, conversation: Option<&str>, auto_approve: bool) {
     // The variant already includes its effort. AGY rejects an extra --effort.
-    cmd.args(["--agent", "handy-chat", "--model", model]);
+    cmd.args(["--agent", "dropy-chat", "--model", model]);
     if auto_approve {
         cmd.arg("--dangerously-skip-permissions");
     }
@@ -148,12 +149,81 @@ pub fn terminate_group(mut child: Child, wait_inline: bool) {
     if wait_inline {
         finish(child);
     } else if std::thread::Builder::new()
-        .name("handy-reap".into())
+        .name("dropy-reap".into())
         .spawn(move || finish(child))
         .is_err()
         && let Some(pgid) = pid
     {
         let _ = kill_process_group(pgid, Signal::KILL);
+    }
+}
+
+/// Run a subprocess with nonblocking stdout drained via `poll(2)` up to `limit` bytes.
+pub fn run_stdout_bounded(mut cmd: Command, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            terminate_group(child, false);
+            bail!("Missing command stdout");
+        }
+    };
+    if let Err(e) = fcntl_setfl(&stdout, OFlags::NONBLOCK) {
+        terminate_group(child, false);
+        return Err(e.into());
+    }
+    let mut data = Vec::new();
+    let mut buf = [0u8; 8192];
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            terminate_group(child, false);
+            bail!("Command timed out");
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let ts = Timespec::try_from(rem).ok();
+        let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
+        match poll(&mut fds, ts.as_ref()) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => {
+                terminate_group(child, false);
+                return Err(e.into());
+            }
+            Ok(0) => {
+                terminate_group(child, false);
+                bail!("Command timed out");
+            }
+            Ok(_) => {}
+        }
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => {
+                    let status = child.wait()?;
+                    if !status.success() {
+                        bail!("Command exited with {status}");
+                    }
+                    return Ok(data);
+                }
+                Ok(n) => {
+                    if data.len().saturating_add(n) > limit {
+                        terminate_group(child, false);
+                        bail!("Command output exceeded limit");
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    terminate_group(child, false);
+                    return Err(e.into());
+                }
+            }
+        }
     }
 }
 
@@ -448,13 +518,13 @@ mod tests {
     #[test]
     fn arguments() {
         let mut cmd = Command::new("agy");
-        configure(&mut cmd, "gemini-helium-low", Some("handy-session"), false);
+        configure(&mut cmd, "gemini-helium-low", Some("dropy-session"), false);
         let args: Vec<_> = cmd.get_args().map(|v| v.to_str().unwrap()).collect();
         assert!(
             args.windows(2)
-                .any(|w| w == ["--conversation", "handy-session"])
+                .any(|w| w == ["--conversation", "dropy-session"])
         );
-        assert!(args.windows(2).any(|w| w == ["--agent", "handy-chat"]));
+        assert!(args.windows(2).any(|w| w == ["--agent", "dropy-chat"]));
         assert!(!args.contains(&"--dangerously-skip-permissions"));
         assert!(!args.contains(&"--effort") && !args.contains(&"-p"));
 

@@ -4,6 +4,7 @@ use crate::{
     format::{DocBlock, SpanStyle, StyledSpan},
     ui::{Bounds, HEIGHT, Hit, TOP, Ui, WIDTH},
 };
+use std::sync::Arc;
 use tiny_skia::{PathBuilder, Pixmap, PremultipliedColorU8};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -20,7 +21,7 @@ pub enum Kind {
 pub struct SpanPiece {
     pub text: String,
     pub style: SpanStyle,
-    pub url: Option<String>,
+    pub url: Option<Arc<str>>,
     pub x: f32,
     pub w: f32,
 }
@@ -28,7 +29,7 @@ pub struct SpanPiece {
 pub struct Block {
     pub kind: Kind,
     pub rows: Vec<Vec<SpanPiece>>,
-    pub raw_code: Option<String>,
+    pub raw_code: Option<Arc<str>>,
     pub width: f32,
     pub top: f32,
 }
@@ -55,7 +56,7 @@ pub struct CopyTarget {
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    pub code: String,
+    pub code: Arc<str>,
 }
 
 #[derive(Clone)]
@@ -64,7 +65,7 @@ pub struct LinkTarget {
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    pub url: String,
+    pub url: Arc<str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,8 @@ struct TranscriptKey {
     waiting: bool,
     details: bool,
     hover_details: bool,
+    hover_copy: Option<usize>,
+    hover_link: Option<usize>,
     copied_idx: Option<usize>,
     waiting_tick: (u64, i32),
     surface: Rgb,
@@ -370,6 +373,14 @@ pub fn draw_grouped(
         waiting: ui.chat.waiting,
         details: ui.details,
         hover_details: ui.hover == Hit::Details,
+        hover_copy: match ui.hover {
+            Hit::CopyCode(i) => Some(i),
+            _ => None,
+        },
+        hover_link: match ui.hover {
+            Hit::Link(i) => Some(i),
+            _ => None,
+        },
         copied_idx: ui.copied_block,
         waiting_tick: if ui.chat.waiting && ui.chat.answer.is_empty() {
             (ctx.seconds, (ctx.phase * 120.).round() as i32)
@@ -436,8 +447,16 @@ pub fn draw_grouped(
             if y >= top - 4. && y + 20. <= top + view {
                 let copy_idx = ctx.copy_targets.len();
                 let is_copied = ui.copied_block == Some(copy_idx);
+                let is_hot = ui.hover == Hit::CopyCode(copy_idx);
                 let btn_label = if is_copied { "Copied" } else { "Copy" };
                 let bx = right - if is_copied { 48. } else { 36. };
+                if is_hot && !is_copied {
+                    fill(
+                        p,
+                        &round(bx - 6., y + 3., right - bx + 10., 18., 5.),
+                        &paint(s.ink, a * 0.10),
+                    );
+                }
                 label(
                     p,
                     f,
@@ -445,7 +464,10 @@ pub fn draw_grouped(
                     bx,
                     y + 16.,
                     12.,
-                    &paint(if is_copied { s.blue } else { s.ink }, a * 0.72),
+                    &paint(
+                        if is_copied { s.blue } else { s.ink },
+                        a * if is_hot || is_copied { 0.96 } else { 0.72 },
+                    ),
                 );
                 if let Some(ref code) = block.raw_code {
                     ctx.copy_targets.push(CopyTarget {
@@ -453,7 +475,7 @@ pub fn draw_grouped(
                         y: y + 2.,
                         w: right - bx + 12.,
                         h: 20.,
-                        code: code.clone(),
+                        code: Arc::clone(code),
                     });
                 }
             }
@@ -543,15 +565,36 @@ pub fn draw_grouped(
                         );
                     }
                     SpanStyle::Link => {
-                        label(p, f, &piece.text, px, base, 15., &link_ink);
-                        rect(p, px, base + 2., piece.w, 1., &paint(s.blue, a * 0.5));
+                        let link_idx = ctx.link_targets.len();
+                        let hot = ui.hover == Hit::Link(link_idx);
+                        label(
+                            p,
+                            f,
+                            &piece.text,
+                            px,
+                            base,
+                            15.,
+                            &if hot {
+                                paint(mix(s.blue, [255; 3], 0.25), a)
+                            } else {
+                                link_ink.clone()
+                            },
+                        );
+                        rect(
+                            p,
+                            px,
+                            base + 2.,
+                            piece.w,
+                            1.,
+                            &paint(s.blue, a * if hot { 0.9 } else { 0.5 }),
+                        );
                         if let Some(ref url) = piece.url {
                             ctx.link_targets.push(LinkTarget {
                                 x: px,
                                 y: base - 13.,
                                 w: piece.w,
                                 h: 17.,
-                                url: url.clone(),
+                                url: Arc::clone(url),
                             });
                         }
                     }

@@ -235,6 +235,9 @@ impl<'a> Font<'a> {
             kind,
         };
         if !self.bitmaps.contains_key(&key) {
+            if self.bitmaps.len() >= 2048 {
+                self.bitmaps.clear();
+            }
             let scale = (size_half as f32 * 0.5) / self.em;
             let (advance, has_path) = {
                 let g = self.glyph_kind(ch, kind);
@@ -323,13 +326,17 @@ impl<'a> Font<'a> {
                 &mut self.mono_cache,
             ),
         };
+        if cache.len() >= 1024 && !cache.contains_key(&ch) {
+            cache.clear();
+        }
         match cache.entry(ch) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let (chosen, id, scale) = if let Some(id) = primary.glyph_index(ch) {
                     (primary, id, em / primary.units_per_em() as f32)
-                } else if kind != FaceKind::Regular && self.face.glyph_index(ch).is_some() {
-                    let id = self.face.glyph_index(ch).unwrap();
+                } else if kind != FaceKind::Regular
+                    && let Some(id) = self.face.glyph_index(ch)
+                {
                     (&self.face, id, em / self.face.units_per_em() as f32)
                 } else {
                     if !self.fallback_loaded {

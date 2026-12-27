@@ -1,5 +1,5 @@
-// User preferences live in ~/.config/handy/config.toml.
-// Runtime state (last model, rotating log) lives separately in ~/.local/state/handy/.
+// User preferences live in ~/.config/dropy/config.toml.
+// Runtime state (last model, rotating log) lives separately in ~/.local/state/dropy/.
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,10 +17,10 @@ const DEFAULT_IMAGE_WIDTH: u32 = 1280;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScreenMode {
-    /// Capture the active monitor when opening Handy via the keybind.
+    /// Capture the active monitor when opening Dropy via the keybind.
     #[default]
     Auto,
-    /// Capture only the focused window rectangle when opening Handy.
+    /// Capture only the focused window rectangle when opening Dropy.
     Window,
     /// Never auto-capture; capture only on explicit request/shortcut.
     Manual,
@@ -120,16 +120,16 @@ impl Config {
 
 pub fn state_dir() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("handy"));
+        return Some(PathBuf::from(xdg).join("dropy"));
     }
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state/handy"))
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state/dropy"))
 }
 
 pub fn config_path() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("handy/config.toml"));
+        return Some(PathBuf::from(xdg).join("dropy/config.toml"));
     }
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/handy/config.toml"))
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/dropy/config.toml"))
 }
 
 #[cfg(test)]
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn parses_partial_and_clamps() {
-        let dir = std::env::temp_dir().join(format!("handy-cfg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("dropy-cfg-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         fs::write(
@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn defaults_on_invalid_toml() {
-        let dir = std::env::temp_dir().join(format!("handy-cfg-bad-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("dropy-cfg-bad-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         fs::write(&path, "screen_capture = invalid").unwrap();

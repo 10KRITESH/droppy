@@ -101,7 +101,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let mut focus: Option<grab::HyprlandFocusGrabV1> = None;
 
     let fd = memfd_create(
-        "handy-pixels",
+        "dropy-pixels",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     )?;
     ftruncate(&fd, (2 * BYTES) as u64)?;
@@ -129,7 +129,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             &surface,
             None,
             shell::Layer::Overlay,
-            "handy".into(),
+            "dropy".into(),
             &q,
             (),
         );
@@ -147,9 +147,13 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         ipc::Command::ToggleRegion => Some(crate::capture::CaptureRequest::Region),
         _ => crate::capture::CaptureRequest::from_mode(initial_config.screen_capture),
     };
-    let initial_attachment = initial_capture_req
-        .map(|req| attachment_from_capture(crate::capture::capture_sync(req, &initial_config)))
-        .unwrap_or(Attachment::None);
+    let initial_attachment = match initial_capture_req {
+        Some(req) => match crate::capture::capture_sync(req, &initial_config) {
+            crate::capture::CaptureOutcome::Cancelled => return Ok(()),
+            other => attachment_from_capture(other),
+        },
+        None => Attachment::None,
+    };
 
     let mut view = Some(create_view());
     queue.flush()?;
@@ -173,6 +177,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             break;
         }
         if let Some(req) = st.pending_capture.take() {
+            let was_hidden = view.is_none();
             if let Some(g) = focus.take() {
                 g.destroy();
             }
@@ -184,10 +189,18 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 surface.destroy();
             }
             let _ = queue.flush();
-            st.ui.attachment =
-                attachment_from_capture(crate::capture::capture_sync(req, &st.config));
-            if st.ui.attachment.visible() {
-                st.ui.set_expanded(Instant::now(), true);
+            let outcome = crate::capture::capture_sync(req, &st.config);
+            if matches!(outcome, crate::capture::CaptureOutcome::Cancelled) && was_hidden {
+                continue;
+            }
+            if !matches!(outcome, crate::capture::CaptureOutcome::Cancelled) {
+                st.ui.attachment = attachment_from_capture(outcome);
+                if st.ui.attachment.visible() {
+                    st.ui.set_expanded(Instant::now(), true);
+                }
+            }
+            if st.job.is_none() {
+                st.warmed = false;
             }
             st.busy = [false; 2];
             st.buffer_damage = [crate::render::Damage::FULL; 2];
@@ -428,12 +441,10 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                                 ),
                             };
                             if let Some(req) = cap_req {
-                                st.ui.attachment = attachment_from_capture(
-                                    crate::capture::capture_sync(req, &st.config),
-                                );
-                                if st.ui.attachment.visible() {
-                                    st.ui.set_expanded(Instant::now(), true);
-                                }
+                                // Queue capture outside poll_commands so the IPC client
+                                // gets its Reply::Ok immediately instead of timing out.
+                                st.pending_capture = Some(req);
+                                return ipc::Reply::Ok;
                             }
                             if st.job.is_none() {
                                 st.warmed = false;
@@ -444,6 +455,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                         }
                         st.ui.reopen(Instant::now());
                     } else {
+                        st.pending_capture = None;
                         st.ui.close(Instant::now());
                     }
                     st.dirty = true;
@@ -667,7 +679,7 @@ impl State {
     }
     fn choose(&mut self, i: usize) {
         if self.ui.picker.commit(i) {
-            self.stop_job_async(); // next launch resumes Handy's conversation ID
+            self.stop_job_async(); // next launch resumes Dropy's conversation ID
             self.warmed = false;
         }
         self.dirty = true;

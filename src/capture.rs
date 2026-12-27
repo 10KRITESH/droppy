@@ -1,15 +1,15 @@
-// In-memory screenshot capture: native zwlr_screencopy_manager_v1 first,
-// with automatic grim fallback (and slurp for interactive region capture).
-// Never writes screenshots to disk; respects config.ignore_windows privacy list.
+// In-memory screenshot capture: native zwlr_screencopy_manager_v1 first
+// (matching the focused monitor on multi-monitor setups), with automatic grim
+// fallback and slurp for interactive region capture. Never writes to disk.
 use crate::config::{Config, ScreenMode};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
 use serde::Deserialize;
 use std::{
-    io::{self, Read},
-    os::{fd::AsFd, unix::process::CommandExt},
-    process::{Command, Stdio},
+    io,
+    os::fd::AsFd,
+    process::Command,
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -66,56 +66,28 @@ struct ActiveWindow {
     size: Option<[i32; 2]>,
 }
 
-fn read_cmd_bounded(mut cmd: Command, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
-    let mut stdout = child.stdout.take().context("Missing command stdout")?;
-    let _ = rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK);
-    let mut data = Vec::new();
-    let mut buf = [0u8; 8192];
-    let deadline = Instant::now() + timeout;
-    loop {
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if data.len().saturating_add(n) > limit {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!("Capture output exceeded limit");
-                }
-                data.extend_from_slice(&buf[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!("Capture timed out");
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.into());
-            }
-        }
-    }
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("Command exited with {status}");
-    }
-    Ok(data)
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct HyprMonitor {
+    name: String,
+    x: i32,
+    y: i32,
+    focused: bool,
 }
 
 fn active_window() -> Option<ActiveWindow> {
     let mut cmd = Command::new("hyprctl");
     cmd.args(["activewindow", "-j"]);
-    let bytes = read_cmd_bounded(cmd, 64 * 1024, Duration::from_millis(300)).ok()?;
+    let bytes = crate::agy::run_stdout_bounded(cmd, 64 * 1024, Duration::from_millis(300)).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn focused_monitor() -> Option<HyprMonitor> {
+    let mut cmd = Command::new("hyprctl");
+    cmd.args(["monitors", "-j"]);
+    let bytes = crate::agy::run_stdout_bounded(cmd, 64 * 1024, Duration::from_millis(300)).ok()?;
+    let list: Vec<HyprMonitor> = serde_json::from_slice(&bytes).ok()?;
+    list.into_iter().find(|m| m.focused)
 }
 
 fn window_label(win: &ActiveWindow) -> Option<String> {
@@ -145,6 +117,7 @@ pub fn capture_sync(req: CaptureRequest, config: &Config) -> CaptureOutcome {
         crate::log::line("capture: skipped private window");
         return CaptureOutcome::SkippedPrivate;
     }
+    let monitor = focused_monitor();
     let label = win.as_ref().and_then(window_label);
     let region_geom = match req {
         CaptureRequest::Region => match select_region() {
@@ -160,32 +133,44 @@ pub fn capture_sync(req: CaptureRequest, config: &Config) -> CaptureOutcome {
         CaptureRequest::Full => None,
     };
 
-    let raw = if matches!(req, CaptureRequest::Region) {
+    let encoded = if matches!(req, CaptureRequest::Region) {
         let g = region_geom.map(|(x, y, w, h)| format!("{x},{y} {w}x{h}"));
-        capture_grim(g.as_deref())
+        capture_grim(g.as_deref(), None).and_then(|(rgb, w, h)| {
+            encode_from_rgb(&rgb, w, h, config.max_image_width, label.clone())
+        })
     } else {
-        capture_screencopy(region_geom).or_else(|e| {
+        let local_region = region_geom.map(|(x, y, w, h)| match monitor.as_ref() {
+            Some(m) => (x - m.x, y - m.y, w, h),
+            None => (x, y, w, h),
+        });
+        capture_screencopy(
+            monitor.as_ref().map(|m| m.name.as_str()),
+            local_region,
+            config.max_image_width,
+            label.clone(),
+        )
+        .or_else(|e| {
             crate::log::line(&format!("capture: screencopy fallback to grim: {e:#}"));
             let g = region_geom.map(|(x, y, w, h)| format!("{x},{y} {w}x{h}"));
-            capture_grim(g.as_deref())
+            let out_name = if g.is_none() {
+                monitor.as_ref().map(|m| m.name.as_str())
+            } else {
+                None
+            };
+            capture_grim(g.as_deref(), out_name)
+                .and_then(|(rgb, w, h)| encode_from_rgb(&rgb, w, h, config.max_image_width, label))
         })
     };
 
-    match raw {
-        Ok((rgb, w, h)) => match encode_screenshot(&rgb, w, h, config.max_image_width, label) {
-            Ok(shot) => {
-                crate::log::line(&format!(
-                    "capture: ok ({w}x{h} -> {} B b64) in {}ms",
-                    shot.jpeg_b64.len(),
-                    started.elapsed().as_millis()
-                ));
-                CaptureOutcome::Ready(shot)
-            }
-            Err(e) => {
-                crate::log::line(&format!("capture: encode failed: {e:#}"));
-                CaptureOutcome::Failed(format!("{e:#}"))
-            }
-        },
+    match encoded {
+        Ok((shot, sw, sh)) => {
+            crate::log::line(&format!(
+                "capture: ok ({sw}x{sh} -> {} B b64) in {}ms",
+                shot.jpeg_b64.len(),
+                started.elapsed().as_millis()
+            ));
+            CaptureOutcome::Ready(shot)
+        }
         Err(e) => {
             crate::log::line(&format!("capture: failed: {e:#}"));
             CaptureOutcome::Failed(format!("{e:#}"))
@@ -196,7 +181,7 @@ pub fn capture_sync(req: CaptureRequest, config: &Config) -> CaptureOutcome {
 fn select_region() -> Result<Option<(i32, i32, i32, i32)>> {
     let mut cmd = Command::new("slurp");
     cmd.args(["-f", "%x,%y %wx%h"]);
-    let out = match read_cmd_bounded(cmd, 1024, Duration::from_secs(60)) {
+    let out = match crate::agy::run_stdout_bounded(cmd, 1024, Duration::from_secs(60)) {
         Ok(bytes) => bytes,
         Err(_) => return Ok(None),
     };
@@ -220,13 +205,16 @@ fn select_region() -> Result<Option<(i32, i32, i32, i32)>> {
     Ok((parsed.2 > 0 && parsed.3 > 0).then_some(parsed))
 }
 
-fn capture_grim(geometry: Option<&str>) -> Result<(Vec<u8>, u32, u32)> {
+fn capture_grim(geometry: Option<&str>, output: Option<&str>) -> Result<(Vec<u8>, u32, u32)> {
     let mut cmd = Command::new("grim");
     if let Some(g) = geometry {
         cmd.args(["-g", g]);
+    } else if let Some(o) = output {
+        cmd.args(["-o", o]);
     }
     cmd.arg("-");
-    let png_bytes = read_cmd_bounded(cmd, MAX_PNG_BYTES, CMD_TIMEOUT).context("grim failed")?;
+    let png_bytes =
+        crate::agy::run_stdout_bounded(cmd, MAX_PNG_BYTES, CMD_TIMEOUT).context("grim failed")?;
     let mut decoder = png::Decoder::new(io::Cursor::new(&png_bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().context("Decode grim PNG")?;
@@ -260,6 +248,7 @@ fn capture_grim(geometry: Option<&str>) -> Result<(Vec<u8>, u32, u32)> {
 
 #[derive(Default)]
 struct ScState {
+    outputs: Vec<(wl_output::WlOutput, Option<String>)>,
     format: Option<wl_shm::Format>,
     width: u32,
     height: u32,
@@ -284,8 +273,24 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ScState {
 delegate_noop!(ScState: ignore wl_shm::WlShm);
 delegate_noop!(ScState: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(ScState: ignore wl_buffer::WlBuffer);
-delegate_noop!(ScState: ignore wl_output::WlOutput);
 delegate_noop!(ScState: ignore sc_mgr::ZwlrScreencopyManagerV1);
+
+impl Dispatch<wl_output::WlOutput, usize> for ScState {
+    fn event(
+        st: &mut Self,
+        _: &wl_output::WlOutput,
+        ev: wl_output::Event,
+        idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = ev
+            && let Some(entry) = st.outputs.get_mut(*idx)
+        {
+            entry.1 = Some(name);
+        }
+    }
+}
 
 impl Dispatch<sc_frame::ZwlrScreencopyFrameV1, ()> for ScState {
     fn event(
@@ -329,19 +334,47 @@ impl Dispatch<sc_frame::ZwlrScreencopyFrameV1, ()> for ScState {
     }
 }
 
-fn capture_screencopy(region: Option<(i32, i32, i32, i32)>) -> Result<(Vec<u8>, u32, u32)> {
+fn capture_screencopy(
+    output_name: Option<&str>,
+    region: Option<(i32, i32, i32, i32)>,
+    max_w: u32,
+    window_label: Option<String>,
+) -> Result<(Screenshot, u32, u32)> {
     let conn = Connection::connect_to_env().context("Connect Wayland for screencopy")?;
     let (globals, mut queue) = registry_queue_init::<ScState>(&conn)?;
     let q = queue.handle();
     let shm: wl_shm::WlShm = globals.bind(&q, 1..=2, ())?;
-    let output: wl_output::WlOutput = globals.bind(&q, 1..=4, ())?;
     let mgr: sc_mgr::ZwlrScreencopyManagerV1 = globals.bind(&q, 1..=3, ())?;
 
-    let frame = match region {
-        Some((x, y, w, h)) => mgr.capture_output_region(0, &output, x, y, w, h, &q, ()),
-        None => mgr.capture_output(0, &output, &q, ()),
-    };
     let mut st = ScState::default();
+    globals.contents().with_list(|list| {
+        for global in list {
+            if global.interface == "wl_output" {
+                let idx = st.outputs.len();
+                let ver = global.version.min(4);
+                let out: wl_output::WlOutput = globals.registry().bind(global.name, ver, &q, idx);
+                st.outputs.push((out, None));
+            }
+        }
+    });
+    if st.outputs.is_empty() {
+        bail!("No Wayland outputs available");
+    }
+    queue.roundtrip(&mut st)?;
+
+    let target = output_name
+        .and_then(|wanted| {
+            st.outputs
+                .iter()
+                .find(|(_, n)| n.as_deref() == Some(wanted))
+                .map(|(o, _)| o)
+        })
+        .unwrap_or(&st.outputs[0].0);
+
+    let frame = match region {
+        Some((x, y, w, h)) => mgr.capture_output_region(0, target, x, y, w, h, &q, ()),
+        None => mgr.capture_output(0, target, &q, ()),
+    };
     while !st.buffer_done && !st.failed {
         queue.blocking_dispatch(&mut st)?;
     }
@@ -359,7 +392,7 @@ fn capture_screencopy(region: Option<(i32, i32, i32, i32)>) -> Result<(Vec<u8>, 
     }
 
     let fd = memfd_create(
-        "handy-shot",
+        "dropy-shot",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     )?;
     ftruncate(&fd, size as u64)?;
@@ -384,69 +417,112 @@ fn capture_screencopy(region: Option<(i32, i32, i32, i32)>) -> Result<(Vec<u8>, 
     let result = if st.failed {
         Err(anyhow::anyhow!("Screencopy copy failed"))
     } else {
-        let w = st.width as usize;
-        let h = st.height as usize;
-        let stride = st.stride as usize;
         let bgr = matches!(fmt, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888);
-        let mut rgb = Vec::with_capacity(w * h * 3);
-        for row_idx in 0..h {
-            let src_y = if st.y_invert {
-                h - 1 - row_idx
-            } else {
-                row_idx
-            };
-            let row = &map[src_y * stride..src_y * stride + w * 4];
-            for px in row.as_chunks::<4>().0 {
-                if bgr {
-                    rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-                } else {
-                    rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-                }
-            }
-        }
-        Ok((rgb, st.width, st.height))
+        let (scaled, dw, dh) = shm_to_rgb_scaled(
+            &map,
+            st.width as usize,
+            st.height as usize,
+            st.stride as usize,
+            bgr,
+            st.y_invert,
+            max_w as usize,
+        );
+        encode_jpeg_with_thumb(&scaled, dw, dh, window_label)
+            .map(|shot| (shot, st.width, st.height))
     };
     buffer.destroy();
     frame.destroy();
+    for (out, _) in st.outputs {
+        out.release();
+    }
     let _ = queue.flush();
     result
 }
 
-// --- Fast box/bilinear downscale + JPEG q80 + thumbnail ---
+// --- Direct SHM → scaled RGB + fast box resampling + JPEG q80 + thumbnail ---
 
-fn downscale_rgb(src: &[u8], sw: u32, sh: u32, max_w: u32) -> (Vec<u8>, u32, u32) {
-    if sw <= max_w || sw == 0 || sh == 0 {
-        return (src.to_vec(), sw, sh);
+fn span_table(src_len: usize, dst_len: usize) -> Vec<(usize, usize)> {
+    (0..dst_len)
+        .map(|d| {
+            let s0 = d * src_len / dst_len;
+            let s1 = ((d + 1) * src_len / dst_len).max(s0 + 1).min(src_len);
+            (s0, s1)
+        })
+        .collect()
+}
+
+fn shm_to_rgb_scaled(
+    map: &[u8],
+    sw: usize,
+    sh: usize,
+    stride: usize,
+    bgr: bool,
+    y_invert: bool,
+    max_w: usize,
+) -> (Vec<u8>, u32, u32) {
+    let (dw, dh) = if sw > max_w && sw > 0 && sh > 0 {
+        (
+            max_w,
+            ((sh as u64 * max_w as u64) / sw as u64).max(1) as usize,
+        )
+    } else {
+        (sw, sh)
+    };
+    let (ri, gi, bi) = if bgr { (2, 1, 0) } else { (0, 1, 2) };
+    if dw == sw && dh == sh {
+        let mut rgb = Vec::with_capacity(sw * sh * 3);
+        for dy in 0..sh {
+            let sy = if y_invert { sh - 1 - dy } else { dy };
+            let row = &map[sy * stride..sy * stride + sw * 4];
+            for px in row.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&[px[ri], px[gi], px[bi]]);
+            }
+        }
+        return (rgb, dw as u32, dh as u32);
     }
-    let dw = max_w;
-    let dh = ((sh as u64 * dw as u64) / sw as u64).max(1) as u32;
-    (
-        resample_rgb(src, sw as usize, sh as usize, dw as usize, dh as usize),
-        dw,
-        dh,
-    )
+
+    let x_spans = span_table(sw, dw);
+    let y_spans = span_table(sh, dh);
+    let mut dst = Vec::with_capacity(dw * dh * 3);
+    for &(y0, y1) in &y_spans {
+        let rows_n = (y1 - y0) as u32;
+        for &(x0, x1) in &x_spans {
+            let count = rows_n * (x1 - x0) as u32;
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for dy in y0..y1 {
+                let sy = if y_invert { sh - 1 - dy } else { dy };
+                let row = &map[sy * stride..];
+                for sx in x0..x1 {
+                    let i = sx * 4;
+                    r += row[i + ri] as u32;
+                    g += row[i + gi] as u32;
+                    b += row[i + bi] as u32;
+                }
+            }
+            dst.push((r / count) as u8);
+            dst.push((g / count) as u8);
+            dst.push((b / count) as u8);
+        }
+    }
+    (dst, dw as u32, dh as u32)
 }
 
 fn resample_rgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    let x_spans = span_table(sw, dw);
+    let y_spans = span_table(sh, dh);
     let mut dst = Vec::with_capacity(dw * dh * 3);
-    for dy in 0..dh {
-        let y0 = dy * sh / dh;
-        let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
-        for dx in 0..dw {
-            let x0 = dx * sw / dw;
-            let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
-            let mut r = 0u64;
-            let mut g = 0u64;
-            let mut b = 0u64;
-            let mut count = 0u64;
+    for &(y0, y1) in &y_spans {
+        let rows_n = (y1 - y0) as u32;
+        for &(x0, x1) in &x_spans {
+            let count = rows_n * (x1 - x0) as u32;
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
             for sy in y0..y1 {
                 let row = sy * sw * 3;
                 for sx in x0..x1 {
                     let i = row + sx * 3;
-                    r += src[i] as u64;
-                    g += src[i + 1] as u64;
-                    b += src[i + 2] as u64;
-                    count += 1;
+                    r += src[i] as u32;
+                    g += src[i + 1] as u32;
+                    b += src[i + 2] as u32;
                 }
             }
             dst.push((r / count) as u8);
@@ -466,19 +542,17 @@ fn make_thumbnail(rgb: &[u8], sw: u32, sh: u32) -> Box<[u8]> {
     rgba.into_boxed_slice()
 }
 
-fn encode_screenshot(
-    rgb: &[u8],
-    sw: u32,
-    sh: u32,
-    max_w: u32,
+fn encode_jpeg_with_thumb(
+    scaled: &[u8],
+    dw: u32,
+    dh: u32,
     window_label: Option<String>,
 ) -> Result<Screenshot> {
-    let (scaled, dw, dh) = downscale_rgb(rgb, sw, sh, max_w);
-    let thumb = make_thumbnail(&scaled, dw, dh);
+    let thumb = make_thumbnail(scaled, dw, dh);
     let mut jpeg = Vec::with_capacity(128 * 1024);
     let encoder = jpeg_encoder::Encoder::new(&mut jpeg, 80);
     encoder
-        .encode(&scaled, dw as u16, dh as u16, jpeg_encoder::ColorType::Rgb)
+        .encode(scaled, dw as u16, dh as u16, jpeg_encoder::ColorType::Rgb)
         .context("Encode screenshot JPEG")?;
     let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
     Ok(Screenshot {
@@ -486,6 +560,27 @@ fn encode_screenshot(
         window_label,
         thumb,
     })
+}
+
+fn encode_from_rgb(
+    rgb: &[u8],
+    sw: u32,
+    sh: u32,
+    max_w: u32,
+    window_label: Option<String>,
+) -> Result<(Screenshot, u32, u32)> {
+    let (scaled, dw, dh) = if sw > max_w && sw > 0 && sh > 0 {
+        let dw = max_w;
+        let dh = ((sh as u64 * dw as u64) / sw as u64).max(1) as u32;
+        (
+            resample_rgb(rgb, sw as usize, sh as usize, dw as usize, dh as usize),
+            dw,
+            dh,
+        )
+    } else {
+        (rgb.to_vec(), sw, sh)
+    };
+    encode_jpeg_with_thumb(&scaled, dw, dh, window_label).map(|shot| (shot, sw, sh))
 }
 
 #[cfg(test)]
@@ -497,7 +592,9 @@ mod tests {
         let sw = 640u32;
         let sh = 360u32;
         let rgb = vec![120u8; (sw * sh * 3) as usize];
-        let shot = encode_screenshot(&rgb, sw, sh, 320, Some("kitty — bash".into())).unwrap();
+        let (shot, orig_w, orig_h) =
+            encode_from_rgb(&rgb, sw, sh, 320, Some("kitty — bash".into())).unwrap();
+        assert_eq!((orig_w, orig_h), (640, 360));
         assert!(!shot.jpeg_b64.is_empty());
         assert_eq!(shot.thumb.len(), THUMB_W * THUMB_H * 4);
         assert_eq!(shot.window_label.as_deref(), Some("kitty — bash"));
@@ -505,5 +602,30 @@ mod tests {
             .decode(&shot.jpeg_b64)
             .unwrap();
         assert_eq!(&decoded[..2], &[0xFF, 0xD8]); // JPEG SOI marker
+    }
+
+    #[test]
+    fn shm_direct_downscale_handles_bgr_and_y_invert() {
+        let (sw, sh) = (4usize, 4usize);
+        let stride = sw * 4;
+        let mut shm = vec![0u8; stride * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                let i = y * stride + x * 4;
+                let red = if y == 0 { 200 } else { 10 };
+                // BGRX layout
+                shm[i] = 30;
+                shm[i + 1] = 20;
+                shm[i + 2] = red;
+                shm[i + 3] = 255;
+            }
+        }
+        let (rgb, dw, dh) = shm_to_rgb_scaled(&shm, sw, sh, stride, true, true, 2);
+        assert_eq!((dw, dh), (2, 2));
+        // Inverted: bottom rows (red=10) move to top; top row (red=200) moves to bottom.
+        assert_eq!(rgb[0], 10);
+        assert_eq!(rgb[6], 105); // avg(10, 200)
+        assert_eq!(rgb[7], 20);
+        assert_eq!(rgb[8], 30);
     }
 }

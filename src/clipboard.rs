@@ -1,7 +1,7 @@
 // Clipboard & URL helpers backed by wl-copy / wl-paste / xdg-open.
 // Uses explicit argv (never shell interpolation) and bounded timeouts.
 use std::{
-    io::{Read, Write},
+    io::Write,
     os::unix::process::CommandExt,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -9,6 +9,7 @@ use std::{
 
 const MAX_PASTE_BYTES: usize = 64 * 1024;
 const PASTE_TIMEOUT: Duration = Duration::from_millis(500);
+const COPY_TIMEOUT: Duration = Duration::from_millis(300);
 
 pub fn copy_text(text: &str) -> bool {
     let Ok(mut child) = Command::new("wl-copy")
@@ -24,50 +25,28 @@ pub fn copy_text(text: &str) -> bool {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
-    // wl-copy forks into the background to serve Wayland selection requests; reap the wrapper.
-    let _ = child.wait();
+    // wl-copy forks into the background to serve Wayland selection requests;
+    // reap the wrapper with a short deadline so a hung helper never stalls UI.
+    let deadline = Instant::now() + COPY_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                crate::agy::terminate_group(child, false);
+                break;
+            }
+        }
+    }
     true
 }
 
 pub fn paste_text() -> Option<String> {
-    let mut child = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let _ = rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK);
-    let mut data = Vec::new();
-    let mut buf = [0u8; 4096];
-    let deadline = Instant::now() + PASTE_TIMEOUT;
-    loop {
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let take = MAX_PASTE_BYTES.saturating_sub(data.len()).min(n);
-                data.extend_from_slice(&buf[..take]);
-                if data.len() >= MAX_PASTE_BYTES {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => break,
-        }
-    }
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
+    let mut cmd = Command::new("wl-paste");
+    cmd.args(["--no-newline", "--type", "text"]);
+    let data = crate::agy::run_stdout_bounded(cmd, MAX_PASTE_BYTES, PASTE_TIMEOUT).ok()?;
     let raw = String::from_utf8_lossy(&data);
     let cleaned: String = raw
         .chars()

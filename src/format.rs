@@ -1,6 +1,7 @@
 // Structured Markdown parser yielding styled prose spans and fenced code blocks.
 // Raw HTML tags and file:// targets are stripped; http(s):// links stay clickable.
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpanStyle {
@@ -14,13 +15,13 @@ pub enum SpanStyle {
 pub struct StyledSpan {
     pub text: String,
     pub style: SpanStyle,
-    pub url: Option<String>,
+    pub url: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocBlock {
     Prose(Vec<StyledSpan>),
-    CodeBlock { code: String },
+    CodeBlock { code: Arc<str> },
 }
 
 fn keep_url(url: &str) -> bool {
@@ -51,13 +52,13 @@ fn is_plain_fast(text: &str) -> bool {
     })
 }
 
-fn push_span(spans: &mut Vec<StyledSpan>, text: &str, style: SpanStyle, url: Option<&str>) {
+fn push_span(spans: &mut Vec<StyledSpan>, text: &str, style: SpanStyle, url: Option<&Arc<str>>) {
     if text.is_empty() {
         return;
     }
     if let Some(last) = spans.last_mut()
         && last.style == style
-        && last.url.as_deref() == url
+        && last.url.as_deref() == url.map(Arc::as_ref)
     {
         last.text.push_str(text);
         return;
@@ -65,7 +66,7 @@ fn push_span(spans: &mut Vec<StyledSpan>, text: &str, style: SpanStyle, url: Opt
     spans.push(StyledSpan {
         text: text.to_owned(),
         style,
-        url: url.map(str::to_owned),
+        url: url.cloned(),
     });
 }
 
@@ -105,7 +106,7 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
     let mut list: Vec<Option<u64>> = Vec::new();
     let mut strong_depth = 0usize;
     let mut heading_depth = 0usize;
-    let mut active_link: Option<String> = None;
+    let mut active_link: Option<Arc<str>> = None;
     let mut code_block: Option<String> = None;
 
     for event in Parser::new(text) {
@@ -113,11 +114,13 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
             match event {
                 Event::Text(s) => code.push_str(&s),
                 Event::End(TagEnd::CodeBlock) => {
-                    let trimmed = code.trim_end_matches('\n').to_owned();
-                    code_block = None;
+                    let trimmed = code.trim_end_matches('\n');
                     if !trimmed.is_empty() {
-                        blocks.push(DocBlock::CodeBlock { code: trimmed });
+                        blocks.push(DocBlock::CodeBlock {
+                            code: Arc::from(trimmed),
+                        });
                     }
+                    code_block = None;
                 }
                 _ => {}
             }
@@ -138,7 +141,7 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
                 if keep_url(&dest_url) {
-                    active_link = Some(dest_url.to_string());
+                    active_link = Some(Arc::from(dest_url.as_ref()));
                 }
             }
             Event::End(TagEnd::Link) => {
@@ -146,7 +149,7 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
             }
             Event::Text(s) => {
                 let (style, url) = if let Some(ref u) = active_link {
-                    (SpanStyle::Link, Some(u.as_str()))
+                    (SpanStyle::Link, Some(u))
                 } else if strong_depth > 0 || heading_depth > 0 {
                     (SpanStyle::Bold, None)
                 } else {
@@ -155,7 +158,7 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                 push_span(&mut spans, &s, style, url);
             }
             Event::Code(s) => {
-                push_span(&mut spans, &s, SpanStyle::Code, active_link.as_deref());
+                push_span(&mut spans, &s, SpanStyle::Code, active_link.as_ref());
             }
             Event::InlineHtml(_) | Event::Html(_) => {}
             Event::SoftBreak => push_span(&mut spans, " ", SpanStyle::Normal, None),
@@ -188,9 +191,11 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
         }
     }
     if let Some(code) = code_block {
-        let trimmed = code.trim_end_matches('\n').to_owned();
+        let trimmed = code.trim_end_matches('\n');
         if !trimmed.is_empty() {
-            blocks.push(DocBlock::CodeBlock { code: trimmed });
+            blocks.push(DocBlock::CodeBlock {
+                code: Arc::from(trimmed),
+            });
         }
     }
     flush_prose(&mut blocks, &mut spans);
@@ -219,12 +224,12 @@ pub fn plain(text: &str) -> String {
 #[test]
 fn parses_links_code_bold_and_blocks() {
     assert_eq!(
-        plain("See **[handy](file:///home/test/handy)** or `a_b`."),
-        "See handy or a_b."
+        plain("See **[dropy](file:///home/test/dropy)** or `a_b`."),
+        "See dropy or a_b."
     );
     let parsed = parse("Docs: [Example](https://example.com/docs)\n\n```rs\nfn hi() {}\n```");
     assert_eq!(parsed.len(), 2);
-    assert!(matches!(&parsed[1], DocBlock::CodeBlock { code } if code == "fn hi() {}"));
+    assert!(matches!(&parsed[1], DocBlock::CodeBlock { code } if code.as_ref() == "fn hi() {}"));
     if let DocBlock::Prose(spans) = &parsed[0] {
         assert!(
             spans.iter().any(|s| s.style == SpanStyle::Link

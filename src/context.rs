@@ -5,8 +5,8 @@ use serde_json::json;
 const ASK_AFTER: usize = 8;
 const LIMIT: usize = 32;
 const MAX_BYTES: usize = 96 * 1024;
-const MARKER: &str = "\n<handy-handoff>";
-const END: &str = "</handy-handoff>";
+const MARKER: &str = "\n<dropy-handoff>";
+const END: &str = "</dropy-handoff>";
 
 #[derive(Default)]
 pub struct Context {
@@ -57,9 +57,9 @@ impl Context {
         if self.eligible() {
             let due = self.turns + 1 >= LIMIT || self.bytes + text.len() >= MAX_BYTES;
             out.push_str(if due {
-                "[Handy context check: handoff due after this answer.]\n"
+                "[Dropy context check: handoff due after this answer.]\n"
             } else {
-                "[Handy context check: optional handoff if this chat has become too long.]\n"
+                "[Dropy context check: optional handoff if this chat has become too long.]\n"
             });
         }
         if !out.is_empty() {
@@ -132,10 +132,10 @@ mod tests {
         for _ in 1..ASK_AFTER {
             c.complete("hi", "ok");
         }
-        assert_eq!(c.visible("ok\n<handy-hand"), "ok");
+        assert_eq!(c.visible("ok\n<dropy-hand"), "ok");
         assert!(!c.fresh());
         assert_eq!(
-            c.complete("hi", "ok\n<handy-handoff>important notes</handy-handoff>"),
+            c.complete("hi", "ok\n<dropy-handoff>important notes</dropy-handoff>"),
             "ok"
         );
         assert!(c.fresh());
@@ -163,10 +163,10 @@ mod tests {
             c.complete("hi", "ok");
         }
         assert_eq!(c.visible("line 1\n"), "line 1\n");
-        let fenced = "Example:\n```xml\n<handy-handoff>sample</handy-handoff>\n```";
+        let fenced = "Example:\n```xml\n<dropy-handoff>sample</dropy-handoff>\n```";
         assert_eq!(c.complete("show tag", fenced), fenced);
         assert!(!c.fresh());
-        let with_dot = "All done.\n<handy-handoff>keep this</handy-handoff>.";
+        let with_dot = "All done.\n<dropy-handoff>keep this</dropy-handoff>.";
         assert_eq!(c.complete("finish", with_dot), "All done.");
         assert!(c.fresh());
     }

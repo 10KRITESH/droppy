@@ -1,5 +1,5 @@
-// Single-instance IPC over a private Unix domain socket ($XDG_RUNTIME_DIR/handy.sock),
-// guarded by handy.lock so stale sockets from crashed owners self-heal cleanly.
+// Single-instance IPC over a private Unix domain socket ($XDG_RUNTIME_DIR/dropy.sock),
+// guarded by dropy.lock so stale sockets from crashed owners self-heal cleanly.
 use anyhow::{Context, Result, bail};
 use rustix::{
     fs::{Mode, OFlags, fchmod},
@@ -61,8 +61,8 @@ impl Drop for Server {
 }
 
 pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
-    let lock_path = dir.join("handy.lock");
-    let sock_path = dir.join("handy.sock");
+    let lock_path = dir.join("dropy.lock");
+    let sock_path = dir.join("dropy.sock");
     let lock = File::options()
         .read(true)
         .write(true)
@@ -83,7 +83,7 @@ pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
             }
             // Clear any stale socket left behind by an earlier crash.
             let _ = fs::remove_file(&sock_path);
-            let listener = UnixListener::bind(&sock_path).context("Bind handy.sock")?;
+            let listener = UnixListener::bind(&sock_path).context("Bind dropy.sock")?;
             let _ = fchmod(&listener, Mode::RUSR | Mode::WUSR);
             listener.set_nonblocking(true)?;
             Ok(OpenOutcome::Owner(Server {
@@ -101,7 +101,7 @@ pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
 }
 
 fn send_client(sock_path: &Path, cmd: Command) -> Result<Reply> {
-    let mut stream = UnixStream::connect(sock_path).context("Connect to running Handy")?;
+    let mut stream = UnixStream::connect(sock_path).context("Connect to running Dropy")?;
     stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
     stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
     let mut buf = serde_json::to_vec(&cmd)?;
@@ -113,7 +113,7 @@ fn send_client(sock_path: &Path, cmd: Command) -> Result<Reply> {
     if line.is_empty() {
         return Ok(Reply::Ok);
     }
-    serde_json::from_str::<Reply>(&line).context("Decode Handy IPC reply")
+    serde_json::from_str::<Reply>(&line).context("Decode Dropy IPC reply")
 }
 
 impl Server {
@@ -157,10 +157,10 @@ mod tests {
 
     #[test]
     fn socket_round_trip_status_and_quit() {
-        let dir = std::env::temp_dir().join(format!("handy-ipc-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("dropy-ipc-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         // Stale socket should self-heal when lock is free.
-        fs::write(dir.join("handy.sock"), b"stale").unwrap();
+        fs::write(dir.join("dropy.sock"), b"stale").unwrap();
         let OpenOutcome::Owner(server) = open(&dir, Command::Toggle).unwrap() else {
             panic!("expected owner");
         };
@@ -197,7 +197,7 @@ mod tests {
                 ..
             }
         ));
-        let sock = dir.join("handy.sock");
+        let sock = dir.join("dropy.sock");
         drop(server);
         assert!(!sock.exists());
         assert!(matches!(

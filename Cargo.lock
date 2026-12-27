@@ -76,6 +76,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
+name = "dropy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "jpeg-encoder",
+ "memmap2",
+ "png",
+ "pulldown-cmark",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tiny-skia",
+ "toml",
+ "ttf-parser",
+ "unicode-segmentation",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "wayland-scanner",
+ "xkbcommon",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -115,31 +140,6 @@ dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
  "zlib-rs",
-]
-
-[[package]]
-name = "handy"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "jpeg-encoder",
- "memmap2",
- "png",
- "pulldown-cmark",
- "rustix",
- "serde",
- "serde_json",
- "tiny-skia",
- "toml",
- "ttf-parser",
- "unicode-segmentation",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
- "wayland-scanner",
- "xkbcommon",
 ]
 
 [[package]]

@@ -262,6 +262,7 @@ pub struct Draft {
     pub anchor: usize,
     undo_stack: Vec<(String, usize, usize)>,
     redo_stack: Vec<(String, usize, usize)>,
+    last_edit_word: bool,
 }
 
 fn is_word_char(c: char) -> bool {
@@ -296,6 +297,7 @@ impl Draft {
         ));
         self.cursor = cursor;
         self.anchor = anchor;
+        self.last_edit_word = false;
         true
     }
     pub fn redo(&mut self) -> bool {
@@ -309,6 +311,7 @@ impl Draft {
         ));
         self.cursor = cursor;
         self.anchor = anchor;
+        self.last_edit_word = false;
         true
     }
     pub fn move_to(&mut self, pos: usize, select: bool) {
@@ -374,9 +377,14 @@ impl Draft {
         if self.text.len() - range.len() + s.len() > 8192 {
             return;
         }
-        if !s.is_empty() || !range.is_empty() {
+        let is_word_char_insert = range.is_empty()
+            && !s.is_empty()
+            && s.chars().count() == 1
+            && s.chars().all(is_word_char);
+        if (!s.is_empty() || !range.is_empty()) && !(is_word_char_insert && self.last_edit_word) {
             self.snapshot();
         }
+        self.last_edit_word = is_word_char_insert;
         self.text.replace_range(range, s);
         self.move_to(end, false)
     }
@@ -628,5 +636,12 @@ mod tests {
         assert_eq!(d.text, "hello world test");
         assert!(d.redo());
         assert_eq!(d.text, "hello test");
+        // Coalesced single-char typing undoes as one burst.
+        let mut typed = Draft::default();
+        for ch in ["a", "b", "c"] {
+            typed.insert(ch);
+        }
+        assert!(typed.undo());
+        assert_eq!(typed.text, "");
     }
 }

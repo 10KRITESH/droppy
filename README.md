@@ -1,22 +1,22 @@
-# Handy
+# Dropy
 
 Press **Super + I** for the Rust chat overlay. Press **Enter** to send and **Shift + Enter** for a line break. Click the arrow to send or the square to stop. Scroll through replies with the wheel, touchpad, or Page Up and Page Down. Details shows the full error when a turn fails.
 
-**Click the model name or the orb, or press Ctrl + M**, to open the model picker between turns. Select a model, then a reasoning level. The picker runs `agy models` on demand using exact variant IDs. Refresh shows live progress (`Refreshing…`). Selections persist in `~/.local/state/handy/model.json`.
+**Click the model name or the orb, or press Ctrl + M**, to open the model picker between turns. Select a model, then a reasoning level. The picker runs `agy models` on demand using exact variant IDs. Refresh shows live progress (`Refreshing…`). Selections persist in `~/.local/state/dropy/model.json`.
 
 ## Screen awareness
 
-When opened, Handy captures the screen **before** showing its overlay (using native `zwlr_screencopy_manager_v1`, with automatic `grim` fallback) and keeps the downscaled JPEG q80 image purely in memory — never written to disk. A removable thumbnail chip appears above the composer with the active window title.
+When opened, Dropy captures the screen **before** showing its overlay (using native `zwlr_screencopy_manager_v1`, with automatic `grim` fallback) and keeps the downscaled JPEG q80 image purely in memory — never written to disk. A removable thumbnail chip appears above the composer with the active window title.
 
 - Screenshots are **one-shot** per open and clear automatically after your first submitted message.
 - Click the chip (or press **Ctrl + Shift + X**, or **Backspace** on an empty draft) to drop it before sending.
 - Press **Ctrl + Shift + S** to recapture the screen or **Ctrl + Shift + R** for interactive region capture (`slurp`).
-- Active windows matching `ignore_windows` in `~/.config/handy/config.toml` (password managers, private/incognito browsing) are skipped automatically.
-- Image bytes are never counted toward Handy's local context rollover limits.
+- Active windows matching `ignore_windows` in `~/.config/dropy/config.toml` (password managers, private/incognito browsing) are skipped automatically.
+- Image bytes are never counted toward Dropy's local context rollover limits.
 
 ## Configuration
 
-Optional `~/.config/handy/config.toml`:
+Optional `~/.config/dropy/config.toml`:
 
 ```toml
 auto_approve_default = false
@@ -25,7 +25,7 @@ max_image_width = 1280
 ignore_windows = ["keepassxc", "1password", "bitwarden", "seahorse", "private browsing", "incognito"]
 ```
 
-Diagnostic events (no prompts, replies, or screenshots) are written to a capped rotating log at `~/.local/state/handy/handy.log`.
+Diagnostic events (no prompts, replies, or screenshots) are written to a capped rotating log at `~/.local/state/dropy/dropy.log`.
 
 ## Session controls & shortcuts
 
@@ -40,17 +40,17 @@ Diagnostic events (no prompts, replies, or screenshots) are written to a capped 
 | Ctrl + Shift + S / Ctrl + Shift + R / Ctrl + Shift + X | Recapture screen / region capture / dismiss attached screenshot. |
 | Esc | Close the model menu, otherwise stop the current local request and hide. |
 | Ctrl + N | Stop the local request and start a clean conversation. |
-| Ctrl + Q or × | Quit both Handy and the local AGY client. |
-| `~/personal_apps/handy/toggle --with-screen` | Open with full-screen capture via Unix socket IPC. |
-| `~/personal_apps/handy/toggle --region` | Open with `slurp` region capture via Unix socket IPC. |
-| `~/personal_apps/handy/toggle --status` | Print live JSON status from the running instance. |
-| `~/personal_apps/handy/toggle --quit` | Quit even when hidden. |
+| Ctrl + Q or × | Quit both Dropy and the local AGY client. |
+| `~/personal_apps/dropy/toggle --with-screen` | Open with full-screen capture via Unix socket IPC. |
+| `~/personal_apps/dropy/toggle --region` | Open with `slurp` region capture via Unix socket IPC. |
+| `~/personal_apps/dropy/toggle --status` | Print live JSON status from the running instance. |
+| `~/personal_apps/dropy/toggle --quit` | Quit even when hidden. |
 
-Single-instance IPC runs over a private `0o600` Unix domain socket (`$XDG_RUNTIME_DIR/handy.sock`) guarded by `$XDG_RUNTIME_DIR/handy.lock` so stale sockets self-heal cleanly.
+Single-instance IPC runs over a private `0o600` Unix domain socket (`$XDG_RUNTIME_DIR/dropy.sock`) guarded by `$XDG_RUNTIME_DIR/dropy.lock` so stale sockets self-heal cleanly.
 
 ## Safe mode & auto-approval
 
-**Safe mode is enabled by default.** Click the **Safe mode** / **Auto-approve** badge in the header between turns to toggle `--dangerously-skip-permissions` for the current session (restarts AGY while keeping Handy's conversation ID). You can change the startup default with `auto_approve_default` in `~/.config/handy/config.toml`.
+**Safe mode is enabled by default.** Click the **Safe mode** / **Auto-approve** badge in the header between turns to toggle `--dangerously-skip-permissions` for the current session (restarts AGY while keeping Dropy's conversation ID). You can change the startup default with `auto_approve_default` in `~/.config/dropy/config.toml`.
 
 ## Build and verification
 
@@ -59,7 +59,7 @@ cargo fmt --check
 cargo clippy --offline --all-targets -- -D warnings
 cargo test --release --offline
 cargo build --release --offline
-install -m755 target/release/handy .toggle-new
+install -m755 target/release/dropy .toggle-new
 mv -f .toggle-new toggle
 ./toggle --bench
 ./toggle --preview "$(mktemp -d)"
