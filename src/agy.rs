@@ -5,7 +5,7 @@ use rustix::{
     fs::{OFlags, fcntl_setfl},
     process::{Pid, Signal, kill_process_group},
 };
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
     os::unix::process::CommandExt,
@@ -175,39 +175,133 @@ pub enum Event {
     Failed(String),
     End(String),
 }
-fn parse(line: &[u8], events: &mut Vec<Event>) {
-    let Ok(v) = serde_json::from_slice::<Value>(line) else {
-        return;
-    };
-    let kind = v["event"].as_str().unwrap_or_default();
-    let data = if v[kind].is_object() { &v[kind] } else { &v };
-    if matches!(kind, "init" | "result")
-        && let Some(id) = v["conversation_id"]
-            .as_str()
-            .or_else(|| data["conversation_id"].as_str())
-        && !id.is_empty()
+
+#[derive(Deserialize)]
+struct RawEvent<'a> {
+    #[serde(default)]
+    event: &'a str,
+    #[serde(default)]
+    conversation_id: Option<&'a str>,
+    #[serde(default)]
+    error: Option<&'a str>,
+    #[serde(default)]
+    message: Option<&'a str>,
+    #[serde(default)]
+    step_type: Option<&'a str>,
+    #[serde(default)]
+    text_delta: Option<&'a str>,
+    #[serde(default)]
+    status: Option<&'a str>,
+    #[serde(default)]
+    response: Option<&'a str>,
+    #[serde(default)]
+    init: Option<RawPayload<'a>>,
+    #[serde(default)]
+    step_update: Option<RawPayload<'a>>,
+    #[serde(default)]
+    result: Option<RawPayload<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawPayload<'a> {
+    #[serde(default)]
+    conversation_id: Option<&'a str>,
+    #[serde(default)]
+    step_type: Option<&'a str>,
+    #[serde(default)]
+    text_delta: Option<&'a str>,
+    #[serde(default)]
+    status: Option<&'a str>,
+    #[serde(default)]
+    response: Option<&'a str>,
+    #[serde(default)]
+    error: Option<&'a str>,
+    #[serde(default)]
+    message: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct OutgoingEvent<'a> {
+    event: &'static str,
+    message: OutgoingMessage<'a>,
+}
+
+#[derive(Serialize)]
+struct OutgoingMessage<'a> {
+    role: &'static str,
+    content: OutgoingContent<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum OutgoingContent<'a> {
+    Text(&'a str),
+    #[allow(dead_code)]
+    Blocks(Vec<ContentBlock<'a>>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum ContentBlock<'a> {
+    Text { text: &'a str },
+    Image { source: ImageSource<'a> },
+}
+
+#[derive(Serialize)]
+#[allow(dead_code)]
+struct ImageSource<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: &'a str,
+    data: &'a str,
+}
+
+fn valid_conv_id(id: &str) -> bool {
+    !id.is_empty()
         && id.len() < 256
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn parse(line: &[u8], events: &mut Vec<Event>) {
+    let Ok(v) = serde_json::from_slice::<RawEvent<'_>>(line) else {
+        return;
+    };
+    let nested = match v.event {
+        "init" => v.init.as_ref(),
+        "step_update" => v.step_update.as_ref(),
+        "result" => v.result.as_ref(),
+        _ => None,
+    };
+    if matches!(v.event, "init" | "result")
+        && let Some(id) = v
+            .conversation_id
+            .or_else(|| nested.and_then(|d| d.conversation_id))
+        && valid_conv_id(id)
     {
         events.push(Event::Conversation(id.to_owned()));
     }
-    match kind {
-        "step_update" if data["step_type"] == "agent_response" => {
-            if let Some(delta) = data["text_delta"].as_str().filter(|s| !s.is_empty()) {
+    let step_type = nested.and_then(|d| d.step_type).or(v.step_type);
+    let text_delta = nested.and_then(|d| d.text_delta).or(v.text_delta);
+    let status = nested.and_then(|d| d.status).or(v.status);
+    let response = nested.and_then(|d| d.response).or(v.response);
+    match v.event {
+        "step_update" if step_type == Some("agent_response") => {
+            if let Some(delta) = text_delta.filter(|s| !s.is_empty()) {
                 events.push(Event::Delta(delta.to_owned()));
             }
         }
-        "step_update" if data["step_type"] == "tool" => events.push(Event::Tool),
-        "result" if data["status"] == "SUCCESS" => events.push(Event::Done(
-            data["response"].as_str().unwrap_or("").to_owned(),
-        )),
+        "step_update" if step_type == Some("tool") => events.push(Event::Tool),
+        "result" if status == Some("SUCCESS") => {
+            events.push(Event::Done(response.unwrap_or("").to_owned()));
+        }
         "result" | "error" => {
-            let reason = data["error"]
-                .as_str()
-                .or_else(|| data["message"].as_str())
-                .or_else(|| v["error"].as_str())
+            let reason = nested
+                .and_then(|d| d.error.or(d.message))
+                .or(v.error)
+                .or(v.message)
                 .unwrap_or("AGY could not complete this turn.");
             events.push(Event::Failed(reason.to_owned()));
         }
@@ -265,7 +359,14 @@ impl Job {
         if self.pending() {
             bail!("Still sending the previous request")
         }
-        self.unsent = serde_json::to_vec(&json!({"event":"user","message":{"content":prompt}}))?;
+        let payload = OutgoingEvent {
+            event: "user",
+            message: OutgoingMessage {
+                role: "user",
+                content: OutgoingContent::Text(prompt),
+            },
+        };
+        self.unsent = serde_json::to_vec(&payload)?;
         self.unsent.push(b'\n');
         self.flush()
     }

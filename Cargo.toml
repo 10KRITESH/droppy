@@ -16,7 +16,9 @@ xkbcommon = "0.8"
 tiny-skia = "0.12"
 ttf-parser = "0.25"
 unicode-segmentation = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 rustix = { version = "1", features = ["fs","event","process"] }
 

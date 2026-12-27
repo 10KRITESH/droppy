@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use rustix::fs::{OFlags, fcntl_setfl};
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
@@ -14,7 +14,7 @@ const MAX_ID_LEN: usize = 128;
 const MAX_CATALOG_BYTES: usize = 256 * 1024;
 const MAX_ERR_BYTES: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Choice {
     pub id: String,
     pub family: String,
@@ -56,27 +56,24 @@ fn validate_catalog_id(id: &str) -> bool {
 }
 
 fn location() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state/handy/model.json"))
+    Some(crate::config::state_dir()?.join("model.json"))
 }
 fn saved() -> Option<Choice> {
-    let val: serde_json::Value = serde_json::from_slice(&fs::read(location()?).ok()?).ok()?;
-    let id = val["id"].as_str()?;
-    let family = val["family"].as_str()?;
-    let effort = val["effort"].as_str()?;
-    if !validate_id(id) || family.trim().is_empty() || family.len() > 128 || effort.len() > 64 {
-        return None;
-    }
-    if id.chars().any(char::is_control)
-        || family.chars().any(char::is_control)
-        || effort.chars().any(char::is_control)
+    let choice: Choice = serde_json::from_slice(&fs::read(location()?).ok()?).ok()?;
+    if !validate_id(&choice.id)
+        || choice.family.trim().is_empty()
+        || choice.family.len() > 128
+        || choice.effort.len() > 64
     {
         return None;
     }
-    Some(Choice {
-        id: id.into(),
-        family: family.into(),
-        effort: effort.into(),
-    })
+    if choice.id.chars().any(char::is_control)
+        || choice.family.chars().any(char::is_control)
+        || choice.effort.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(choice)
 }
 fn save(choice: &Choice) {
     if !validate_id(&choice.id) {
@@ -87,8 +84,9 @@ fn save(choice: &Choice) {
         && fs::create_dir_all(parent).is_ok()
     {
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        let payload =
-            json!({"id":choice.id,"family":choice.family,"effort":choice.effort}).to_string();
+        let Ok(payload) = serde_json::to_vec(choice) else {
+            return;
+        };
         let opened = fs::File::options()
             .write(true)
             .create_new(true)
@@ -97,7 +95,7 @@ fn save(choice: &Choice) {
             .open(&tmp);
         if let Ok(mut f) = opened {
             use std::io::Write;
-            if f.write_all(payload.as_bytes()).is_ok() && f.sync_all().is_ok() {
+            if f.write_all(&payload).is_ok() && f.sync_all().is_ok() {
                 drop(f);
                 if fs::rename(&tmp, path).is_err() {
                     let _ = fs::remove_file(&tmp);

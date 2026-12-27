@@ -96,6 +96,7 @@ use crate::focus::{
     hyprland_focus_grab_v1 as grab,
 };
 struct State {
+    config: crate::config::Config,
     discovery: Option<crate::models::Discovery>,
     warmed: bool,
     context: crate::context::Context,
@@ -184,7 +185,10 @@ pub fn run(quit: bool) -> Result<()> {
     let mut face = font::Font::new(&data)?;
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).context("Allocate canvas")?;
     let mut st = State::new(Ui::new(Style::load(), Instant::now()));
+    st.config = crate::config::Config::load();
+    st.ui.auto_approve = st.config.auto_approve_default;
     st.ui.picker = crate::models::Picker::load();
+    crate::log::line("startup: wayland session initialized");
     st.devices.manager = globals.bind(&q, 1..=1, ()).ok();
     loop {
         queue.dispatch_pending(&mut st)?;
@@ -409,6 +413,7 @@ pub fn run(quit: bool) -> Result<()> {
 impl State {
     fn new(ui: Ui) -> Self {
         Self {
+            config: crate::config::Config::default(),
             job: None,
             discovery: None,
             warmed: false,
@@ -527,6 +532,7 @@ impl State {
                     self.dirty = true;
                 }
                 Event::Failed(reason) | Event::End(reason) => {
+                    crate::log::line(&format!("agy: session ended: {reason}"));
                     self.job = None;
                     self.stream_dirty = false;
                     if self.ui.chat.waiting {

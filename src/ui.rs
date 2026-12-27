@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use std::{fs, path::Path, time::Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -149,35 +150,53 @@ pub struct Style {
     pub speed: f32,
     pub contrast: bool,
 }
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RyokuPalette {
+    background: Option<String>,
+    foreground: Option<String>,
+    primary: Option<String>,
+    tertiary: Option<String>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RyokuMotion {
+    reduce: bool,
+    scale: Option<f64>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RyokuTheme {
+    contrast: Option<String>,
+    motion: RyokuMotion,
+}
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RyokuSettings {
+    theme: RyokuTheme,
+}
+
 impl Style {
     pub fn load() -> Self {
         let home = std::env::var_os("HOME").unwrap_or_default();
-        let read = |name: &str| -> serde_json::Value {
-            fs::read(Path::new(&home).join(name))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                .unwrap_or_default()
-        };
-        let palette = read(".cache/ryoku/colors.json");
-        let settings = read(".config/ryoku/shell.json");
-        let theme = &settings["theme"];
-        let motion = &theme["motion"];
-        let color = |key: &str, default: u32| {
-            palette[key].as_str().map_or_else(
-                || parse_hex_color("", default),
-                |hex| parse_hex_color(hex, default),
-            )
-        };
+        let read = |name: &str| fs::read(Path::new(&home).join(name)).ok();
+        let palette: RyokuPalette = read(".cache/ryoku/colors.json")
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let settings: RyokuSettings = read(".config/ryoku/shell.json")
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let color = |hex: Option<&str>, default: u32| parse_hex_color(hex.unwrap_or(""), default);
         Self {
-            surface: color("background", 0x0a0c0f),
-            ink: color("foreground", 0xe0e1e7),
-            blue: color("primary", 0x9ec8fb),
-            lilac: color("tertiary", 0xd4bce3),
-            contrast: theme["contrast"] == "high",
-            speed: if motion["reduce"] == true {
+            surface: color(palette.background.as_deref(), 0x0a0c0f),
+            ink: color(palette.foreground.as_deref(), 0xe0e1e7),
+            blue: color(palette.primary.as_deref(), 0x9ec8fb),
+            lilac: color(palette.tertiary.as_deref(), 0xd4bce3),
+            contrast: settings.theme.contrast.as_deref() == Some("high"),
+            speed: if settings.theme.motion.reduce {
                 0.
             } else {
-                motion["scale"].as_f64().unwrap_or(1.).clamp(0., 3.) as f32
+                settings.theme.motion.scale.unwrap_or(1.).clamp(0., 3.) as f32
             },
         }
     }

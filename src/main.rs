@@ -1,8 +1,10 @@
 mod agy;
+mod config;
 mod context;
 mod focus;
 mod font;
 mod format;
+mod log;
 mod models;
 mod render;
 mod ui;
