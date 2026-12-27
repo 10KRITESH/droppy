@@ -67,14 +67,10 @@ impl Layout {
             const MAX_HISTORY_COST: usize = 16_384;
             let mut total_cost: usize = new_groups
                 .iter()
-                .map(|g| g.iter().map(transcript::block_cost).sum::<usize>())
+                .map(|g| g.iter().map(blocks::block_cost).sum::<usize>())
                 .sum();
             while new_groups.len() > 1 && total_cost > MAX_HISTORY_COST {
-                let dropped: usize = new_groups
-                    .remove(0)
-                    .iter()
-                    .map(transcript::block_cost)
-                    .sum();
+                let dropped: usize = new_groups.remove(0).iter().map(blocks::block_cost).sum();
                 new_seqs.remove(0);
                 total_cost = total_cost.saturating_sub(dropped);
             }

@@ -240,6 +240,9 @@ impl State {
                         Hit::Draft => cursor::Shape::Text,
                         Hit::Model
                         | Hit::AutoApprove
+                        | Hit::Approve
+                        | Hit::Deny
+                        | Hit::Capture
                         | Hit::ClearAttachment
                         | Hit::Family(_)
                         | Hit::Level(_)
@@ -304,6 +307,11 @@ impl State {
                         } else {
                             "approval: safe"
                         });
+                    }
+                    Hit::Approve => self.app.respond_permission(true),
+                    Hit::Deny => self.app.respond_permission(false),
+                    Hit::Capture => {
+                        self.pending_capture = Some(crate::capture::CaptureRequest::Full);
                     }
                     Hit::ClearAttachment => {
                         self.app.ui.attachment = Attachment::None;

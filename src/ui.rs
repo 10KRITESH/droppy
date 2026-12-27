@@ -51,8 +51,11 @@ pub enum Hit {
     Expand,
     Close,
     AutoApprove,
+    Approve,
+    Deny,
     Draft,
     Send,
+    Capture,
     Details,
     ClearAttachment,
     CopyCode(usize),
@@ -72,6 +75,9 @@ pub struct Bounds {
     pub field_h: f32,
     pub chip_h: f32,
     pub chip_rect: Option<(f32, f32, f32, f32)>,
+    pub approval_h: f32,
+    pub approve_rect: Option<(f32, f32, f32, f32)>,
+    pub deny_rect: Option<(f32, f32, f32, f32)>,
     pub menu: bool,
     pub header_busy: bool,
     pub auto_approve: bool,
@@ -92,6 +98,9 @@ impl Bounds {
             field_h: 44.,
             chip_h: 0.,
             chip_rect: None,
+            approval_h: 0.,
+            approve_rect: None,
+            deny_rect: None,
             menu: false,
             header_busy: false,
             auto_approve: false,
@@ -158,6 +167,22 @@ impl Bounds {
         {
             return Hit::ClearAttachment;
         }
+        if let Some((cx, cy, cw, ch)) = self.approve_rect
+            && x >= cx
+            && x <= cx + cw
+            && y >= cy
+            && y <= cy + ch
+        {
+            return Hit::Approve;
+        }
+        if let Some((cx, cy, cw, ch)) = self.deny_rect
+            && x >= cx
+            && x <= cx + cw
+            && y >= cy
+            && y <= cy + ch
+        {
+            return Hit::Deny;
+        }
         if let Some((cx, cy)) = self.details
             && (x - cx).abs() < 32.
             && (y - cy).abs() < 14.
@@ -168,6 +193,10 @@ impl Bounds {
             let bottom = TOP + self.h - 12.;
             if (right - 34.).abs() <= 19. && (y - bottom + 22.).abs() <= 19. {
                 return Hit::Send;
+            }
+            let cy = bottom - self.field_h + 22.;
+            if (x - (self.x + 32.)).abs() <= 15. && (y - cy).abs() <= 15. {
+                return Hit::Capture;
             }
             if y < bottom - self.field_h - self.chip_h || y > bottom {
                 return Hit::Transcript;
@@ -458,6 +487,11 @@ impl Draft {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Approval {
+    pub title: String,
+    pub detail: String,
+}
 #[derive(Default)]
 pub struct Chat {
     pub seq: u64,
@@ -468,6 +502,7 @@ pub struct Chat {
     pub had_tool: bool,
     pub uncertain: bool,
     pub scroll: isize,
+    pub approval: Option<Approval>,
 }
 #[derive(Default)]
 pub enum Attachment {
@@ -644,6 +679,7 @@ impl Ui {
         self.started = None;
         self.chat.error = error;
         self.chat.uncertain = false;
+        self.chat.approval = None;
         self.chat.scroll = 0;
         self.chat.answer.clear();
         sanitize_into(&mut self.chat.answer, &message, MAX_ANSWER_CHARS);
@@ -715,6 +751,14 @@ mod tests {
             assert_eq!(b.hit(0., TOP + 20.), Hit::None);
             if e == 1. {
                 assert_eq!(b.hit(b.x + b.w - 150., TOP + 30.), Hit::AutoApprove);
+                assert_eq!(
+                    b.hit(b.x + 32., TOP + b.h - 12. - b.field_h + 22.),
+                    Hit::Capture
+                );
+                b.approve_rect = Some((100., 80., 58., 24.));
+                b.deny_rect = Some((40., 80., 54., 24.));
+                assert_eq!(b.hit(120., 90.), Hit::Approve);
+                assert_eq!(b.hit(60., 90.), Hit::Deny);
                 b.menu = true;
                 b.h = 300.;
                 b.family_count = 1;

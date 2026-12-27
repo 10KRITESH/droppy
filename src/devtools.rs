@@ -116,6 +116,19 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     layout = render::Layout::default();
     layout.draw(&mut p, &mut face, &ui, now);
     p.save_png(out_dir.join("rich.png"))?;
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut ui = Ui::new(style, now);
+    ui.insert(now, "How much disk space is free on this machine?");
+    ui.submitted(now);
+    ui.chat.approval = Some(Approval {
+        title: "Run command".into(),
+        detail: "df -h".into(),
+    });
+    p.fill(tiny_skia::Color::TRANSPARENT);
+    layout = render::Layout::default();
+    layout.draw(&mut p, &mut face, &ui, now);
+    p.save_png(out_dir.join("approval.png"))?;
     Ok(())
 }
 pub fn benchmark() -> Result<()> {

@@ -184,6 +184,50 @@ fn collapsed_ready_attachment_expands_before_send_and_revokes_approval() {
 }
 
 #[test]
+fn screenshot_button_queues_capture() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.app.ui.set_expanded(now, true);
+    st.bounds = Bounds::new(1., 1.);
+    st.bounds.h = 200.;
+    let x = st.bounds.x + 32.;
+    let y = TOP + st.bounds.h - 12. - st.bounds.field_h + 22.;
+    st.motion(x as f64, y as f64);
+    st.click(true);
+    st.click(false);
+    assert!(matches!(
+        st.pending_capture,
+        Some(crate::capture::CaptureRequest::Full)
+    ));
+}
+
+#[test]
+fn approval_buttons_send_explicit_decision() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.app.ui.insert(now, "check disk space");
+    st.app.ui.submitted(now);
+    for allow in [true, false] {
+        st.app.ui.chat.approval = Some(Approval {
+            title: "Run command".into(),
+            detail: "df -h".into(),
+        });
+        st.bounds = Bounds::new(1., 1.);
+        st.bounds.approve_rect = Some((300., 60., 58., 24.));
+        st.bounds.deny_rect = Some((240., 60., 54., 24.));
+        let (x, y) = if allow { (320., 72.) } else { (260., 72.) };
+        st.motion(x, y);
+        st.click(true);
+        st.click(false);
+        assert!(st.app.ui.chat.approval.is_none());
+    }
+}
+
+#[test]
 fn invalid_config_blocks_with_screen_capture() {
     let cfg = crate::config::Config::default();
     assert!(capture_request(ipc::Command::ToggleWithScreen, &cfg, false).is_none());

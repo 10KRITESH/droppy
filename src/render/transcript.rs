@@ -1,57 +1,12 @@
-use super::{
-    Damage, Rgb, fill, format_secs, label, label_kind, mix, paint, rect, round, wrap_bounded,
-};
+use super::blocks::{Block, Kind};
+use super::{Damage, Rgb, fill, format_secs, label, label_kind, mix, paint, rect, round};
 use crate::{
     font::{FaceKind, Font},
-    format::{DocBlock, SpanStyle, StyledSpan},
+    format::SpanStyle,
     ui::{Bounds, HEIGHT, Hit, TOP, Ui, WIDTH},
 };
 use std::sync::Arc;
 use tiny_skia::{PathBuilder, Pixmap, PremultipliedColorU8};
-
-#[derive(Clone, Copy, PartialEq)]
-pub enum Kind {
-    Question,
-    Answer,
-    CodeBlock,
-    Waiting,
-    Error,
-    Details,
-}
-
-#[derive(Clone)]
-pub struct SpanPiece {
-    pub text: String,
-    pub style: SpanStyle,
-    pub url: Option<Arc<str>>,
-    pub x: f32,
-    pub w: f32,
-}
-
-pub struct Block {
-    pub kind: Kind,
-    pub rows: Vec<Vec<SpanPiece>>,
-    code_lines: Vec<std::ops::Range<usize>>,
-    pub raw_code: Option<Arc<str>>,
-    pub width: f32,
-    pub top: f32,
-}
-
-impl Block {
-    pub fn height(&self) -> f32 {
-        match self.kind {
-            Kind::Question => self.rows.len() as f32 * 21. + 12.,
-            Kind::CodeBlock => self.code_lines.len() as f32 * 19. + 30.,
-            _ => self.rows.len() as f32 * 21.,
-        }
-    }
-    #[cfg(test)]
-    pub fn row_texts(&self) -> impl Iterator<Item = String> + '_ {
-        self.rows
-            .iter()
-            .map(|pieces| pieces.iter().map(|p| p.text.as_str()).collect())
-    }
-}
 
 #[derive(Clone)]
 pub struct CopyTarget {
@@ -80,6 +35,7 @@ struct TranscriptKey {
     bh: u32,
     field_h: u32,
     chip_h: u32,
+    approval_h: u16,
     alpha_q: u8,
     waiting: bool,
     details: bool,
@@ -100,370 +56,6 @@ pub struct TranscriptCache {
     copy_targets: Vec<CopyTarget>,
     link_targets: Vec<LinkTarget>,
     pixels: Vec<PremultipliedColorU8>,
-}
-
-fn plain_rows(
-    f: &mut Font,
-    text: &str,
-    max_w: f32,
-    max_rows: usize,
-) -> (Vec<Vec<SpanPiece>>, f32, bool) {
-    let (lines, width, truncated) = wrap_bounded(f, text, max_w, max_rows);
-    let rows = lines
-        .into_iter()
-        .map(|s| {
-            vec![SpanPiece {
-                text: s,
-                style: SpanStyle::Normal,
-                url: None,
-                x: 0.,
-                w: 0.,
-            }]
-        })
-        .collect();
-    (rows, width, truncated)
-}
-
-// Keep one shared code string. Only visible byte ranges need painting.
-fn code_rows(
-    f: &mut Font,
-    code: &str,
-    max_w: f32,
-    max_rows: usize,
-) -> (Vec<std::ops::Range<usize>>, bool) {
-    if max_rows == 0 {
-        return (Vec::new(), true);
-    }
-    let scale = 13.5 / f.em;
-    let mut rows = Vec::new();
-    let mut start = 0;
-    let mut used = 0.;
-    for (i, ch) in code.char_indices() {
-        if ch == '\n' {
-            rows.push(start..i);
-            if rows.len() >= max_rows {
-                return (rows, i + 1 < code.len());
-            }
-            start = i + 1;
-            used = 0.;
-            continue;
-        }
-        let w = f.advance_kind(ch, FaceKind::Mono) * scale;
-        if used + w > max_w && start < i {
-            rows.push(start..i);
-            if rows.len() >= max_rows {
-                return (rows, true);
-            }
-            start = i;
-            used = 0.;
-        }
-        used += w;
-    }
-    if start < code.len() || rows.is_empty() {
-        rows.push(start..code.len());
-    }
-    (rows, false)
-}
-
-fn span_face(style: SpanStyle) -> (FaceKind, f32) {
-    match style {
-        SpanStyle::Bold => (FaceKind::Bold, 15.),
-        SpanStyle::Code => (FaceKind::Mono, 13.5),
-        SpanStyle::Normal | SpanStyle::Link => (FaceKind::Regular, 15.),
-    }
-}
-
-fn styled_rows(
-    f: &mut Font,
-    spans: &[StyledSpan],
-    max_w: f32,
-    budget: usize,
-) -> (Vec<Vec<SpanPiece>>, f32, usize, bool) {
-    let mut rows: Vec<Vec<SpanPiece>> = Vec::new();
-    let mut current: Vec<SpanPiece> = Vec::new();
-    let mut x = 0_f32;
-    let mut longest = 0_f32;
-    let mut used_cost = 0usize;
-    let mut truncated = false;
-
-    let flush_row = |f: &mut Font,
-                     rows: &mut Vec<Vec<SpanPiece>>,
-                     current: &mut Vec<SpanPiece>,
-                     x: &mut f32,
-                     longest: &mut f32,
-                     used_cost: &mut usize| {
-        if let Some(last) = current.last_mut() {
-            let trimmed = last.text.trim_end_matches(' ');
-            if trimmed.len() < last.text.len() {
-                let (kind, size) = span_face(last.style);
-                let spaces = (last.text.len() - trimmed.len()) as f32;
-                last.w = (last.w - spaces * f.advance_kind(' ', kind) * size / f.em).max(0.);
-                last.text.truncate(trimmed.len());
-            }
-        }
-        let end_x = current.last().map_or(0., |p| p.x + p.w);
-        *longest = (*longest).max(end_x);
-        *used_cost += current.len().max(1);
-        rows.push(std::mem::take(current));
-        *x = 0.;
-    };
-
-    'outer: for span in spans {
-        let (kind, size) = span_face(span.style);
-        let scale = size / f.em;
-        let pad = if span.style == SpanStyle::Code {
-            3.
-        } else {
-            0.
-        };
-        for (line_idx, para) in span.text.split('\n').enumerate() {
-            if line_idx > 0 {
-                flush_row(
-                    f,
-                    &mut rows,
-                    &mut current,
-                    &mut x,
-                    &mut longest,
-                    &mut used_cost,
-                );
-                if used_cost >= budget {
-                    truncated = true;
-                    break 'outer;
-                }
-            }
-            for word in para.split_inclusive(' ') {
-                let mut word_w = if word.trim().is_empty() { 0. } else { pad * 2. };
-                for c in word.chars() {
-                    word_w += f.advance_kind(c, kind) * scale;
-                    if x + word_w > max_w {
-                        break;
-                    }
-                }
-                if x + word_w > max_w && !current.is_empty() {
-                    flush_row(
-                        f,
-                        &mut rows,
-                        &mut current,
-                        &mut x,
-                        &mut longest,
-                        &mut used_cost,
-                    );
-                    if used_cost >= budget {
-                        truncated = true;
-                        break 'outer;
-                    }
-                }
-                let start_x = x + if span.style == SpanStyle::Code {
-                    pad
-                } else {
-                    0.
-                };
-                let mut piece_text = String::new();
-                let mut piece_w = 0_f32;
-                let mut cur_x = start_x;
-                for ch in word.chars() {
-                    let w = f.advance_kind(ch, kind) * scale;
-                    if cur_x + w > max_w && (!current.is_empty() || !piece_text.is_empty()) {
-                        if !piece_text.is_empty() {
-                            current.push(SpanPiece {
-                                text: std::mem::take(&mut piece_text),
-                                style: span.style,
-                                url: span.url.clone(),
-                                x: cur_x - piece_w,
-                                w: piece_w,
-                            });
-                        }
-                        flush_row(
-                            f,
-                            &mut rows,
-                            &mut current,
-                            &mut x,
-                            &mut longest,
-                            &mut used_cost,
-                        );
-                        if used_cost >= budget {
-                            truncated = true;
-                            break 'outer;
-                        }
-                        cur_x = if span.style == SpanStyle::Code {
-                            pad
-                        } else {
-                            0.
-                        };
-                        piece_w = 0.;
-                    }
-                    cur_x += w;
-                    piece_w += w;
-                    piece_text.push(ch);
-                }
-                if !piece_text.is_empty() {
-                    let px = cur_x - piece_w;
-                    let can_merge = current.last().is_some_and(|last| {
-                        last.style == span.style
-                            && last.url == span.url
-                            && span.style != SpanStyle::Code
-                    });
-                    if can_merge {
-                        let last = current.last_mut().expect("checked");
-                        last.text.push_str(&piece_text);
-                        last.w += piece_w;
-                    } else {
-                        current.push(SpanPiece {
-                            text: piece_text,
-                            style: span.style,
-                            url: span.url.clone(),
-                            x: px,
-                            w: piece_w,
-                        });
-                    }
-                    x = cur_x
-                        + if span.style == SpanStyle::Code {
-                            pad
-                        } else {
-                            0.
-                        };
-                }
-            }
-        }
-    }
-    if !truncated && (!current.is_empty() || rows.is_empty()) {
-        flush_row(
-            f,
-            &mut rows,
-            &mut current,
-            &mut x,
-            &mut longest,
-            &mut used_cost,
-        );
-    }
-    (rows, longest.ceil(), used_cost, truncated)
-}
-
-// Bound work before Markdown parsing, including inputs made mostly of newlines.
-fn display_prefix(text: &str) -> &str {
-    let prefix = &text[..text.floor_char_boundary(text.len().min(64 * 1024))];
-    let end = prefix
-        .match_indices('\n')
-        .nth(1023)
-        .map_or(prefix.len(), |(i, _)| i);
-    &prefix[..end]
-}
-
-pub fn block_cost(block: &Block) -> usize {
-    block.rows.iter().map(|row| row.len().max(1)).sum::<usize>() + block.code_lines.len()
-}
-
-pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, f32) {
-    let mut out = Vec::new();
-    let prefix = display_prefix(text);
-    let mut truncated = prefix.len() != text.len();
-    let mut budget = 4096usize;
-    // A partial fence must never acquire a full-block Copy button.
-    let docs = if truncated {
-        let preview = build_plain_block(f, Kind::Answer, prefix, top);
-        top += preview.height();
-        out.push(preview);
-        Vec::new()
-    } else {
-        crate::format::parse(prefix)
-    };
-    for doc in docs {
-        if budget == 0 {
-            truncated = true;
-            break;
-        }
-        if !out.is_empty() {
-            top += 10.;
-        }
-        let (block, cost, cut) = match doc {
-            DocBlock::Prose(spans) => {
-                let (rows, width, cost, cut) = styled_rows(f, &spans, 456., budget);
-                (
-                    Block {
-                        kind: Kind::Answer,
-                        rows,
-                        code_lines: Vec::new(),
-                        raw_code: None,
-                        width,
-                        top,
-                    },
-                    cost,
-                    cut,
-                )
-            }
-            DocBlock::CodeBlock { code } => {
-                let (lines, cut) = code_rows(f, &code, 434., budget);
-                let cost = lines.len();
-                (
-                    Block {
-                        kind: Kind::CodeBlock,
-                        rows: Vec::new(),
-                        code_lines: lines,
-                        raw_code: Some(code),
-                        width: 434.,
-                        top,
-                    },
-                    cost,
-                    cut,
-                )
-            }
-        };
-        budget = budget.saturating_sub(cost);
-        top += block.height();
-        out.push(block);
-        if cut {
-            truncated = true;
-            break;
-        }
-    }
-    if truncated {
-        top += 10.;
-        let note = build_plain_block(
-            f,
-            Kind::Details,
-            "Preview limited. Copy the latest reply for the full text.",
-            top,
-        );
-        top += note.height();
-        out.push(note);
-    }
-    if out.is_empty() {
-        let (rows, width, _) = plain_rows(f, "", 456., 1);
-        let b = Block {
-            kind: Kind::Answer,
-            rows,
-            code_lines: Vec::new(),
-            raw_code: None,
-            width,
-            top,
-        };
-        top += b.height();
-        out.push(b);
-    }
-    (out, top)
-}
-
-pub fn build_plain_block(f: &mut Font, kind: Kind, text: &str, top: f32) -> Block {
-    let max_w = if kind == Kind::Question { 360. } else { 456. };
-    let (mut rows, width, truncated) = plain_rows(f, display_prefix(text), max_w, 2048);
-    if truncated && let Some(last) = rows.last_mut() {
-        last.clear();
-        last.push(SpanPiece {
-            text: "… (preview limited)".into(),
-            style: SpanStyle::Normal,
-            url: None,
-            x: 0.,
-            w: 0.,
-        });
-    }
-    Block {
-        kind,
-        rows,
-        code_lines: Vec::new(),
-        raw_code: None,
-        width,
-        top,
-    }
 }
 
 pub struct DrawContext<'a> {
@@ -518,7 +110,7 @@ pub fn draw_grouped(
         return;
     }
     let top = TOP + 61.;
-    let view = (b.h - b.field_h - b.chip_h - 88.).min(ctx.total);
+    let view = (b.h - b.field_h - b.chip_h - b.approval_h - 88.).min(ctx.total);
     if view < 19. {
         return;
     }
@@ -531,6 +123,7 @@ pub fn draw_grouped(
         bh: b.h as u32,
         field_h: b.field_h as u32,
         chip_h: b.chip_h as u32,
+        approval_h: b.approval_h.round() as u16,
         alpha_q: (a * 255.).round() as u8,
         waiting: ui.chat.waiting,
         details: ui.details,
@@ -670,20 +263,18 @@ pub fn draw_grouped(
             let start = y.max(top);
             let h = (y + block.height()).min(top + view) - start;
             if h > 3. {
-                fill(
-                    p,
-                    &round(x - 13., start, block.width + 26., h, 16_f32.min(h / 2.)),
-                    &paint([15, 115, 231], a),
-                );
+                let bubble = round(x - 13., start, block.width + 26., h, 13_f32.min(h / 2.));
+                fill(p, &bubble, &paint(mix(s.surface, s.ink, 0.14), a));
+                super::stroke(p, &bubble, &paint(s.ink, a * 0.10), 1.);
             }
         }
         let tone = match block.kind {
-            Kind::Question => [255; 3],
-            Kind::Details | Kind::Waiting => mix(s.surface, s.ink, 0.72),
+            Kind::Question => s.ink,
+            Kind::Details | Kind::Waiting => mix(s.surface, s.ink, 0.68),
             Kind::Error => [255, 183, 142],
             Kind::Answer | Kind::CodeBlock => s.ink,
         };
-        let ink = paint(tone, a);
+        let ink = paint(tone, a * if block.kind == Kind::Answer { 0.90 } else { 1. });
         let start = ((top - y) / 21.).floor().max(0.) as usize;
         let visible_rows = ((view / 21.).ceil() as usize).saturating_add(2);
         let mut sec_buf = [0u8; 21];
@@ -829,21 +420,4 @@ pub fn draw_grouped(
         link_targets: ctx.link_targets.clone(),
         pixels,
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn pathological_blank_lines_stay_bounded() {
-        let data = crate::font::load().unwrap();
-        let mut f = Font::new(&data).unwrap();
-        let fenced = format!("```\n{}end\n```", "\n".repeat(100_000));
-        let (blocks, _) = build_doc_blocks(&mut f, &fenced, 0.);
-        let total_cost: usize = blocks.iter().map(block_cost).sum();
-        assert!(total_cost <= 2048);
-        assert!(blocks.iter().all(|b| b.raw_code.is_none()));
-        let plain = build_plain_block(&mut f, Kind::Details, &"a".repeat(80_000), 0.);
-        assert!(plain.rows.len() <= 2048);
-    }
 }

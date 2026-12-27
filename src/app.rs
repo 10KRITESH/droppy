@@ -146,6 +146,7 @@ impl App {
     // A killed local client cannot confirm remote cancellation. Never resume that ID.
     fn abandon_session(&mut self) {
         self.ui.auto_approve = false;
+        self.ui.chat.approval = None;
         self.had_auto_approve = false;
         self.stop_job_async();
         self.conversation = None;
@@ -269,6 +270,34 @@ impl App {
         let events = job.read();
         self.apply_events(events);
     }
+    pub fn respond_permission(&mut self, allow: bool) {
+        if self.ui.chat.approval.is_none() {
+            return;
+        }
+        let result = match self.job.as_mut() {
+            Some(job) => job.respond_permission(allow),
+            None => Ok(false),
+        };
+        match result {
+            Ok(_) => {
+                self.ui.chat.approval = None;
+                crate::log::line(if allow {
+                    "approval: allowed"
+                } else {
+                    "approval: denied"
+                });
+            }
+            Err(e) => {
+                crate::log::line("approval: could not send decision");
+                self.abandon_session();
+                self.stream.clear();
+                self.stream_dirty = false;
+                self.ui
+                    .answered(format!("Approval could not be sent: {e:#}"), true);
+            }
+        }
+        self.dirty = true;
+    }
     fn apply_events(&mut self, events: Vec<crate::agy::Event>) {
         use crate::agy::Event;
         for ev in events {
@@ -292,6 +321,13 @@ impl App {
                     self.ui.tool = true;
                     self.ui.chat.had_tool = true;
                     self.ui.revision += 1;
+                    self.dirty = true;
+                }
+                Event::Permission(request) if self.ui.chat.waiting => {
+                    self.ui.chat.approval = Some(Approval {
+                        title: request.title,
+                        detail: request.detail,
+                    });
                     self.dirty = true;
                 }
                 Event::Done if self.ui.chat.waiting => {
@@ -431,6 +467,29 @@ mod tests {
         app.submit(Instant::now());
         assert!(app.conversation.is_none() && !app.ui.retry());
         assert_eq!(app.ui.turn, 1);
+    }
+    #[test]
+    fn permission_prompt_requires_decision_and_clears_when_answered() {
+        let mut app = pending();
+        app.apply_events(vec![Event::Permission(crate::agy::PermissionRequest {
+            title: "Run command".into(),
+            detail: "df -h".into(),
+        })]);
+        assert_eq!(
+            app.ui.chat.approval,
+            Some(Approval {
+                title: "Run command".into(),
+                detail: "df -h".into(),
+            })
+        );
+        app.respond_permission(false);
+        assert!(app.ui.chat.approval.is_none());
+        app.apply_events(vec![Event::Permission(crate::agy::PermissionRequest {
+            title: "Run command".into(),
+            detail: "df -h".into(),
+        })]);
+        app.apply_events(vec![Event::Done]);
+        assert!(app.ui.chat.approval.is_none());
     }
     #[test]
     fn limit_preserves_same_unicode_prefix_across_frames() {

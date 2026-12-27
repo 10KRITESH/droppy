@@ -1,6 +1,6 @@
 # Dropy
 
-Press **Super + I** for the Rust chat overlay. Press **Enter** to send and **Shift + Enter** for a line break. Click the arrow to send or the square to stop. Scroll through replies with the wheel, touchpad, or Page Up and Page Down. Details shows the retained error text (stderr is capped at a 4 KiB tail and long details are truncated for display).
+Press **Super + I** for the Rust chat overlay. Press **Enter** to send and **Shift + Enter** for a line break. Click the arrow to send or the square to stop. The camera button in the composer always captures a full-screen screenshot; click it again to recapture. Scroll through replies with the wheel, touchpad, or Page Up and Page Down. Details shows the retained error text (stderr is capped at a 4 KiB tail and long details are truncated for display).
 
 **Click the model name or the orb, or press Ctrl + M**, to open the model picker between turns. Select a model, then a reasoning level. The picker runs `agy models` on demand using exact variant IDs. Refresh shows live progress (`Refreshing…`). Selections persist in `~/.local/state/dropy/model.json`.
 
@@ -10,7 +10,7 @@ Capture is manual by default. With automatic capture enabled, Dropy captures the
 
 - Screenshots are **one-shot** per open and clear automatically after your first submitted message.
 - Click the chip (or press **Ctrl + Shift + X**, or **Backspace** on an empty draft) to drop it before sending.
-- Press **Ctrl + Shift + S** to recapture the screen or **Ctrl + Shift + R** for interactive region capture (`slurp`).
+- Press **Ctrl + Shift + S** (or click the camera button) to recapture the screen or **Ctrl + Shift + R** for interactive region capture (`slurp`).
 - Full-screen and window capture require Hyprland window information. Dropy checks before and after capture and skips the attachment if any visible window on any display matches the ignore list, the focused window or monitor changes, or the checks fail. Older compositors without visibility information may cause extra skips. Window mode captures a composited rectangle and requires valid geometry. Because checks run outside the compositor, transient private windows between snapshots and layer-shell overlays (such as notification popups or `pinentry`) may still appear in the image.
 - Region selection is explicit and bypasses the window filter. Check the selected area before sending. Use manual mode for sensitive desktops because window titles and visibility checks cannot detect every private pixel.
 - Image bytes are never counted toward Dropy's local context rollover limits.
@@ -40,7 +40,7 @@ Diagnostic events (no prompts, replies, or screenshots) are written to a capped 
 | Ctrl + X / Ctrl + V | Cut / paste via `wl-copy` and `wl-paste`. |
 | Ctrl + Z / Ctrl + Shift + Z | Undo / redo in the draft input. |
 | Ctrl + Left/Right, Ctrl + Backspace/W/Delete | Word navigation and word deletion. |
-| Ctrl + Shift + S / Ctrl + Shift + R / Ctrl + Shift + X | Recapture screen / region capture / dismiss attached screenshot. |
+| Camera button / Ctrl + Shift + S / Ctrl + Shift + R / Ctrl + Shift + X | Recapture screen / region capture / dismiss attached screenshot. |
 | Esc | Close the model menu, otherwise stop the current local request and hide. |
 | Ctrl + N | Stop the local request and start a clean conversation. |
 | Ctrl + Q or × | Quit both Dropy and the local AGY client. |
@@ -57,7 +57,9 @@ Dropy requires a private, user-owned runtime directory. Single-instance IPC runs
 
 ## Runtime and privacy
 
-Use an AGY version with ACP image input, session resume and model selection. Dropy checks ~/.local/bin/agy and then PATH. Install the agent definition alongside the executable or set DROPY_DIR to the installation root. The installation root must be absolute and contain `.agents/agents/dropy-chat.md`. Dropy passes `--sandbox` in both modes. AGY controls enforcement. Dropy cancels interactive permission requests it cannot display.
+Use an AGY version with ACP image input, session resume, model selection and terminal support. Dropy checks ~/.local/bin/agy and then PATH. Install the agent definition alongside the executable or set DROPY_DIR to the installation root. The installation root must be absolute and contain `.agents/agents/dropy-chat.md`. Dropy passes `--sandbox` in both modes. AGY controls enforcement. Dropy displays AGY tool permission requests as an Allow/Deny bar above the composer; denied or superseded requests are rejected without running the tool.
+
+Dropy advertises ACP terminal capability and runs agent-requested commands in non-interactive process groups with the same environment allowlist as AGY, bounded output (default 1 MiB, truncated from the start on UTF-8 boundaries) and kill/release cleanup. In Safe mode, approving a command runs it under AGY's sandbox. Auto-approve passes `--dangerously-skip-permissions` and skips these prompts.
 
 After 32 completed turns or 96 KiB of conversation text, Dropy starts a new session with short quoted excerpts of the last three user requests. Model output cannot trigger rollover through a handoff tag. Responses stop at a UTF-8 boundary with a visible notice at 1 MiB. After a local stop, interrupted request or response cutoff, the next message starts a fresh AGY session. Earlier messages may remain visible locally. Stopping the local client cannot confirm that remote work has stopped.
 

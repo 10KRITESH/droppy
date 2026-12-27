@@ -273,20 +273,8 @@ pub fn header(
         let pill = round(badge_x - 8., cy - 13., badge_w + 6., 26., 10.);
         if ui.hover == Hit::AutoApprove && ui.approval_available() {
             fill(p, &pill, &paint(s.ink, t * 0.085));
-        } else {
-            stroke(
-                p,
-                &pill,
-                &paint(
-                    if ui.auto_approve {
-                        [255, 194, 113]
-                    } else {
-                        s.ink
-                    },
-                    t * if ui.auto_approve { 0.24 } else { 0.12 },
-                ),
-                1.,
-            );
+        } else if ui.auto_approve {
+            stroke(p, &pill, &paint([255, 194, 113], t * 0.28), 1.);
         }
         if ui.auto_approve {
             let auto = paint([255, 194, 113], t * 0.95);
@@ -303,7 +291,7 @@ pub fn header(
             }
             label(p, f, "Auto-approve", badge_x + 15., cy + 4., 12.5, &auto);
         } else {
-            let safe = paint(s.ink, t * 0.72);
+            let safe = paint(s.ink, t * 0.50);
             let mut shield = PathBuilder::new();
             let sx = badge_x + 4.;
             shield.move_to(sx + 5., cy - 6.5);
@@ -318,21 +306,34 @@ pub fn header(
             }
             label(p, f, "Safe mode", sx + 16., cy + 4., 12.5, &safe);
         }
+        // Subtle hairline divider separating the header from the transcript.
+        if e > 0.85 {
+            rect(
+                p,
+                b.x + 18.,
+                TOP + 56.,
+                b.w - 36.,
+                1.,
+                &paint(s.ink, t * 0.065 * ((e - 0.85) / 0.15).min(1.)),
+            );
+        }
     }
     for (hit, x) in [(Hit::Expand, right - 65.), (Hit::Close, right - 30.)] {
         let hot = ui.hover == hit;
         let down = ui.pressed == hit && hot;
         let v = if down {
-            0.23
+            0.18
         } else if hot {
-            0.16
+            0.11
         } else {
-            0.073
+            0.
         };
-        if let Some(circle) = PathBuilder::from_circle(x, cy, 14.) {
+        if v > 0.
+            && let Some(circle) = PathBuilder::from_circle(x, cy, 14.)
+        {
             fill(p, &circle, &paint(s.ink, a * v));
         }
-        let fg = paint(s.ink, a * if hot { 1. } else { 0.78 });
+        let fg = paint(s.ink, a * if hot { 0.95 } else { 0.62 });
         if hit == Hit::Close {
             for sign in [-1., 1.] {
                 line(
@@ -352,6 +353,137 @@ pub fn header(
             );
         }
     }
+}
+
+pub fn capture_button(p: &mut Pixmap, ui: &Ui, b: Bounds, cy: f32, a: f32) {
+    let s = &ui.style;
+    let cx = b.x + 32.;
+    let hot = ui.hover == Hit::Capture;
+    let down = hot && ui.pressed == Hit::Capture;
+    let active = ui.attachment.visible();
+    let v = if down {
+        0.18
+    } else if hot {
+        0.11
+    } else if active {
+        0.09
+    } else {
+        0.
+    };
+    if v > 0.
+        && let Some(circle) = PathBuilder::from_circle(cx, cy, 14.)
+    {
+        fill(
+            p,
+            &circle,
+            &paint(if active { s.blue } else { s.ink }, a * v),
+        );
+    }
+    let fg = if active {
+        paint(s.blue, a * if hot { 1. } else { 0.88 })
+    } else {
+        paint(s.ink, a * if hot { 0.95 } else { 0.62 })
+    };
+    let body = round(cx - 7.5, cy - 4., 15., 10.5, 2.8);
+    stroke(p, &body, &fg, 1.4);
+    line(
+        p,
+        &[
+            (cx - 3.2, cy - 4.),
+            (cx - 2.4, cy - 6.4),
+            (cx + 2.4, cy - 6.4),
+            (cx + 3.2, cy - 4.),
+        ],
+        1.4,
+        &fg,
+    );
+    if let Some(lens) = PathBuilder::from_circle(cx, cy + 1.1, 2.5) {
+        stroke(p, &lens, &fg, 1.4);
+    }
+}
+
+pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
+    let Some(req) = ui.chat.approval.as_ref() else {
+        return;
+    };
+    if a <= 0. {
+        return;
+    }
+    let s = &ui.style;
+    let field_top = TOP + b.h - 12. - b.field_h;
+    let bar_y = field_top - 8. - 34.;
+    let x = b.x + 12.;
+    let w = b.w - 24.;
+    if w < 200. {
+        return;
+    }
+    let pill = round(x, bar_y, w, 34., 12.);
+    fill(p, &pill, &paint(mix(s.surface, s.ink, 0.085), a));
+    stroke(p, &pill, &paint([255, 194, 113], a * 0.30), 1.);
+    let allow_w = 58.;
+    let deny_w = 54.;
+    let btn_h = 24.;
+    let btn_y = bar_y + 5.;
+    let allow_x = x + w - 8. - allow_w;
+    let deny_x = allow_x - 6. - deny_w;
+    let text_x = x + 12.;
+    let limit = (deny_x - 10. - text_x).max(40.);
+    let line = if req.detail.is_empty() {
+        req.title.clone()
+    } else {
+        format!("{} · {}", req.title, req.detail)
+    };
+    let (short, _) = fitted(f, &line, 12.5, limit);
+    label(
+        p,
+        f,
+        &short,
+        text_x,
+        bar_y + 21.,
+        12.5,
+        &paint(s.ink, a * 0.9),
+    );
+    let deny_path = round(deny_x, btn_y, deny_w, btn_h, 8.);
+    fill(
+        p,
+        &deny_path,
+        &paint(s.ink, a * if ui.hover == Hit::Deny { 0.14 } else { 0.075 }),
+    );
+    let (deny_label, deny_w_text) = fitted(f, "Deny", 12.5, deny_w - 10.);
+    label(
+        p,
+        f,
+        &deny_label,
+        deny_x + (deny_w - deny_w_text) / 2.,
+        btn_y + 16.5,
+        12.5,
+        &paint(s.ink, a * 0.86),
+    );
+    let allow_path = round(allow_x, btn_y, allow_w, btn_h, 8.);
+    fill(
+        p,
+        &allow_path,
+        &paint(
+            mix(
+                [24, 134, 255],
+                [255; 3],
+                if ui.hover == Hit::Approve { 0.14 } else { 0. },
+            ),
+            a,
+        ),
+    );
+    let (allow_label, allow_w_text) = fitted(f, "Allow", 12.5, allow_w - 10.);
+    label(
+        p,
+        f,
+        &allow_label,
+        allow_x + (allow_w - allow_w_text) / 2.,
+        btn_y + 16.5,
+        12.5,
+        &paint([255; 3], a),
+    );
+    b.approve_rect = Some((allow_x, btn_y, allow_w, btn_h));
+    b.deny_rect = Some((deny_x, btn_y, deny_w, btn_h));
 }
 
 pub fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
@@ -413,7 +545,9 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
         return;
     }
     let chip_x = b.x + 14.;
-    let chip_y = TOP + b.h - 12. - b.field_h - 32.;
+    let chip_h = 26.;
+    // Keep a clear 10px gap above the composer input well (and approval bar).
+    let chip_y = TOP + b.h - 12. - b.field_h - b.approval_h - 10. - chip_h;
     let (chip_w, text, show_thumb) = match &ui.attachment {
         Attachment::None => return,
         Attachment::Ready(shot) => (
@@ -428,8 +562,7 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
         Attachment::SkippedPrivate => (176., "Skipped · private window", false),
         Attachment::Failed => (148., "Capture unavailable", false),
     };
-    let chip_h = 28.;
-    let pill = round(chip_x, chip_y, chip_w, chip_h, 9.);
+    let pill = round(chip_x, chip_y, chip_w, chip_h, 8.);
     let s = &ui.style;
     fill(p, &pill, &paint(mix(s.surface, s.ink, 0.08), a));
     stroke(

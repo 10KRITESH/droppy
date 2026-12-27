@@ -47,10 +47,11 @@ impl Layout {
         };
         let (x, y, limit, lines) = if open {
             let well = round(b.x + 12., cy - 22., b.w - 24., b.field_h, 22.);
-            fill(p, &well, &paint(s.ink, alpha * 0.075));
-            stroke(p, &well, &paint(s.ink, alpha * 0.095), 1.);
+            fill(p, &well, &paint(s.ink, alpha * 0.055));
+            stroke(p, &well, &paint(s.ink, alpha * 0.065), 1.);
+            widgets::capture_button(p, ui, b, cy, alpha);
             widgets::send(p, ui, b, alpha);
-            (b.x + 29., cy, b.w - 96., ((b.field_h - 44.) / ROW).round())
+            (b.x + 56., cy, b.w - 122., ((b.field_h - 44.) / ROW).round())
         } else {
             (b.x + 57., TOP + 30., b.w - 148., 0.)
         };
@@ -114,10 +115,10 @@ impl Layout {
                 p,
                 f,
                 placeholder,
-                x + 3.,
+                x + 6.,
                 y + 5.5,
                 16.,
-                &paint(s.ink, alpha * if s.contrast { 1. } else { 0.60 }),
+                &paint(s.ink, alpha * if s.contrast { 0.85 } else { 0.42 }),
             );
         }
         if d.range().is_empty() && ui.caret_on {

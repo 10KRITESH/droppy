@@ -1,3 +1,4 @@
+mod blocks;
 mod draft;
 mod measure;
 mod orb;
@@ -12,7 +13,8 @@ use crate::{
 use std::time::{Duration, Instant};
 use tiny_skia::*;
 
-use transcript::{Block, Kind, TranscriptCache, build_doc_blocks, build_plain_block};
+use blocks::{Block, Kind, build_doc_blocks, build_plain_block};
+use transcript::TranscriptCache;
 pub use transcript::{CopyTarget, LinkTarget};
 
 pub type Rgb = [u8; 3];
@@ -498,11 +500,16 @@ impl Layout {
         self.measure(f, ui, now);
         let rows = self.prepare(f, &ui.draft);
         let chip_h = if !ui.picker.open && ui.attachment.visible() {
-            34.
+            42.
         } else {
             0.
         };
-        let capacity = (216. - chip_h - (rows - 1) as f32 * ROW).max(40.);
+        let approval_h = if !ui.picker.open && ui.chat.approval.is_some() {
+            42.
+        } else {
+            0.
+        };
+        let capacity = (216. - chip_h - approval_h - (rows - 1) as f32 * ROW).max(40.);
         let view = self.total.min(capacity);
         let extra = if ui.picker.open {
             let count = ui
@@ -521,10 +528,13 @@ impl Layout {
         resize.go(now, extra / 232., 375. * ui.style.speed);
         let mut b = Bounds::new(show, e);
         b.chip_h = chip_h;
+        b.approval_h = approval_h;
         if !ui.picker.open {
             b.field_h = 44. + (rows - 1) as f32 * ROW;
         }
-        b.h += ((resize.at(now) * 232. + b.field_h - 44. + chip_h).min(232.) * show * e).round();
+        b.h +=
+            ((resize.at(now) * 232. + b.field_h - 44. + chip_h + approval_h).min(232.) * show * e)
+                .round();
         b.menu = ui.picker.open;
         b.header_busy = ui.notice.is_some();
         b.auto_approve = ui.auto_approve;
@@ -609,6 +619,7 @@ impl Layout {
         }
         let chip_alpha = a * ((e - 0.55) / 0.33).clamp(0., 1.);
         widgets::attachment_chip(p, f, ui, &mut b, chip_alpha);
+        widgets::approval(p, f, ui, &mut b, chip_alpha);
         self.draft(p, f, ui, b, a, e);
         b
     }
@@ -699,6 +710,29 @@ mod tests {
         assert!(tall.h > b.h && tall.h + TOP < HEIGHT as f32);
         assert!(layout.max_scroll > 0 && layout.min_scroll < 0);
         assert_eq!(ui.history.len(), 1);
+    }
+    #[test]
+    fn approval_bar_reserves_space_and_targets_buttons() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "check disk space");
+        ui.submitted(now);
+        ui.chat.approval = Some(Approval {
+            title: "Run command".into(),
+            detail: "df -h".into(),
+        });
+        let b = layout.draw(&mut p, &mut f, &ui, now);
+        assert!(b.h + TOP <= HEIGHT as f32);
+        let (x, y, w, h) = b.approve_rect.unwrap();
+        assert_eq!(b.hit(x + w / 2., y + h / 2.), Hit::Approve);
+        let (x, y, w, h) = b.deny_rect.unwrap();
+        assert_eq!(b.hit(x + w / 2., y + h / 2.), Hit::Deny);
     }
     #[test]
     fn throttled_stream_requests_another_frame() {

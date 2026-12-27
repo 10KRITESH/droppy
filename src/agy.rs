@@ -7,6 +7,7 @@ use rustix::{
     process::{Pid, Signal, kill_process_group},
 };
 mod protocol;
+mod terminal;
 use protocol::Protocol;
 use std::{
     io::{self, Read, Write},
@@ -61,6 +62,17 @@ fn app_dir() -> Result<PathBuf> {
         .context("Missing Dropy agent definition. Set DROPY_DIR to the installation root.")
 }
 
+fn filter_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for (k, v) in std::env::vars_os() {
+        if let Some(name) = k.to_str()
+            && (ALLOWED_ENV_EXACT.contains(&name) || name.starts_with("LC_"))
+        {
+            cmd.env(k, v);
+        }
+    }
+}
+
 pub fn command() -> Result<Command> {
     let home = std::env::var_os("HOME").context("Missing HOME")?;
     let home_path = Path::new(&home);
@@ -70,16 +82,16 @@ pub fn command() -> Result<Command> {
     } else {
         PathBuf::from("agy")
     });
-    cmd.env_clear();
-    for (k, v) in std::env::vars_os() {
-        if let Some(name) = k.to_str()
-            && (ALLOWED_ENV_EXACT.contains(&name) || name.starts_with("LC_"))
-        {
-            cmd.env(k, v);
-        }
-    }
+    filter_env(&mut cmd);
     cmd.current_dir(app_dir()?).env("NO_COLOR", "1");
     Ok(cmd)
+}
+
+/// Base command for ACP terminal tools, with the same environment allowlist as AGY.
+pub(super) fn terminal_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    filter_env(&mut cmd);
+    cmd
 }
 fn configure(cmd: &mut Command, auto_approve: bool) {
     cmd.args(["acp", "--agent", "dropy-chat", "--sandbox"]);
@@ -310,11 +322,17 @@ pub struct Job {
     write_deadline: Option<std::time::Instant>,
     protocol: Protocol,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
+    pub title: String,
+    pub detail: String,
+}
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Conversation(String),
     Delta(String),
     Tool,
+    Permission(PermissionRequest),
     Done,
     Cancelled,
     Failed(String),
@@ -404,10 +422,14 @@ impl Job {
         let write_rem = self
             .write_deadline
             .map(|d| d.saturating_duration_since(now));
-        match (self.protocol.timeout(), write_rem) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let terminal_poll = self
+            .protocol
+            .has_active_terminals()
+            .then_some(Duration::from_millis(25));
+        [self.protocol.timeout(), write_rem, terminal_poll]
+            .into_iter()
+            .flatten()
+            .min()
     }
     pub fn send(&mut self, prompt: &str) -> Result<()> {
         self.protocol.submit(prompt, None, &mut self.unsent)?;
@@ -417,6 +439,13 @@ impl Job {
         self.protocol
             .submit(prompt, Some(image), &mut self.unsent)?;
         self.flush()
+    }
+    pub fn respond_permission(&mut self, allow: bool) -> Result<bool> {
+        if !self.protocol.respond_permission(allow, &mut self.unsent)? {
+            return Ok(false);
+        }
+        self.flush()?;
+        Ok(true)
     }
     fn flush(&mut self) -> Result<()> {
         while self.pending() {
@@ -502,6 +531,9 @@ impl Job {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
+        }
+        if let Err(e) = self.protocol.poll_terminals(&mut self.unsent) {
+            events.push(Event::End(format!("{e:#}")));
         }
         if let Err(e) = self.flush() {
             events.push(Event::End(format!("{e:#}")));
@@ -652,6 +684,51 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn scripted_peer_receives_permission_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("decision");
+    let mut cmd = Command::new("sh");
+    cmd.current_dir(dir.path()).args(["-ec", r#"
+        read -r init
+        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+        read -r new
+        echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+        read -r model
+        echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+        read -r prompt
+        echo '{"jsonrpc":"2.0","id":"9","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"name":"run_command","rawInput":{"CommandLine":"df -h"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}'
+        read -r decision
+        echo "$decision" >decision
+        echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+    "#]);
+    let mut job = Job::launch(cmd).unwrap();
+    job.protocol = Protocol::start("model", None, dir.path().into(), &mut job.unsent).unwrap();
+    job.send("synthetic").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut events = Vec::new();
+    while !events.iter().any(|e| matches!(e, Event::Permission(_))) {
+        assert!(std::time::Instant::now() < deadline);
+        events.extend(job.read());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Permission(PermissionRequest { title, detail })
+            if title == "Run command" && detail == "df -h"
+    )));
+    assert!(job.respond_permission(true).unwrap());
+    while !events.iter().any(|e| matches!(e, Event::Done)) {
+        assert!(std::time::Instant::now() < deadline);
+        events.extend(job.read());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let decision: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+    assert_eq!(decision["id"], "9");
+    assert_eq!(decision["result"]["outcome"]["optionId"], "allow");
 }
 
 #[test]

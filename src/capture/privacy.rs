@@ -98,14 +98,16 @@ fn focused_monitor() -> Option<HyprMonitor> {
 
 pub(super) fn window_label(win: &ActiveWindow) -> Option<String> {
     let class = win.class.trim();
+    // Strip reverse-DNS prefixes (e.g., com.t3tools.T3Code -> T3Code) for compact chips.
+    let short_class = class.rsplit('.').next().unwrap_or(class);
     let title = win.title.trim();
-    if class.is_empty() && title.is_empty() {
+    if short_class.is_empty() && title.is_empty() {
         return None;
     }
-    let raw = if !class.is_empty() && !title.is_empty() {
-        format!("{class} — {title}")
-    } else if !class.is_empty() {
-        class.to_owned()
+    let raw = if !short_class.is_empty() && !title.is_empty() {
+        format!("{short_class} — {title}")
+    } else if !short_class.is_empty() {
+        short_class.to_owned()
     } else {
         title.to_owned()
     };

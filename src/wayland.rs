@@ -1,5 +1,6 @@
 mod dispatch;
 mod input;
+mod runtime;
 mod view;
 use view::View;
 
@@ -267,125 +268,17 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             st.app.discovery = None;
             st.app.ui.refreshing = false;
         }
-        if view.is_none() || st.app.ui.closing() {
-            st.app.paste = None;
-        } else if let Some(outcome) = PasteJob::finish(&mut st.app.paste, &st.app.ui.draft) {
-            match outcome {
-                PasteOutcome::Text(text) => st.app.ui.insert(now, &text),
-                PasteOutcome::Oversize => st.app.ui.notify("Paste exceeds 8192-byte limit"),
-                PasteOutcome::Empty => st.app.ui.notify("Clipboard has no text"),
-                PasteOutcome::Failed => st.app.ui.notify("Paste failed"),
-                PasteOutcome::Changed => st.app.ui.notify("Draft changed; paste discarded"),
-            }
-            st.app.dirty = true;
-        }
-        let action = CopyJob::finish(&mut st.app.copy);
-        st.finish_copy(action, now);
-        st.app.opener.reap();
-        if let Some(copied_at) = st.app.copied_at
-            && now.saturating_duration_since(copied_at) >= Duration::from_millis(1500)
-        {
-            st.app.copied_at = None;
-            st.app.ui.copied_block = None;
-            st.app.dirty = true;
-        }
-        if view.is_some()
-            && !st.app.ui.closing()
-            && !st.app.ui.picker.open
-            && st.app.ui.draft.range().is_empty()
-            && now.saturating_duration_since(st.caret_timer) >= Duration::from_millis(530)
-        {
-            st.caret_timer = now;
-            st.app.ui.caret_on = !st.app.ui.caret_on;
-            st.app.dirty = true;
-        }
-        // While text is streaming, never outpace the compositor.
-        st.app.check_job();
-        st.app.check_models();
-        // Warm once per conversation. An idle failure is retried only on
-        // submission, never in an unattended restart loop.
-        if view.is_some()
-            && st.app.stopping.is_none()
-            && !st.app.warmed
-            && !st.app.ui.closing()
-            && !st.app.ui.picker.open
-        {
-            st.app.warmed = true;
-            if st.app.ensure_session().is_err() {
-                crate::log::line("agy: session warmup failed");
-            }
-        }
-        if let Some((key, when)) = st.repeat
-            && now >= when
-        {
-            st.press(key);
-            st.repeat = st.period.map(|delay| (key, now + delay));
-        }
-        if let Some(View {
-            surface,
-            buffers,
-            pixels,
-            ..
-        }) = &mut view
-            && st.configured
-            && st.app.dirty
-            && !st.frame
-            && let Some(i) = buffers
-                .iter()
-                .position(|(_, busy)| !busy.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            st.app.flush_stream();
-            let b = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
-            let copy_rect = st.layout.last_damage.union(st.buffer_damage[i]);
-            st.buffer_damage[i] = st.layout.last_damage;
-            crate::render::bgra_rect(
-                canvas.data(),
-                &mut pixels[i * BYTES..(i + 1) * BYTES],
-                copy_rect,
-            );
-            if b.w != st.bounds.w || b.h != st.bounds.h {
-                let region = comp.create_region(&q, ());
-                region.add(b.x as i32, TOP as i32, b.w as i32, b.h as i32);
-                surface.set_input_region(Some(&region));
-                region.destroy();
-            }
-            st.bounds = b;
-            buffers[i]
-                .1
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            surface.attach(Some(&buffers[i].0), 0, 0);
-            if !copy_rect.is_empty() {
-                surface.damage_buffer(
-                    copy_rect.x as i32,
-                    copy_rect.y as i32,
-                    copy_rect.w as i32,
-                    copy_rect.h as i32,
-                );
-            }
-            st.frame = st.app.ui.moving(now)
-                || st.layout.animating(now)
-                || st.layout.needs_measure(&st.app.ui)
-                || (st.app.ui.chat.waiting
-                    && !st.app.ui.chat.answer.is_empty()
-                    && st.app.stream_changed);
-            st.app.stream_changed = false;
-            if st.frame {
-                st.frame_gen = st.frame_gen.wrapping_add(1);
-                surface.frame(&q, st.frame_gen);
-            }
-            surface.commit();
-            if focus.is_none()
-                && !st.app.ui.closing()
-                && let Some(manager) = &grab_manager
-            {
-                st.focus_gen = st.focus_gen.wrapping_add(1);
-                let g = manager.create_grab(&q, st.focus_gen);
-                g.add_surface(surface);
-                g.commit();
-                focus = Some(g);
-            }
-            st.app.dirty = false;
-        }
+        st.tick_background(view.is_some(), now);
+        st.render_frame(
+            &mut view,
+            &mut canvas,
+            &mut face,
+            &comp,
+            &q,
+            &grab_manager,
+            &mut focus,
+            now,
+        );
         queue.flush()?;
         let Some(guard) = queue.prepare_read() else {
             continue;
@@ -428,79 +321,11 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 nfds += 1;
             }
         }
-        // A hidden output may stop issuing frame callbacks while closing.
-        let timeout = if view.is_some() && st.app.ui.closing() {
-            Some(Duration::from_millis(25))
-        } else {
-            st.repeat
-                .map(|(_, at)| at.saturating_duration_since(Instant::now()))
-        };
         let waiting_empty = view.is_some()
             && st.app.ui.chat.waiting
             && st.app.ui.chat.answer.is_empty()
             && st.app.ui.expanded();
-        let thinking = waiting_empty && st.app.ui.style.speed > 0. && !st.frame;
-        let now_poll = Instant::now();
-        let caret_due = if view.is_some()
-            && !st.app.ui.closing()
-            && !st.app.ui.picker.open
-            && st.app.ui.draft.range().is_empty()
-        {
-            Some(
-                Duration::from_millis(530)
-                    .saturating_sub(now_poll.saturating_duration_since(st.caret_timer)),
-            )
-        } else {
-            None
-        };
-        let timeout = if thinking {
-            Some(
-                timeout
-                    .unwrap_or(Duration::MAX)
-                    .min(Duration::from_millis(60)),
-            )
-        } else if waiting_empty && !st.frame {
-            Some(timeout.unwrap_or(Duration::MAX).min(Duration::from_secs(1)))
-        } else if st.app.discovery.is_some() {
-            // Wake on timeout only as a fallback for the 20s lookup deadline.
-            Some(
-                timeout
-                    .unwrap_or(Duration::MAX)
-                    .min(Duration::from_millis(250)),
-            )
-        } else {
-            timeout
-        };
-        let background_due = ipc_server
-            .pending()
-            .then_some(Duration::from_millis(10))
-            .or_else(|| {
-                st.app
-                    .opener
-                    .has_active()
-                    .then_some(Duration::from_millis(250))
-            });
-        let copied_due = st.app.copied_at.map(|at| {
-            Duration::from_millis(1500).saturating_sub(now_poll.saturating_duration_since(at))
-        });
-        let timeout = [
-            st.app
-                .ui
-                .notice
-                .map(|(_, until)| until.saturating_duration_since(now_poll)),
-            timeout,
-            copied_due,
-            background_due,
-            st.app.job.as_ref().and_then(crate::agy::Job::timeout),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        let timeout = match (timeout, caret_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-        .and_then(|duration| Timespec::try_from(duration).ok());
+        let timeout = st.poll_timeout(view.is_some(), ipc_server.pending(), waiting_empty);
         match poll(&mut fds[..nfds], timeout.as_ref()) {
             Err(rustix::io::Errno::INTR) => continue,
             Ok(0) => {
@@ -514,46 +339,9 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         }
         let wayland_ready = !fds[0].revents().is_empty();
         if !fds[1].revents().is_empty() || ipc_server.pending() {
-            ipc_server.poll_commands(|incoming| match incoming {
-                ipc::Command::Quit => {
-                    st.done = true;
-                    ipc::Reply::Ok
-                }
-                ipc::Command::Status => ipc::Reply::Running {
-                    visible: view.is_some() && !st.app.ui.closing(),
-                    waiting: st.app.ui.chat.waiting,
-                    model: st.app.ui.picker.active.id.clone(),
-                    auto_approve: st.app.ui.auto_approve,
-                },
-                ipc::Command::Toggle
-                | ipc::Command::ToggleWithScreen
-                | ipc::Command::ToggleRegion => {
-                    if capture.is_some() || st.pending_capture.is_some() {
-                        if incoming == ipc::Command::Toggle {
-                            st.dismiss(Instant::now());
-                            return ipc::Reply::Ok;
-                        }
-                        return ipc::Reply::Busy;
-                    }
-                    if st.app.ui.closing() || incoming != ipc::Command::Toggle {
-                        let (cfg, reason) = crate::config::Config::load_with_reason();
-                        let config_ok = cfg.is_some();
-                        st.app.reload_config_with_reason(cfg, reason);
-                        st.app.ui.style = Style::load();
-                        st.pending_capture = capture_request(incoming, &st.app.config, config_ok);
-                        if st.pending_capture.is_none() {
-                            if st.app.job.is_none() {
-                                st.app.warmed = false;
-                            }
-                            st.app.ui.reopen(Instant::now());
-                        }
-                    } else {
-                        st.dismiss(Instant::now());
-                    }
-                    st.app.dirty = true;
-                    ipc::Reply::Ok
-                }
-            });
+            let view_present = view.is_some();
+            let capturing = capture.is_some();
+            ipc_server.poll_commands(|incoming| st.handle_ipc(incoming, view_present, capturing));
         }
         if view.is_none()
             && capture.is_none()
