@@ -1,30 +1,86 @@
 // A single AGY stream carries every turn until Handy closes, the user
-// changes model, or the process stops. Never resume an unrelated global chat.
+// changes model/approval mode, or the process stops. Never resume an unrelated global chat.
 use anyhow::{Context, Result, bail};
-use rustix::fs::{MemfdFlags, OFlags, fcntl_setfl, memfd_create};
+use rustix::{
+    fs::{OFlags, fcntl_setfl},
+    process::{Pid, Signal, kill_process_group},
+};
 use serde_json::{Value, json};
 use std::{
-    fs::File,
-    io::{self, Read, Seek, Write},
-    path::Path,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    io::{self, Read, Write},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
+    time::Duration,
 };
+
+const MAX_STDERR_BYTES: usize = 4096;
+const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+const ALLOWED_ENV_EXACT: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PATH",
+    "LANG",
+    "TERM",
+    "COLORTERM",
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "TMPDIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn app_dir(home: &Path) -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("HANDY_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(override_dir);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir.join(".agents/agents/handy-chat.md").is_file()
+    {
+        return dir.to_path_buf();
+    }
+    let default = home.join("personal_apps/handy");
+    if default.is_dir() {
+        return default;
+    }
+    home.to_path_buf()
+}
 
 pub fn command() -> Result<Command> {
     let home = std::env::var_os("HOME").context("Missing HOME")?;
-    let mut cmd = Command::new(Path::new(&home).join(".local/bin/agy"));
-    cmd.current_dir(Path::new(&home).join("personal_apps/handy"))
-        .env("NO_COLOR", "1");
+    let home_path = Path::new(&home);
+    let mut cmd = Command::new(home_path.join(".local/bin/agy"));
+    cmd.env_clear();
+    for (k, v) in std::env::vars_os() {
+        if let Some(name) = k.to_str()
+            && (ALLOWED_ENV_EXACT.contains(&name)
+                || name.starts_with("XDG_")
+                || name.starts_with("LC_"))
+        {
+            cmd.env(k, v);
+        }
+    }
+    cmd.current_dir(app_dir(home_path)).env("NO_COLOR", "1");
     Ok(cmd)
 }
-fn configure(cmd: &mut Command, model: &str, conversation: Option<&str>) {
+fn configure(cmd: &mut Command, model: &str, conversation: Option<&str>, auto_approve: bool) {
     // The variant already includes its effort. AGY rejects an extra --effort.
+    cmd.args(["--agent", "handy-chat", "--model", model]);
+    if auto_approve {
+        cmd.arg("--dangerously-skip-permissions");
+    }
     cmd.args([
-        "--agent",
-        "handy-chat",
-        "--model",
-        model,
-        "--dangerously-skip-permissions",
         "--input-format",
         "stream-json",
         "--output-format",
@@ -41,7 +97,8 @@ pub struct Job {
     child: Child,
     pub output: ChildStdout,
     pub input: ChildStdin,
-    err: File,
+    pub err: Option<ChildStderr>,
+    stderr: Vec<u8>,
     partial: Vec<u8>,
     unsent: Vec<u8>,
 }
@@ -94,32 +151,66 @@ fn parse(line: &[u8], events: &mut Vec<Event>) {
     }
 }
 impl Job {
-    pub fn start(model: &str, conversation: Option<&str>) -> Result<Self> {
+    pub fn start(model: &str, conversation: Option<&str>, auto_approve: bool) -> Result<Self> {
+        if !crate::models::validate_id(model) {
+            bail!("Invalid model identifier");
+        }
         let mut cmd = command()?;
-        configure(&mut cmd, model, conversation);
+        configure(&mut cmd, model, conversation, auto_approve);
         Self::launch(cmd)
     }
     fn launch(mut cmd: Command) -> Result<Self> {
-        let err = File::from(memfd_create("handy-stderr", MemfdFlags::CLOEXEC)?);
         let mut child = cmd
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(err.try_clone()?)
+            .stderr(Stdio::piped())
             .spawn()
             .context("Could not launch AGY")?;
-        let input = child.stdin.take().unwrap();
-        let output = child.stdout.take().unwrap();
+        let input = child.stdin.take().context("Missing AGY stdin")?;
+        let output = child.stdout.take().context("Missing AGY stdout")?;
+        let err = child.stderr.take();
         let session = Self {
             child,
             input,
             output,
             err,
+            stderr: Vec::new(),
             partial: Vec::new(),
             unsent: Vec::new(),
         };
         fcntl_setfl(&session.output, OFlags::NONBLOCK)?;
         fcntl_setfl(&session.input, OFlags::NONBLOCK)?;
+        if let Some(ref e) = session.err {
+            fcntl_setfl(e, OFlags::NONBLOCK)?;
+        }
         Ok(session)
+    }
+    pub fn drain_stderr(&mut self) {
+        let Some(reader) = self.err.as_mut() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        for _ in 0..8 {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    self.err = None;
+                    break;
+                }
+                Ok(n) => {
+                    self.stderr.extend_from_slice(&buf[..n]);
+                    if self.stderr.len() > MAX_STDERR_BYTES {
+                        let drop_n = self.stderr.len() - MAX_STDERR_BYTES;
+                        self.stderr.drain(..drop_n);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    self.err = None;
+                    break;
+                }
+            }
+        }
     }
     pub fn pending(&self) -> bool {
         !self.unsent.is_empty()
@@ -146,6 +237,7 @@ impl Job {
         Ok(())
     }
     pub fn read(&mut self) -> Result<Vec<Event>> {
+        self.drain_stderr();
         let mut events = Vec::new();
         let mut buf = [0; 16384];
         // Bound work per dispatch so a burst of tool output cannot starve Wayland.
@@ -155,10 +247,8 @@ impl Job {
                     if !self.partial.is_empty() {
                         parse(&self.partial, &mut events);
                     }
-                    self.err.rewind()?;
-                    let mut bytes = Vec::new();
-                    (&mut self.err).take(4096).read_to_end(&mut bytes)?;
-                    let reason = String::from_utf8_lossy(&bytes).trim().to_owned();
+                    self.drain_stderr();
+                    let reason = String::from_utf8_lossy(&self.stderr).trim().to_owned();
                     events.push(Event::End(if reason.is_empty() {
                         "AGY closed before replying.".into()
                     } else {
@@ -168,10 +258,10 @@ impl Job {
                 }
                 Ok(n) => {
                     for part in buf[..n].split_inclusive(|c| *c == b'\n') {
-                        self.partial.extend_from_slice(part);
-                        if self.partial.len() > 4 * 1024 * 1024 {
+                        if self.partial.len().saturating_add(part.len()) > MAX_EVENT_BYTES {
                             bail!("Oversized AGY event")
                         }
+                        self.partial.extend_from_slice(part);
                         if part.ends_with(b"\n") {
                             parse(&self.partial, &mut events);
                             self.partial.clear();
@@ -189,6 +279,16 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
+            if let Some(pid) = Pid::from_raw(self.child.id() as i32) {
+                let _ = kill_process_group(pid, Signal::TERM);
+                for _ in 0..10 {
+                    if !matches!(self.child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -200,14 +300,45 @@ mod tests {
     #[test]
     fn arguments() {
         let mut cmd = Command::new("agy");
-        configure(&mut cmd, "gemini-helium-low", Some("handy-session"));
+        configure(&mut cmd, "gemini-helium-low", Some("handy-session"), false);
         let args: Vec<_> = cmd.get_args().map(|v| v.to_str().unwrap()).collect();
         assert!(
             args.windows(2)
                 .any(|w| w == ["--conversation", "handy-session"])
         );
         assert!(args.windows(2).any(|w| w == ["--agent", "handy-chat"]));
+        assert!(!args.contains(&"--dangerously-skip-permissions"));
         assert!(!args.contains(&"--effort") && !args.contains(&"-p"));
+
+        let mut auto = Command::new("agy");
+        configure(&mut auto, "gemini-helium-low", None, true);
+        let auto_args: Vec<_> = auto.get_args().map(|v| v.to_str().unwrap()).collect();
+        assert!(auto_args.contains(&"--dangerously-skip-permissions"));
+    }
+    #[test]
+    fn rejects_invalid_model_before_spawn() {
+        assert!(Job::start("--dangerously-skip-permissions", None, false).is_err());
+        assert!(Job::start("", None, false).is_err());
+    }
+    #[test]
+    fn bounds_stderr_tail() {
+        let mut mock = Command::new("/usr/bin/sh");
+        mock.args(["-c", "printf '%0.sX' $(seq 1 6000) >&2"]);
+        let mut job = Job::launch(mock).unwrap();
+        let mut events = vec![];
+        for _ in 0..100 {
+            events.extend(job.read().unwrap());
+            if events.iter().any(|e| matches!(e, Event::End(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(job.stderr.len() <= MAX_STDERR_BYTES);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::End(s) if s.len() <= MAX_STDERR_BYTES))
+        );
     }
     #[test]
     fn events() {

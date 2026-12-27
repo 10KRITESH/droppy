@@ -30,7 +30,7 @@ The app starts AGY on first launch and sends submitted prompts through stdin. On
 
 Handy calls ~/.local/bin/agy in ~/personal_apps/handy. Gemini Helium (Low) is the initial preset. Its effort is already in the variant. Handy does not pass --effort or modify global AGY settings.
 
-**Auto-approve remains enabled.** The --dangerously-skip-permissions option lets AGY use tools, run commands and modify files without further approval. The prompt asks it to confirm sensitive actions. This is guidance, not a permissions boundary. Retrying can repeat actions.
+**Safe mode is enabled by default.** Click the **Safe mode** / **Auto-approve** badge in the header to toggle `--dangerously-skip-permissions` for the current session (restarts the AGY client while keeping Handy's conversation ID). When auto-approve is on, AGY can use tools, run commands and modify files without further approval. The prompt asks it to confirm sensitive actions, which is guidance rather than a permissions boundary. Retrying can repeat actions.
 
 ## Build and verification
 

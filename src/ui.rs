@@ -4,8 +4,35 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const WIDTH: u32 = 608;
 pub const HEIGHT: u32 = 402;
 pub const TOP: f32 = 13.;
-
 pub const ROW: f32 = 23.;
+pub const MAX_ANSWER_CHARS: usize = 32768;
+
+pub fn sanitize_text(message: &str, max_chars: usize) -> String {
+    message
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+pub fn parse_hex_color(raw: &str, default: u32) -> [u8; 3] {
+    let hex = raw.trim().trim_start_matches('#');
+    let num = if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(hex, 16).unwrap_or(default)
+    } else if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut expanded = 0u32;
+        for b in hex.bytes() {
+            let v = (b as char).to_digit(16).unwrap_or(0);
+            expanded = (expanded << 8) | (v << 4) | v;
+        }
+        expanded
+    } else if hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(&hex[..6], 16).unwrap_or(default)
+    } else {
+        default
+    };
+    [(num >> 16) as u8, (num >> 8) as u8, num as u8]
+}
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Hit {
@@ -13,6 +40,7 @@ pub enum Hit {
     None,
     Expand,
     Close,
+    AutoApprove,
     Draft,
     Send,
     Details,
@@ -30,6 +58,8 @@ pub struct Bounds {
     pub h: f32,
     pub field_h: f32,
     pub menu: bool,
+    pub family_count: usize,
+    pub level_count: usize,
     pub details: Option<(f32, f32)>,
 }
 impl Bounds {
@@ -42,6 +72,8 @@ impl Bounds {
             h,
             field_h: 44.,
             menu: false,
+            family_count: 0,
+            level_count: 0,
             details: None,
         }
     }
@@ -57,6 +89,9 @@ impl Bounds {
             if (right - 67.).abs() <= 17. {
                 return Hit::Expand;
             }
+            if self.h > 95. && (92. ..210.).contains(&right) {
+                return Hit::AutoApprove;
+            }
         }
         if y <= TOP + 54. && (x - self.x < 50. || (self.h > 95. && x - self.x < 288.)) {
             return Hit::Model;
@@ -68,11 +103,13 @@ impl Bounds {
             }
             if row >= 0. && row < crate::models::VISIBLE as f32 * 36. {
                 let index = (row / 36.) as usize;
-                return if x - self.x < 325. {
-                    Hit::Family(index)
-                } else {
-                    Hit::Level(index)
-                };
+                if x - self.x < 325. {
+                    if index < self.family_count {
+                        return Hit::Family(index);
+                    }
+                } else if index < self.level_count {
+                    return Hit::Level(index);
+                }
             }
             return Hit::Transcript;
         }
@@ -117,11 +154,10 @@ impl Style {
         let theme = &settings["theme"];
         let motion = &theme["motion"];
         let color = |key: &str, default: u32| {
-            let num = palette[key]
-                .as_str()
-                .and_then(|hex| u32::from_str_radix(hex.trim_start_matches('#'), 16).ok())
-                .unwrap_or(default);
-            [(num >> 16) as u8, (num >> 8) as u8, num as u8]
+            palette[key].as_str().map_or_else(
+                || parse_hex_color("", default),
+                |hex| parse_hex_color(hex, default),
+            )
         };
         Self {
             surface: color("background", 0x0a0c0f),
@@ -238,6 +274,7 @@ pub struct Chat {
 }
 pub struct Ui {
     pub picker: crate::models::Picker,
+    pub auto_approve: bool,
     pub tool: bool,
     pub carried: bool,
     pub started: Option<Instant>,
@@ -262,6 +299,7 @@ impl Ui {
             chat: Chat::default(),
             history: Vec::new(),
             picker: Default::default(),
+            auto_approve: false,
             tool: false,
             carried: false,
             started: None,
@@ -274,6 +312,21 @@ impl Ui {
             hover: Hit::None,
             pressed: Hit::None,
         }
+    }
+    pub fn reset_chat(&mut self, style: Style) {
+        self.style = style;
+        self.picker.open = false;
+        self.chat = Chat::default();
+        self.history.clear();
+        self.draft = Draft::default();
+        self.tool = false;
+        self.carried = false;
+        self.started = None;
+        self.details = false;
+        self.revision = 0;
+        self.turn = 0;
+        self.hover = Hit::None;
+        self.pressed = Hit::None;
     }
     pub fn reopen(&mut self, now: Instant) {
         self.hover = Hit::None;
@@ -326,11 +379,7 @@ impl Ui {
         self.started = None;
         self.chat.error = error;
         self.chat.scroll = 0;
-        self.chat.answer = message
-            .chars()
-            .filter(|c| *c == '\n' || !c.is_control())
-            .take(32768)
-            .collect();
+        self.chat.answer = sanitize_text(&message, MAX_ANSWER_CHARS);
     }
     pub fn retry(&self) -> bool {
         self.chat.error && self.draft.text.is_empty()
@@ -376,10 +425,29 @@ mod tests {
     #[test]
     fn hit_test() {
         for e in [0., 1.] {
-            let b = Bounds::new(1., e);
+            let mut b = Bounds::new(1., e);
             assert_eq!(b.hit(b.x + b.w - 29., TOP + 30.), Hit::Close);
             assert_eq!(b.hit(b.x + b.w - 67., TOP + 30.), Hit::Expand);
             assert_eq!(b.hit(0., TOP + 20.), Hit::None);
+            if e == 1. {
+                assert_eq!(b.hit(b.x + b.w - 150., TOP + 30.), Hit::AutoApprove);
+                b.menu = true;
+                b.h = 300.;
+                b.family_count = 1;
+                b.level_count = 2;
+                assert_eq!(b.hit(b.x + 100., TOP + 100.), Hit::Family(0));
+                assert_eq!(b.hit(b.x + 100., TOP + 140.), Hit::Transcript);
+                assert_eq!(b.hit(b.x + 400., TOP + 140.), Hit::Level(1));
+                assert_eq!(b.hit(b.x + 400., TOP + 180.), Hit::Transcript);
+            }
         }
+    }
+    #[test]
+    fn hex_colors_and_sanitize() {
+        assert_eq!(parse_hex_color("#fff", 0), [255, 255, 255]);
+        assert_eq!(parse_hex_color("#123456", 0), [0x12, 0x34, 0x56]);
+        assert_eq!(parse_hex_color("#12345680", 0), [0x12, 0x34, 0x56]);
+        assert_eq!(parse_hex_color("#12", 0xabcdef), [0xab, 0xcd, 0xef]);
+        assert_eq!(sanitize_text("a\tb\nc\x07d", 10), "a\tb\ncd");
     }
 }

@@ -1,16 +1,36 @@
-// Render model prose without the Markdown syntax or hidden file:// targets.
+// Render model prose without Markdown syntax, raw HTML tags, or file:// targets.
 // Prompt text, literal code and error details remain untouched.
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+fn keep_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
 pub fn plain(text: &str) -> String {
     let mut out = String::new();
     let mut list = Vec::new();
+    let mut link: Option<(String, usize)> = None;
     for event in Parser::new(text) {
         match event {
-            Event::Text(s) | Event::Code(s) | Event::InlineHtml(s) | Event::Html(s) => {
-                out.push_str(&s)
-            }
+            Event::Text(s) | Event::Code(s) => out.push_str(&s),
+            Event::InlineHtml(_) | Event::Html(_) => {}
             Event::SoftBreak => out.push(' '),
             Event::HardBreak | Event::Rule => out.push('\n'),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if keep_url(&dest_url) {
+                    link = Some((dest_url.to_string(), out.len()));
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((url, start)) = link.take() {
+                    let label = out[start..].trim();
+                    if !label.is_empty() && label != url && !label.contains(&url) {
+                        out.push_str(" (");
+                        out.push_str(&url);
+                        out.push(')');
+                    }
+                }
+            }
             Event::Start(Tag::List(n)) => list.push(n),
             Event::Start(Tag::Item) => {
                 if !out.is_empty() && !out.ends_with('\n') {
@@ -25,7 +45,9 @@ pub fn plain(text: &str) -> String {
             }
             Event::End(TagEnd::List(_)) => {
                 list.pop();
-                out.push('\n');
+                if list.is_empty() {
+                    out.push('\n');
+                }
             }
             Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock) => {
                 out.push_str("\n\n")
@@ -41,4 +63,10 @@ fn links_and_code() {
         plain("See **[handy](file:///home/test/handy)** or `a_b`."),
         "See handy or a_b."
     );
+    assert_eq!(
+        plain("Docs: [Example](https://example.com/docs)"),
+        "Docs: Example (https://example.com/docs)"
+    );
+    assert_eq!(plain("Safe <b>text</b> here"), "Safe text here");
+    assert_eq!(plain("- a\n  - b\n- c"), "• a\n• b\n• c");
 }

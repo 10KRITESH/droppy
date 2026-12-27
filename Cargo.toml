@@ -24,4 +24,3 @@ rustix = { version = "1", features = ["fs","event","process"] }
 strip = true
 lto = "thin"
 codegen-units = 1
-panic = "abort"

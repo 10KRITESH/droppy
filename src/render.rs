@@ -21,6 +21,7 @@ fn rect(p: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, fill: &Paint) {
     }
 }
 fn round(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
+    let r = r.min(w / 2.).min(h / 2.).max(0.);
     let mut b = PathBuilder::new();
     let k = r * 0.5522848;
     b.move_to(x + r, y);
@@ -33,7 +34,7 @@ fn round(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
     b.line_to(x, y + r);
     b.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     b.close();
-    b.finish().unwrap()
+    b.finish().expect("valid rounded rect path")
 }
 fn fill(p: &mut Pixmap, path: &Path, brush: &Paint) {
     p.fill_path(path, brush, FillRule::Winding, Transform::identity(), None)
@@ -87,10 +88,12 @@ fn shell(p: &mut Pixmap, b: Bounds, s: &Style, show: f32, expand: f32) {
             let d = (dx * dx + dy * dy).sqrt() - r;
             let cover = (0.5 - d).clamp(0., 1.);
             let shade = (1. - ((dx * dx + sy * sy).sqrt() - r) / 14.).clamp(0., 1.);
-            let opacity = a * (cover + (1. - cover) * 0.39 * shade * shade);
+            let opacity = (a * (cover + (1. - cover) * 0.39 * shade * shade)).clamp(0., 1.);
+            let alpha = (opacity * 255.) as u8;
             let rgb = mix(base, rim, (1.5 + d).clamp(0., 1.));
-            let ch = |k: usize| (rgb[k] as f32 * cover * a) as u8;
-            PremultipliedColorU8::from_rgba(ch(0), ch(1), ch(2), (opacity * 255.) as u8).unwrap()
+            let ch = |k: usize| ((rgb[k] as f32 * cover * a) as u8).min(alpha);
+            PremultipliedColorU8::from_rgba(ch(0), ch(1), ch(2), alpha)
+                .unwrap_or(PremultipliedColorU8::TRANSPARENT)
         };
         row[first + edge..end - edge].fill(pixel(0.));
         for i in 0..edge {
@@ -142,14 +145,18 @@ fn orb(p: &mut Pixmap, x: i32, y: i32, phase: f32, s: &Style, alpha: f32) {
                 alpha * 0.25 * ((1.64 - r) / 0.64).clamp(0., 1.).powi(2),
             );
             let rgb = mix(halo, c, alpha * (0.5 + 17. * (1. - r)).clamp(0., 1.));
-            *pixel = PremultipliedColorU8::from_rgba(rgb[0], rgb[1], rgb[2], 255).unwrap();
+            *pixel = PremultipliedColorU8::from_rgba(rgb[0], rgb[1], rgb[2], 255)
+                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
     }
 }
 
 fn line(p: &mut Pixmap, points: &[(f32, f32)], w: f32, brush: &Paint) {
+    let Some(&(x0, y0)) = points.first() else {
+        return;
+    };
     let mut b = PathBuilder::new();
-    b.move_to(points[0].0, points[0].1);
+    b.move_to(x0, y0);
     for &(x, y) in &points[1..] {
         b.line_to(x, y)
     }
@@ -178,15 +185,27 @@ fn fitted(f: &mut Font, text: &str, size: f32, limit: f32) -> (String, f32) {
     let mut result = String::new();
     let mut width = 0.;
     let scale = size.abs() / f.em;
+    let ell = f.weight('…', size < 0.).advance * scale;
+    let mut truncated = false;
     for c in text.chars() {
         let step = f.weight(c, size < 0.).advance * scale;
         if width + step > limit {
-            result.push('…');
-            width += f.weight('…', size < 0.).advance * scale;
+            truncated = true;
             break;
         }
         result.push(c);
         width += step;
+    }
+    if truncated {
+        while !result.is_empty() && width + ell > limit {
+            if let Some(last) = result.pop() {
+                width -= f.weight(last, size < 0.).advance * scale;
+            }
+        }
+        if ell <= limit {
+            result.push('…');
+            width += ell;
+        }
     }
     (result, width)
 }
@@ -388,18 +407,43 @@ fn header(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32, e: f32) {
                 &paint(s.ink, t * 0.68),
             );
         }
-        let auto = paint([255, 194, 113], t * 0.95);
-        let x = right - 204.;
-        let mut bolt = PathBuilder::new();
-        bolt.move_to(x + 7., cy - 7.);
-        bolt.line_to(x, cy + 1.);
-        bolt.line_to(x + 4., cy + 1.);
-        bolt.line_to(x + 2., cy + 7.);
-        bolt.line_to(x + 10., cy - 2.);
-        bolt.line_to(x + 6., cy - 2.);
-        bolt.close();
-        fill(p, &bolt.finish().unwrap(), &auto);
-        label(p, f, "Auto-approve", x + 15., cy + 4., 12.5, &auto);
+        let badge_x = right - 204.;
+        if ui.hover == Hit::AutoApprove {
+            fill(
+                p,
+                &round(badge_x - 8., cy - 14., 112., 28., 10.),
+                &paint(s.ink, t * 0.085),
+            );
+        }
+        if ui.auto_approve {
+            let auto = paint([255, 194, 113], t * 0.95);
+            let mut bolt = PathBuilder::new();
+            bolt.move_to(badge_x + 7., cy - 7.);
+            bolt.line_to(badge_x, cy + 1.);
+            bolt.line_to(badge_x + 4., cy + 1.);
+            bolt.line_to(badge_x + 2., cy + 7.);
+            bolt.line_to(badge_x + 10., cy - 2.);
+            bolt.line_to(badge_x + 6., cy - 2.);
+            bolt.close();
+            if let Some(path) = bolt.finish() {
+                fill(p, &path, &auto);
+            }
+            label(p, f, "Auto-approve", badge_x + 15., cy + 4., 12.5, &auto);
+        } else {
+            let safe = paint(s.ink, t * 0.70);
+            let mut shield = PathBuilder::new();
+            shield.move_to(badge_x + 5., cy - 6.5);
+            shield.line_to(badge_x + 10., cy - 4.5);
+            shield.line_to(badge_x + 9.5, cy + 1.5);
+            shield.line_to(badge_x + 5., cy + 6.5);
+            shield.line_to(badge_x + 0.5, cy + 1.5);
+            shield.line_to(badge_x, cy - 4.5);
+            shield.close();
+            if let Some(path) = shield.finish() {
+                stroke(p, &path, &safe, 1.3);
+            }
+            label(p, f, "Safe mode", badge_x + 16., cy + 4., 12.5, &safe);
+        }
     }
     for (hit, x) in [(Hit::Expand, right - 65.), (Hit::Close, right - 30.)] {
         let hot = ui.hover == hit;
@@ -411,11 +455,9 @@ fn header(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32, e: f32) {
         } else {
             0.073
         };
-        fill(
-            p,
-            &PathBuilder::from_circle(x, cy, 14.).unwrap(),
-            &paint(s.ink, a * v),
-        );
+        if let Some(circle) = PathBuilder::from_circle(x, cy, 14.) {
+            fill(p, &circle, &paint(s.ink, a * v));
+        }
         let fg = paint(s.ink, a * if hot { 1. } else { 0.78 });
         if hit == Hit::Close {
             for sign in [-1., 1.] {
@@ -449,11 +491,13 @@ fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
     } else {
         ui.style.ink
     };
-    fill(
-        p,
-        &PathBuilder::from_circle(x, y, if down { 14. } else { 16. }).unwrap(),
-        &paint(shade, a * if active { 1. } else { 0.12 }),
-    );
+    if let Some(circle) = PathBuilder::from_circle(x, y, if down { 14. } else { 16. }) {
+        fill(
+            p,
+            &circle,
+            &paint(shade, a * if active { 1. } else { 0.12 }),
+        );
+    }
     let ink = paint(
         if active { [255; 3] } else { ui.style.ink },
         a * if active { 1. } else { 0.55 },
@@ -465,7 +509,9 @@ fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
         arrow.move_to(x - 5.8, y - 1.5);
         arrow.cubic_to(x - 4., y - 9., x + 6., y - 7., x + 6., y);
         arrow.cubic_to(x + 6., y + 7., x - 3., y + 8., x - 5., y + 3.);
-        stroke(p, &arrow.finish().unwrap(), &ink, 1.9);
+        if let Some(path) = arrow.finish() {
+            stroke(p, &path, &ink, 1.9);
+        }
         line(
             p,
             &[(x - 6.3, y - 6.), (x - 6., y - 1.), (x - 1.5, y - 2.)],
@@ -486,7 +532,8 @@ fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
 fn wrap(f: &mut Font, text: &str, width: f32) -> (Vec<String>, f32) {
     let mut rows = Vec::new();
     let mut longest = 0_f32;
-    for para in text.trim().split('\n') {
+    let text = text.trim_matches('\n');
+    for para in text.split('\n') {
         let mut row = String::new();
         let mut used = 0.;
         for word in para.split_inclusive(' ') {
@@ -495,21 +542,40 @@ fn wrap(f: &mut Font, text: &str, width: f32) -> (Vec<String>, f32) {
                 .map(|c| f.get(c).advance * 15. / f.em)
                 .sum::<f32>();
             if used + size > width && !row.is_empty() {
-                rows.push(std::mem::take(&mut row));
+                let trimmed = row.trim_end_matches(' ');
+                let row_w = trimmed
+                    .chars()
+                    .map(|c| f.get(c).advance * 15. / f.em)
+                    .sum::<f32>();
+                longest = longest.max(row_w);
+                rows.push(trimmed.to_owned());
+                row.clear();
                 used = 0.;
             }
             for ch in word.chars() {
                 let w = f.get(ch).advance * 15. / f.em;
                 if used + w > width && !row.is_empty() {
-                    rows.push(std::mem::take(&mut row));
+                    let trimmed = row.trim_end_matches(' ');
+                    let row_w = trimmed
+                        .chars()
+                        .map(|c| f.get(c).advance * 15. / f.em)
+                        .sum::<f32>();
+                    longest = longest.max(row_w);
+                    rows.push(trimmed.to_owned());
+                    row.clear();
                     used = 0.;
                 }
                 used += w;
-                longest = longest.max(used);
                 row.push(ch);
             }
         }
-        rows.push(row);
+        let trimmed = row.trim_end_matches(' ');
+        let row_w = trimmed
+            .chars()
+            .map(|c| f.get(c).advance * 15. / f.em)
+            .sum::<f32>();
+        longest = longest.max(row_w);
+        rows.push(trimmed.to_owned());
     }
     (rows, longest.ceil())
 }
@@ -537,7 +603,7 @@ fn explanation(text: &str) -> &'static str {
     if msg.contains("stopped by you") {
         "Request stopped"
     } else if msg.contains("model selection") || msg.contains("unsupported model") {
-        "Helium Low is unavailable"
+        "Selected model is unavailable"
     } else if msg.contains("quota") || msg.contains("rate limit") {
         "AGY’s usage limit was reached"
     } else if msg.contains("login") || msg.contains("unauthenticated") {
@@ -687,7 +753,8 @@ impl Layout {
             };
             let ink = paint(tone, a);
             let start = ((top - y) / 21.).floor().max(0.) as usize;
-            for (i, row) in block.rows.iter().enumerate().skip(start).take(12) {
+            let visible_rows = ((view / 21.).ceil() as usize).saturating_add(2);
+            for (i, row) in block.rows.iter().enumerate().skip(start).take(visible_rows) {
                 let base = y + 16. + if question { 6. } else { 0. } + i as f32 * 21.;
                 if base < top + 12. || base > top + view - 3. {
                     continue;
@@ -704,19 +771,20 @@ impl Layout {
                         &paint(s.ink, a * 0.56),
                     );
                     for i in 0..3 {
-                        fill(
-                            p,
-                            &PathBuilder::from_circle(
-                                x + block.width + 10. + i as f32 * 6.,
-                                base - 4.,
-                                1.7,
+                        if let Some(dot) = PathBuilder::from_circle(
+                            x + block.width + 10. + i as f32 * 6.,
+                            base - 4.,
+                            1.7,
+                        ) {
+                            fill(
+                                p,
+                                &dot,
+                                &paint(
+                                    s.blue,
+                                    a * (0.60 + 0.39 * (self.phase - i as f32 * 1.2).cos()),
+                                ),
                             )
-                            .unwrap(),
-                            &paint(
-                                s.blue,
-                                a * (0.60 + 0.39 * (self.phase - i as f32 * 1.2).cos()),
-                            ),
-                        )
+                        }
                     }
                 }
                 if block.kind == Kind::Error {
@@ -793,7 +861,13 @@ impl Layout {
         } else {
             (b.x + 57., TOP + 30., b.w - 148., 0.)
         };
-        let (_, cx, caret) = *self.stops.iter().find(|s| s.0 == d.cursor).unwrap();
+        let (_, cx, caret) = self
+            .stops
+            .iter()
+            .copied()
+            .find(|s| s.0 == d.cursor)
+            .or_else(|| self.stops.last().copied())
+            .unwrap_or((0, 0., 0.));
         let dx = x - (cx - limit).max(0.);
         let dy = y - (caret - lines * ROW).max(0.);
         for s in &mut self.stops {
@@ -894,6 +968,19 @@ impl Layout {
         }
         b.h += ((resize.at(now) * 232. + b.field_h - 44.).min(232.) * show * e).round();
         b.menu = ui.picker.open;
+        if b.menu {
+            b.family_count = ui
+                .picker
+                .groups
+                .len()
+                .saturating_sub(ui.picker.first)
+                .min(crate::models::VISIBLE);
+            b.level_count = ui
+                .picker
+                .groups
+                .get(ui.picker.family)
+                .map_or(0, |g| g.len().min(crate::models::VISIBLE));
+        }
         let overflow = (self.total - view).max(0.);
         self.min_scroll = -(self.latest.min(overflow) / 21.).ceil() as isize;
         self.max_scroll = ((overflow - self.latest).max(0.) / 21.).ceil() as isize;
@@ -974,5 +1061,23 @@ mod tests {
         assert!(tall.h > b.h && tall.h + TOP < HEIGHT as f32);
         assert!(layout.max_scroll > 0 && layout.min_scroll < 0);
         assert_eq!(ui.history.len(), 1);
+    }
+    #[test]
+    fn wrap_preserves_indent_and_explanation_is_generic() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let (rows, _) = wrap(&mut f, "    indented\nline", 456.);
+        assert_eq!(rows[0], "    indented");
+        assert_eq!(rows[1], "line");
+        let (_, w) = fitted(&mut f, "A very long model name indeed", -15.5, 90.);
+        assert!(w <= 90.01);
+        assert_eq!(
+            explanation("unsupported model"),
+            "Selected model is unavailable"
+        );
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut style = Style::load();
+        style.contrast = true;
+        shell(&mut p, Bounds::new(1., 1.), &style, 1., 1.);
     }
 }

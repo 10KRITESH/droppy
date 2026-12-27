@@ -1,15 +1,23 @@
 use anyhow::{Result, bail};
-use rustix::fs::{MemfdFlags, memfd_create};
+use rustix::{
+    fs::{OFlags, fcntl_setfl},
+    process::{Pid, Signal, kill_process_group},
+};
 use serde_json::json;
 use std::{
     fs,
-    io::{Read, Seek},
+    io::{self, Read},
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::PathBuf,
-    process::{Child, Stdio},
+    process::{Child, ChildStderr, ChildStdout, Stdio},
     time::{Duration, Instant},
 };
 
 pub const VISIBLE: usize = 6;
+const MAX_ID_LEN: usize = 128;
+const MAX_CATALOG_BYTES: usize = 256 * 1024;
+const MAX_ERR_BYTES: usize = 4096;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Choice {
     pub id: String,
@@ -30,30 +38,78 @@ impl Choice {
         self.family.strip_prefix("Gemini ").unwrap_or(&self.family)
     }
 }
+
+pub fn validate_id(id: &str) -> bool {
+    if id.is_empty()
+        || id.len() > MAX_ID_LEN
+        || id.starts_with('-')
+        || id.starts_with('/')
+        || id.ends_with('/')
+        || id.contains("..")
+        || id.contains("//")
+    {
+        return false;
+    }
+    id.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._- /()".contains(c))
+        && !id.chars().any(|c| c.is_control())
+}
+
+fn validate_catalog_id(id: &str) -> bool {
+    id.contains('-') && !id.contains([' ', '(', ')']) && validate_id(id)
+}
+
 fn location() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state/handy/model.json"))
 }
 fn saved() -> Option<Choice> {
     let val: serde_json::Value = serde_json::from_slice(&fs::read(location()?).ok()?).ok()?;
+    let id = val["id"].as_str()?;
+    let family = val["family"].as_str()?;
+    let effort = val["effort"].as_str()?;
+    if !validate_id(id) || family.trim().is_empty() || family.len() > 128 || effort.len() > 64 {
+        return None;
+    }
+    if id.chars().any(char::is_control)
+        || family.chars().any(char::is_control)
+        || effort.chars().any(char::is_control)
+    {
+        return None;
+    }
     Some(Choice {
-        id: val["id"].as_str()?.into(),
-        family: val["family"].as_str()?.into(),
-        effort: val["effort"].as_str()?.into(),
+        id: id.into(),
+        family: family.into(),
+        effort: effort.into(),
     })
 }
 fn save(choice: &Choice) {
+    if !validate_id(&choice.id) {
+        return;
+    }
     if let Some(path) = location()
         && let Some(parent) = path.parent()
         && fs::create_dir_all(parent).is_ok()
     {
-        let tmp = path.with_extension("tmp");
-        if fs::write(
-            &tmp,
-            json!({"id":choice.id,"family":choice.family,"effort":choice.effort}).to_string(),
-        )
-        .is_ok()
-        {
-            let _ = fs::rename(tmp, path);
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let payload =
+            json!({"id":choice.id,"family":choice.family,"effort":choice.effort}).to_string();
+        let opened = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(&tmp);
+        if let Ok(mut f) = opened {
+            use std::io::Write;
+            if f.write_all(payload.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                drop(f);
+                if fs::rename(&tmp, path).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            } else {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -63,16 +119,16 @@ pub fn parse(text: &str) -> Catalog {
     let mut groups: Catalog = vec![];
     let levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
     for line in text.lines() {
-        let mut fields = line
-            .trim()
-            .trim_start_matches(['*', '•', '-', '>', ' '])
-            .split_whitespace();
+        let mut trimmed = line.trim();
+        for prefix in ["* ", "• ", "- ", "> "] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                trimmed = rest.trim_start();
+                break;
+            }
+        }
+        let mut fields = trimmed.split_whitespace();
         let Some(id) = fields.next() else { continue };
-        if !id.contains('-')
-            || !id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
-        {
+        if !validate_catalog_id(id) {
             continue;
         }
         let display = fields.collect::<Vec<_>>().join(" ");
@@ -92,8 +148,11 @@ pub fn parse(text: &str) -> Catalog {
             let mut family = paren.map_or(label, |(base, _)| base).to_owned();
             for sep in ["-", " "] {
                 let ending = format!("{sep}{level}");
-                if family.to_lowercase().ends_with(&ending) {
-                    family.truncate(family.len() - ending.len())
+                if family.len() >= ending.len()
+                    && family.is_char_boundary(family.len() - ending.len())
+                    && family[family.len() - ending.len()..].eq_ignore_ascii_case(&ending)
+                {
+                    family.truncate(family.len() - ending.len());
                 }
             }
             let mut name = level;
@@ -129,38 +188,89 @@ pub fn parse(text: &str) -> Catalog {
 }
 pub struct Discovery {
     child: Child,
-    out: fs::File,
+    out: Option<ChildStdout>,
+    err: Option<ChildStderr>,
+    data: Vec<u8>,
+    stderr: Vec<u8>,
     start: Instant,
+}
+fn drain_bounded(pipe: &mut Option<impl Read>, buf: &mut Vec<u8>, limit: usize, keep_tail: bool) {
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
+    let mut chunk = [0u8; 4096];
+    for _ in 0..8 {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                *pipe = None;
+                break;
+            }
+            Ok(n) => {
+                if keep_tail {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > limit {
+                        let drop_n = buf.len() - limit;
+                        buf.drain(..drop_n);
+                    }
+                } else if buf.len() < limit {
+                    let take = (limit - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                *pipe = None;
+                break;
+            }
+        }
+    }
 }
 impl Discovery {
     pub fn start() -> Result<Self> {
-        let out = fs::File::from(memfd_create("handy-models", MemfdFlags::CLOEXEC)?);
-        let child = crate::agy::command()?
+        let mut child = crate::agy::command()?
             .arg("models")
+            .process_group(0)
             .stdin(Stdio::null())
-            .stdout(out.try_clone()?)
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()?;
+        let out = child.stdout.take();
+        let err = child.stderr.take();
+        if let Some(ref o) = out {
+            let _ = fcntl_setfl(o, OFlags::NONBLOCK);
+        }
+        if let Some(ref e) = err {
+            let _ = fcntl_setfl(e, OFlags::NONBLOCK);
+        }
         Ok(Self {
             child,
             out,
+            err,
+            data: Vec::new(),
+            stderr: Vec::new(),
             start: Instant::now(),
         })
     }
     pub fn check(&mut self) -> Result<Option<Catalog>> {
+        drain_bounded(&mut self.out, &mut self.data, MAX_CATALOG_BYTES, false);
+        drain_bounded(&mut self.err, &mut self.stderr, MAX_ERR_BYTES, true);
         if self.start.elapsed() > Duration::from_secs(20) {
             bail!("Model lookup timed out")
         }
         let Some(status) = self.child.try_wait()? else {
             return Ok(None);
         };
+        drain_bounded(&mut self.out, &mut self.data, MAX_CATALOG_BYTES, false);
+        drain_bounded(&mut self.err, &mut self.stderr, MAX_ERR_BYTES, true);
         if !status.success() {
-            bail!("Model lookup failed")
+            let msg = String::from_utf8_lossy(&self.stderr).trim().to_owned();
+            if msg.is_empty() {
+                bail!("Model lookup failed");
+            }
+            bail!("Model lookup failed: {msg}");
         }
-        self.out.rewind()?;
-        let mut data = String::new();
-        (&mut self.out).take(256 * 1024).read_to_string(&mut data)?;
-        let catalog = parse(&data);
+        let text = String::from_utf8_lossy(&self.data);
+        let catalog = parse(&text);
         if catalog.is_empty() {
             bail!("No available models")
         }
@@ -170,6 +280,16 @@ impl Discovery {
 impl Drop for Discovery {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
+            if let Some(pid) = Pid::from_raw(self.child.id() as i32) {
+                let _ = kill_process_group(pid, Signal::TERM);
+                for _ in 0..10 {
+                    if !matches!(self.child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = kill_process_group(pid, Signal::KILL);
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -224,10 +344,11 @@ impl Picker {
             return;
         }
         if self.right {
-            self.level = self
-                .level
-                .saturating_add_signed(delta)
-                .min(self.groups[self.family].len() - 1)
+            if let Some(group) = self.groups.get(self.family)
+                && !group.is_empty()
+            {
+                self.level = self.level.saturating_add_signed(delta).min(group.len() - 1);
+            }
         } else {
             self.select(
                 self.family
@@ -267,5 +388,28 @@ mod tests {
             }
         );
         assert_eq!(c[1][0].effort, "");
+    }
+    #[test]
+    fn rejects_invalid_ids_and_safe_step() {
+        assert!(!validate_id(""));
+        assert!(!validate_id("--dangerously-skip-permissions"));
+        assert!(!validate_id("-flag"));
+        assert!(!validate_id("../escape"));
+        assert!(!validate_id("/leading-slash"));
+        assert!(!validate_id("trailing-slash/"));
+        assert!(!validate_id("double//slash"));
+        assert!(validate_id("gemini-helium-low"));
+        assert!(validate_id("Gemini Helium (Low)"));
+        assert!(validate_id("google/gemini-2.5-flash"));
+        let parsed = parse("--evil-flag Evil\n../bad Bad\nok-low Ok (Low)\n");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0][0].id, "ok-low");
+        let mut p = Picker {
+            groups: parsed,
+            family: 99,
+            right: true,
+            ..Default::default()
+        };
+        p.step(1);
     }
 }

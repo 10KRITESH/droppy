@@ -18,6 +18,28 @@ pub struct Context {
 fn excerpt(s: &str, limit: usize) -> &str {
     &s[..s.floor_char_boundary(s.len().min(limit))]
 }
+fn inside_fence(prefix: &str) -> bool {
+    let mut fence: Option<(char, usize)> = None;
+    for line in prefix.lines() {
+        let trimmed = line.trim_start();
+        let ch = trimmed.chars().next();
+        if let Some(c @ ('`' | '~')) = ch {
+            let count = trimmed.chars().take_while(|&x| x == c).count();
+            if count >= 3 {
+                match fence {
+                    None => fence = Some((c, count)),
+                    Some((fc, fn_count))
+                        if fc == c && count >= fn_count && trimmed[count..].trim().is_empty() =>
+                    {
+                        fence = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    fence.is_some()
+}
 impl Context {
     pub fn fresh(&self) -> bool {
         self.pending.is_some()
@@ -50,12 +72,17 @@ impl Context {
         if !self.eligible() {
             return raw;
         }
-        if let Some((answer, _)) = raw.rsplit_once(MARKER) {
+        if let Some((answer, _)) = raw.rsplit_once(MARKER)
+            && !inside_fence(answer)
+        {
             return answer;
         }
-        // Hold a partial tag back across JSON chunk boundaries.
-        for i in (1..MARKER.len()).rev() {
-            if let Some(answer) = raw.strip_suffix(&MARKER[..i]) {
+        // Hold a partial tag back across JSON chunk boundaries without
+        // stripping ordinary trailing newlines (start at "\n<").
+        for i in (2..MARKER.len()).rev() {
+            if let Some(answer) = raw.strip_suffix(&MARKER[..i])
+                && !inside_fence(answer)
+            {
                 return answer;
             }
         }
@@ -64,8 +91,10 @@ impl Context {
     pub fn complete(&mut self, question: &str, raw: &str) -> String {
         let mut answer = raw.trim_end();
         let mut summary = None;
+        let trimmed_tail = answer.strip_suffix('.').unwrap_or(answer).trim_end();
         if self.eligible()
-            && let Some((body, tail)) = answer.rsplit_once(MARKER)
+            && let Some((body, tail)) = trimmed_tail.rsplit_once(MARKER)
+            && !inside_fence(body)
             && let Some(notes) = tail.strip_suffix(END)
             && !body.trim().is_empty()
             && !notes.trim().is_empty()
@@ -126,5 +155,19 @@ mod tests {
         c.complete("large", &"é".repeat(MAX_BYTES));
         assert!(c.fresh());
         assert!(c.prompt("hi").len() < 4000);
+    }
+    #[test]
+    fn preserves_newlines_and_fenced_marker() {
+        let mut c = Context::default();
+        for _ in 1..ASK_AFTER {
+            c.complete("hi", "ok");
+        }
+        assert_eq!(c.visible("line 1\n"), "line 1\n");
+        let fenced = "Example:\n```xml\n<handy-handoff>sample</handy-handoff>\n```";
+        assert_eq!(c.complete("show tag", fenced), fenced);
+        assert!(!c.fresh());
+        let with_dot = "All done.\n<handy-handoff>keep this</handy-handoff>.";
+        assert_eq!(c.complete("finish", with_dot), "All done.");
+        assert!(c.fresh());
     }
 }

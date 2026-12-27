@@ -25,13 +25,16 @@ fn main() -> Result<()> {
 
 fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     let data = font::load()?;
-    let mut face = font::Font::new(&data)?;
+    let bold = font::load_bold_fallback();
+    let fallback = font::load_fallback();
+    let mut face = font::Font::with_fallbacks(&data, bold.as_deref(), fallback.as_deref())?;
     let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
     let mut layout = render::Layout::default();
     let start = Instant::now();
     let mut style = Style::load();
     style.speed = 1.;
     let mut ui = Ui::new(style, start);
+    let out_dir = dir.unwrap_or_else(|| std::path::Path::new("."));
     if let Some(dir) = dir {
         std::fs::create_dir_all(dir)?
     }
@@ -85,16 +88,16 @@ fn preview(dir: Option<&std::path::Path>) -> Result<()> {
             .unwrap()
         }
         if i == 28 {
-            p.save_png("compact.png")?
+            p.save_png(out_dir.join("compact.png"))?
         }
         if i == 53 {
-            p.save_png("models.png")?;
+            p.save_png(out_dir.join("models.png"))?;
         }
         if i == 83 {
-            p.save_png("composer.png")?;
+            p.save_png(out_dir.join("composer.png"))?;
         }
         if i == 129 {
-            p.save_png("expanded.png")?
+            p.save_png(out_dir.join("expanded.png"))?
         }
         if let Some(dir) = dir {
             p.save_png(dir.join(format!("frame{i}.png")))?
@@ -109,7 +112,7 @@ fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     ui.answered("Connection refused by the local service.".into(), true);
     layout = render::Layout::default();
     layout.draw(&mut p, &mut face, &ui, now);
-    p.save_png("retry.png")?;
+    p.save_png(out_dir.join("retry.png"))?;
     Ok(())
 }
 fn benchmark() -> Result<()> {

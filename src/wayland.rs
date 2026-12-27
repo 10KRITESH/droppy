@@ -2,14 +2,15 @@ use crate::{font, render::Layout, ui::*};
 use anyhow::{Context, Result};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{MemfdFlags, ftruncate, inotify, memfd_create},
+    fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, ftruncate, inotify, memfd_create},
+    process::getuid,
 };
 use std::{
     fs::{File, TryLockError},
-    io::Write,
+    io::ErrorKind,
     os::{
         fd::{AsFd, OwnedFd},
-        unix::fs::{FileExt, OpenOptionsExt},
+        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
     time::{Duration, Instant},
@@ -41,24 +42,44 @@ struct Toggle {
 }
 impl Toggle {
     fn open(dir: &Path, quit: bool) -> Result<Option<Self>> {
-        let path = dir.join("handy-preview.lock");
-        let mut file = File::options()
+        let path = dir.join("handy.lock");
+        let file = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
             .open(&path)?;
-        let wake = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
-        inotify::add_watch(&wake, &path, inotify::WatchFlags::MODIFY)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != getuid().as_raw() {
+            anyhow::bail!("Unsafe lockfile ownership or type");
+        }
         match file.try_lock() {
             Ok(()) if quit => Ok(None),
-            Ok(()) => Ok(Some(Self { lock: file, wake })),
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let wake =
+                    inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
+                inotify::add_watch(&wake, &path, inotify::WatchFlags::MODIFY)?;
+                Ok(Some(Self { lock: file, wake }))
+            }
             Err(TryLockError::WouldBlock) => {
-                file.write_all(if quit { b"q" } else { b"1" })?;
+                file.write_all_at(if quit { b"q" } else { b"1" }, 0)?;
                 Ok(None)
             }
             Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+    fn drain_wake(&self) {
+        let mut buf = [0u8; 512];
+        loop {
+            match rustix::io::read(&self.wake, &mut buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => break,
+                Err(_) => break,
+            }
         }
     }
 }
@@ -80,6 +101,8 @@ struct State {
     context: crate::context::Context,
     stream: String,
     stream_changed: bool,
+    stream_dirty: bool,
+    grab_cleared: bool,
     job: Option<crate::agy::Job>,
     conversation: Option<String>,
     devices: Devices,
@@ -105,19 +128,43 @@ pub fn run(quit: bool) -> Result<()> {
     let conn = Connection::connect_to_env().context("Connect to Wayland")?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let q = queue.handle();
-    let comp: wl_compositor::WlCompositor = globals.bind(&q, 4..=4, ())?;
-    let manager: shell::ZwlrLayerShellV1 = globals.bind(&q, 1..=4, ())?;
-    let shm: wl_shm::WlShm = globals.bind(&q, 1..=1, ())?;
-    let _seat: wl_seat::WlSeat = globals.bind(&q, 5..=5, ())?;
+    let comp: wl_compositor::WlCompositor = globals.bind(&q, 4..=6, ())?;
+    let manager: shell::ZwlrLayerShellV1 = globals.bind(&q, 1..=5, ())?;
+    let shm: wl_shm::WlShm = globals.bind(&q, 1..=2, ())?;
+    let _seat: wl_seat::WlSeat = globals.bind(&q, 5..=9, ())?;
     let grab_manager: Option<GrabManager> = globals.bind(&q, 1..=1, ()).ok();
     let mut focus: Option<grab::HyprlandFocusGrabV1> = None;
+
+    let fd = memfd_create(
+        "handy-pixels",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    ftruncate(&fd, (2 * BYTES) as u64)?;
+    fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW)?;
+    // SAFETY: private, sealed, fixed-size memfd, only written here and only after the
+    // compositor releases the corresponding buffer. Cannot be resized during use.
+    let mut pixels = unsafe { memmap2::MmapMut::map_mut(&fd)? };
+    let pool = shm.create_pool(fd.as_fd(), (2 * BYTES) as i32, &q, ());
+    let make_buffers = || -> [wl_buffer::WlBuffer; 2] {
+        std::array::from_fn(|i| {
+            pool.create_buffer(
+                (i * BYTES) as i32,
+                WIDTH as i32,
+                HEIGHT as i32,
+                (WIDTH * 4) as i32,
+                wl_shm::Format::Argb8888,
+                &q,
+                i,
+            )
+        })
+    };
     let create_view = || {
         let surface = comp.create_surface(&q, ());
         let panel = manager.get_layer_surface(
             &surface,
             None,
             shell::Layer::Overlay,
-            "handy-preview".into(),
+            "handy".into(),
             &q,
             (),
         );
@@ -126,32 +173,17 @@ pub fn run(quit: bool) -> Result<()> {
         panel.set_keyboard_interactivity(layer::KeyboardInteractivity::Exclusive);
         panel.set_size(WIDTH, HEIGHT);
         surface.commit();
-        (surface, panel)
+        let buffers = make_buffers();
+        (surface, panel, buffers)
     };
     let mut view = Some(create_view());
     queue.flush()?;
-
-    let fd = memfd_create("handy-pixels", MemfdFlags::CLOEXEC)?;
-    ftruncate(&fd, (2 * BYTES) as u64)?;
-    // SAFETY: private, fixed-size memfd, only written here and only after the
-    // compositor releases the corresponding buffer. Never resize during use.
-    let mut pixels = unsafe { memmap2::MmapMut::map_mut(&fd)? };
-    let pool = shm.create_pool(fd.as_fd(), (2 * BYTES) as i32, &q, ());
-    let buffers: [_; 2] = std::array::from_fn(|i| {
-        pool.create_buffer(
-            (i * BYTES) as i32,
-            WIDTH as i32,
-            HEIGHT as i32,
-            (WIDTH * 4) as i32,
-            wl_shm::Format::Argb8888,
-            &q,
-            i,
-        )
-    });
-    pool.destroy();
     let data = font::load()?;
-    let mut face = font::Font::new(&data)?;
-    let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let bold_data = font::load_bold_fallback();
+    let fallback_data = font::load_fallback();
+    let mut face =
+        font::Font::with_fallbacks(&data, bold_data.as_deref(), fallback_data.as_deref())?;
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).context("Allocate canvas")?;
     let mut st = State::new(Ui::new(Style::load(), Instant::now()));
     st.ui.picker = crate::models::Picker::load();
     st.devices.manager = globals.bind(&q, 1..=1, ()).ok();
@@ -161,14 +193,24 @@ pub fn run(quit: bool) -> Result<()> {
         if st.done {
             break;
         }
+        if st.grab_cleared || st.ui.closing() {
+            if let Some(g) = focus.take() {
+                g.destroy();
+            }
+            st.grab_cleared = false;
+        }
         if st.ui.closed(now)
-            && let Some((surface, panel)) = view.take()
+            && let Some((surface, panel, buffers)) = view.take()
         {
             if let Some(g) = focus.take() {
                 g.destroy();
             }
+            for buf in buffers {
+                buf.destroy();
+            }
             panel.destroy();
             surface.destroy();
+            st.busy = [false; 2];
             st.configured = false;
             st.frame = false;
             st.repeat = None;
@@ -192,12 +234,13 @@ pub fn run(quit: bool) -> Result<()> {
             st.press(key);
             st.repeat = st.period.map(|delay| (key, now + delay));
         }
-        if let Some((surface, _)) = &view
+        if let Some((surface, _, buffers)) = &view
             && st.configured
             && st.dirty
             && !st.frame
             && let Some(i) = st.busy.iter().position(|b| !*b)
         {
+            st.flush_stream();
             let b = st.layout.draw(&mut canvas, &mut face, &st.ui, now);
             crate::bgra(canvas.data(), &mut pixels[i * BYTES..(i + 1) * BYTES]);
             if b.w != st.bounds.w || b.h != st.bounds.h {
@@ -219,6 +262,7 @@ pub fn run(quit: bool) -> Result<()> {
             }
             surface.commit();
             if focus.is_none()
+                && !st.ui.closing()
                 && let Some(manager) = &grab_manager
             {
                 let g = manager.create_grab(&q, ());
@@ -238,6 +282,9 @@ pub fn run(quit: bool) -> Result<()> {
         ];
         if let Some(job) = &st.job {
             fds.push(PollFd::new(&job.output, PollFlags::IN));
+            if let Some(ref err) = job.err {
+                fds.push(PollFd::new(err, PollFlags::IN));
+            }
             if job.pending() {
                 fds.push(PollFd::new(&job.input, PollFlags::OUT));
             }
@@ -264,7 +311,7 @@ pub fn run(quit: bool) -> Result<()> {
         } else {
             timeout
         }
-        .map(|duration| Timespec::try_from(duration).unwrap());
+        .and_then(|duration| Timespec::try_from(duration).ok());
         match poll(&mut fds, timeout.as_ref()) {
             Err(rustix::io::Errno::INTR) => continue,
             Ok(0) if thinking => st.dirty = true,
@@ -273,37 +320,54 @@ pub fn run(quit: bool) -> Result<()> {
             }
         }
         if !fds[1].revents().is_empty() {
-            rustix::io::read(&toggle.wake, &mut [0u8; 128])?;
-            let mut signal = [0];
-            toggle.lock.read_exact_at(&mut signal, 0)?;
-            if signal[0] == b'q' {
-                st.done = true;
-            } else if st.ui.closing() {
-                if view.is_none() {
-                    st.ui.style = Style::load();
-                    if st.job.is_none() {
-                        st.warmed = false;
-                    }
-                    st.configured = false;
-                    view = Some(create_view());
+            toggle.drain_wake();
+            let mut signal = [0u8];
+            match toggle.lock.read_exact_at(&mut signal, 0) {
+                Ok(()) if signal[0] == b'q' => {
+                    st.done = true;
                 }
-                st.ui.reopen(Instant::now());
-            } else {
-                st.ui.close(Instant::now());
+                Ok(()) => {
+                    let _ = toggle.lock.set_len(0);
+                    if st.ui.closing() {
+                        if view.is_none() {
+                            st.ui.style = Style::load();
+                            if st.job.is_none() {
+                                st.warmed = false;
+                            }
+                            st.configured = false;
+                            st.busy = [false; 2];
+                            view = Some(create_view());
+                        }
+                        st.ui.reopen(Instant::now());
+                    } else {
+                        st.ui.close(Instant::now());
+                    }
+                    st.dirty = true;
+                }
+                Err(e) if e.kind() == ErrorKind::UnexpectedEof => {}
+                Err(e) => return Err(e.into()),
             }
-            st.dirty = true;
         }
         if !fds[0].revents().is_empty() {
-            guard.read()?;
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(ref e))
+                    if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     if let Some(g) = focus {
         g.destroy();
     }
-    if let Some((surface, panel)) = view {
+    if let Some((surface, panel, buffers)) = view {
+        for buf in buffers {
+            buf.destroy();
+        }
         panel.destroy();
         surface.destroy();
     }
+    pool.destroy();
     queue.flush()?;
     Ok(())
 }
@@ -317,6 +381,8 @@ impl State {
             context: Default::default(),
             stream: String::new(),
             stream_changed: false,
+            stream_dirty: false,
+            grab_cleared: false,
             conversation: None,
             devices: Devices::default(),
             ui,
@@ -335,11 +401,22 @@ impl State {
         }
     }
 
+    fn flush_stream(&mut self) {
+        if !self.stream_dirty || !self.ui.chat.waiting {
+            return;
+        }
+        self.stream_dirty = false;
+        let visible = self.context.visible(&self.stream);
+        self.ui.chat.answer = sanitize_text(visible, MAX_ANSWER_CHARS);
+        self.ui.revision += 1;
+    }
+
     fn ensure_session(&mut self) -> Result<()> {
         if self.job.is_none() {
             self.job = Some(crate::agy::Job::start(
                 &self.ui.picker.active.id,
                 self.conversation.as_deref(),
+                self.ui.auto_approve,
             )?);
         }
         Ok(())
@@ -349,13 +426,13 @@ impl State {
             return;
         }
         self.stream.clear();
+        self.stream_dirty = false;
+        self.stream_changed = false;
         self.ui.submitted(now);
         self.dirty = true;
         let result = self.ensure_session().and_then(|()| {
-            self.job
-                .as_mut()
-                .unwrap()
-                .send(&self.context.prompt(&self.ui.chat.question))
+            let job = self.job.as_mut().context("AGY session unavailable")?;
+            job.send(&self.context.prompt(&self.ui.chat.question))
         });
         if let Err(e) = result {
             self.job = None;
@@ -374,12 +451,11 @@ impl State {
                 Event::Delta(text) if self.ui.chat.waiting => {
                     self.stream_changed = true;
                     let remaining = 256_000usize.saturating_sub(self.stream.len());
-                    self.stream
-                        .push_str(&text[..text.floor_char_boundary(remaining.min(text.len()))]);
-                    let answer = self.context.visible(&self.stream);
-                    self.ui.chat.answer.clear();
-                    self.ui.chat.answer.push_str(answer);
-                    self.ui.revision += 1;
+                    if remaining > 0 {
+                        self.stream
+                            .push_str(&text[..text.floor_char_boundary(remaining.min(text.len()))]);
+                        self.stream_dirty = true;
+                    }
                     self.dirty = true;
                 }
                 Event::Tool if self.ui.chat.waiting => {
@@ -396,6 +472,7 @@ impl State {
                     }
                     let answer = self.context.complete(&self.ui.chat.question, &text);
                     self.stream.clear();
+                    self.stream_dirty = false;
                     self.ui.answered(answer, false);
                     self.ui.carried = self.context.fresh();
                     if self.context.fresh() {
@@ -409,6 +486,7 @@ impl State {
                 }
                 Event::Failed(reason) | Event::End(reason) => {
                     self.job = None;
+                    self.stream_dirty = false;
                     if self.ui.chat.waiting {
                         self.ui.answered(reason, true);
                         self.dirty = true
@@ -480,7 +558,10 @@ impl State {
         let Some(state) = self.keyboard.as_ref() else {
             return;
         };
-        let code = xkb::Keycode::new(key + 8);
+        let Some(raw_code) = key.checked_add(8) else {
+            return;
+        };
+        let code = xkb::Keycode::new(raw_code);
         let sym = state.key_get_one_sym(code).raw();
         let active = |name: &str| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
         let shift = active(xkb::MOD_NAME_SHIFT);
@@ -495,15 +576,15 @@ impl State {
         }
         if active(xkb::MOD_NAME_CTRL) && sym == k::KEY_n {
             let style = Style::load();
-            let picker = std::mem::take(&mut self.ui.picker);
-            self.ui = Ui::new(style, now);
-            self.ui.picker = picker;
-            self.ui.picker.open = false;
+            self.ui.reset_chat(style);
             self.layout = Layout::default();
             self.conversation = None;
             self.context = Default::default();
             self.stream.clear();
+            self.stream_changed = false;
+            self.stream_dirty = false;
             self.job = None;
+            self.discovery = None;
             self.warmed = false;
             self.repeat = None;
             return;
@@ -547,7 +628,12 @@ impl State {
         } else if !active(xkb::MOD_NAME_ALT) && !active(xkb::MOD_NAME_LOGO) {
             match sym {
                 k::KEY_Return | k::KEY_KP_Enter if shift => self.ui.insert(now, "\n"),
-                k::KEY_Return | k::KEY_KP_Enter => self.submit(now),
+                k::KEY_Return | k::KEY_KP_Enter => {
+                    if self.ui.retry() {
+                        self.ui.draft.insert(&self.ui.chat.question);
+                    }
+                    self.submit(now);
+                }
                 k::KEY_Page_Up => self.scroll(-7),
                 k::KEY_Page_Down => self.scroll(7),
                 k::KEY_Left => d.step(false, shift),
@@ -582,6 +668,7 @@ impl State {
                     match hit {
                         Hit::Draft => cursor::Shape::Text,
                         Hit::Model
+                        | Hit::AutoApprove
                         | Hit::Family(_)
                         | Hit::Level(_)
                         | Hit::Refresh
@@ -616,6 +703,13 @@ impl State {
                     Hit::Expand => {
                         self.ui.picker.open = false;
                         self.ui.set_expanded(now, !self.ui.expanded());
+                    }
+                    Hit::AutoApprove => {
+                        self.ui.auto_approve = !self.ui.auto_approve;
+                        if !self.ui.chat.waiting {
+                            self.job = None;
+                            self.warmed = false;
+                        }
                     }
                     Hit::Model => {
                         if self.ui.picker.open {
@@ -718,10 +812,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 if key != 28
                     && key != 96
                     && st.period.is_some()
+                    && let Some(raw_code) = key.checked_add(8)
                     && st
                         .keyboard
                         .as_ref()
-                        .is_some_and(|s| s.get_keymap().key_repeats(xkb::Keycode::new(key + 8)))
+                        .is_some_and(|s| s.get_keymap().key_repeats(xkb::Keycode::new(raw_code)))
                 {
                     st.repeat = Some((key, Instant::now() + st.repeat_delay));
                 }
@@ -917,6 +1012,8 @@ mod tests {
         assert!(st.ui.picker.open);
         st.bounds.menu = true;
         st.bounds.h = 180.;
+        st.bounds.family_count = 2;
+        st.bounds.level_count = 2;
         assert_eq!(st.bounds.hit(st.bounds.x + 400., TOP + 130.), Hit::Level(1));
         st.ui.picker.right = true;
         st.ui.picker.step(1);
@@ -981,8 +1078,32 @@ mod tests {
         assert_eq!(code, *b"q");
         drop(owner);
         assert!(Toggle::open(&dir, false).unwrap().is_some());
-        std::fs::remove_file(dir.join("handy-preview.lock")).unwrap();
+        std::fs::remove_file(dir.join("handy.lock")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+    #[test]
+    fn enter_retries_and_ctrl_n_keeps_visibility() {
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut st = State::new(Ui::new(style, now));
+        st.ui.picker.active.id = "--invalid".into();
+        st.ui.insert(now, "hello");
+        st.ui.submitted(now);
+        st.ui.answered("boom".into(), true);
+        assert!(st.ui.retry());
+        let turn_before = st.ui.turn;
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+        st.keyboard = Some(xkb::State::new(&map));
+        st.press(28);
+        assert_eq!(st.ui.turn, turn_before + 1);
+        assert_eq!(st.ui.chat.question, "hello");
+        assert!(st.ui.draft.text.is_empty());
+        st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
+        st.press(49);
+        assert!(st.ui.chat.question.is_empty());
+        assert_eq!(st.ui.show.at(now), 1.);
     }
 }
 
@@ -996,6 +1117,7 @@ impl Dispatch<grab::HyprlandFocusGrabV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        st.grab_cleared = true;
         st.ui.close(Instant::now());
         st.dirty = true;
     }
