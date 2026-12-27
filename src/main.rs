@@ -182,6 +182,43 @@ fn benchmark() -> Result<()> {
         "200 12-turn transcript scroll frames: median {:?}, p95 {:?}",
         chat_samples[100], chat_samples[190]
     );
+    let mut hover_samples = Vec::new();
+    for h in 0..200 {
+        chat_ui.hover = if h % 2 == 0 { Hit::Close } else { Hit::None };
+        let clock = Instant::now();
+        chat_layout.draw(&mut p, &mut font, &chat_ui, settled);
+        bgra_rect(p.data(), &mut dst, chat_layout.last_damage);
+        std::hint::black_box(&dst);
+        hover_samples.push(clock.elapsed());
+    }
+    hover_samples.sort_unstable();
+    println!(
+        "200 12-turn hover frames (cached transcript): median {:?}, p95 {:?}",
+        hover_samples[100], hover_samples[190]
+    );
+    let mut stream_style = Style::load();
+    stream_style.speed = 0.;
+    let mut stream_ui = Ui::new(stream_style, settled);
+    stream_ui.insert(settled, "Write a long markdown doc");
+    stream_ui.submitted(settled);
+    let chunk = "Here is **formatted** output with `code` and a [doc](https://example.com).\n";
+    let mut stream_layout = render::Layout::default();
+    let mut stream_samples = Vec::new();
+    for s in 0..100 {
+        stream_ui.chat.answer.push_str(chunk);
+        stream_ui.revision += 1;
+        let t = settled + Duration::from_millis(s * 16);
+        let clock = Instant::now();
+        stream_layout.draw(&mut p, &mut font, &stream_ui, t);
+        bgra_rect(p.data(), &mut dst, stream_layout.last_damage);
+        std::hint::black_box(&dst);
+        stream_samples.push(clock.elapsed());
+    }
+    stream_samples.sort_unstable();
+    println!(
+        "100 streaming markdown frames (throttled): median {:?}, p95 {:?}",
+        stream_samples[50], stream_samples[95]
+    );
     Ok(())
 }
 
@@ -194,18 +231,15 @@ fn bgra_rect(src: &[u8], dst: &mut [u8], rect: render::Damage) {
     let x1 = (rect.x + rect.w) as usize * 4;
     for y in rect.y as usize..(rect.y + rect.h) as usize {
         let row = y * stride;
-        let s_row = &src[row + x0..row + x1];
-        let d_row = &mut dst[row + x0..row + x1];
-        for (s, d) in s_row
+        for (s, d) in src[row + x0..row + x1]
             .as_chunks::<4>()
             .0
             .iter()
-            .zip(d_row.as_chunks_mut::<4>().0)
+            .zip(dst[row + x0..row + x1].as_chunks_mut::<4>().0)
         {
             let px = u32::from_ne_bytes(*s);
-            let swapped =
-                (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16);
-            d.copy_from_slice(&swapped.to_ne_bytes());
+            *d = ((px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16))
+                .to_ne_bytes();
         }
     }
 }

@@ -135,8 +135,94 @@ struct OrbKey {
 }
 struct OrbCache {
     key: OrbKey,
-    /// Per pixel: (pre-halo base, inner rgb, halo weight [0..1], inner weight [0..1])
-    samples: Box<[(Rgb, Rgb, f32, f32); 56 * 56]>,
+    /// Per pixel: (pre-halo base, inner rgb, halo weight [0..255], inner weight [0..255])
+    samples: Box<[(Rgb, Rgb, u8, u8); 56 * 56]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TranscriptKey {
+    revision: u64,
+    turn: u64,
+    scroll: isize,
+    bx: u32,
+    bh: u32,
+    field_h: u32,
+    alpha_q: u8,
+    waiting: bool,
+    details: bool,
+    hover_details: bool,
+    waiting_tick: (u64, i32),
+    surface: Rgb,
+    ink: Rgb,
+    blue: Rgb,
+}
+struct TranscriptCache {
+    key: TranscriptKey,
+    rect: Damage,
+    details: Option<(f32, f32)>,
+    pixels: Vec<PremultipliedColorU8>,
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, w: u8) -> u8 {
+    let w = w as u32;
+    ((a as u32 * (255 - w) + b as u32 * w + 127) / 255) as u8
+}
+
+#[inline]
+fn blit_glyph(p: &mut Pixmap, bm: &crate::font::GlyphBitmap, x: i32, y: i32, rgb: Rgb, src_a: u32) {
+    if bm.w == 0 || bm.h == 0 || src_a == 0 {
+        return;
+    }
+    let dst_x0 = x + bm.ox;
+    let dst_y0 = y + bm.oy;
+    let pw = WIDTH as i32;
+    let ph = HEIGHT as i32;
+    let x_start = (-dst_x0).max(0) as usize;
+    let y_start = (-dst_y0).max(0) as usize;
+    let x_end = (pw - dst_x0).clamp(0, bm.w as i32) as usize;
+    let y_end = (ph - dst_y0).clamp(0, bm.h as i32) as usize;
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    let sr = rgb[0] as u32;
+    let sg = rgb[1] as u32;
+    let sb = rgb[2] as u32;
+    let pixels = p.pixels_mut();
+    for sy in y_start..y_end {
+        let m_row = &bm.alpha[sy * bm.w + x_start..sy * bm.w + x_end];
+        let d_off =
+            (dst_y0 + sy as i32) as usize * WIDTH as usize + (dst_x0 + x_start as i32) as usize;
+        let d_row = &mut pixels[d_off..d_off + m_row.len()];
+        for (&mask, dst) in m_row.iter().zip(d_row.iter_mut()) {
+            if mask == 0 {
+                continue;
+            }
+            let cov = (mask as u32 * src_a + 127) / 255;
+            if cov == 0 {
+                continue;
+            }
+            let inv = 255 - cov;
+            let da = dst.alpha() as u32;
+            let out_a = (cov + (da * inv + 127) / 255).min(255);
+            let out_r = ((sr * cov + dst.red() as u32 * inv + 127) / 255).min(out_a);
+            let out_g = ((sg * cov + dst.green() as u32 * inv + 127) / 255).min(out_a);
+            let out_b = ((sb * cov + dst.blue() as u32 * inv + 127) / 255).min(out_a);
+            *dst =
+                PremultipliedColorU8::from_rgba(out_r as u8, out_g as u8, out_b as u8, out_a as u8)
+                    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        }
+    }
+}
+
+#[inline]
+fn paint_color(brush: &Paint) -> (Rgb, u32) {
+    if let Shader::SolidColor(c) = brush.shader {
+        let u = c.to_color_u8();
+        ([u.red(), u.green(), u.blue()], u.alpha() as u32)
+    } else {
+        ([255, 255, 255], 255)
+    }
 }
 
 struct HeaderCache {
@@ -286,7 +372,7 @@ fn orb(
                     + 0.14 * (t - 1.)
             })
         });
-        let mut grid = Box::new([([0; 3], [0; 3], 0.0f32, 0.0f32); 56 * 56]);
+        let mut grid = Box::new([([0; 3], [0; 3], 0u8, 0u8); 56 * 56]);
         for j in -28..28 {
             let v = (j as f32 + 0.5) / 17.;
             for i in -28..28 {
@@ -309,8 +395,12 @@ fn orb(
                 }
                 let light = (1. - ((u + 0.38).powi(2) + (v + 0.57).powi(2)) * 3.1).max(0.);
                 c = mix(c, [230, 252, 255], light * light * 0.84);
-                let halo_w = alpha * 0.25 * ((1.64 - r) / 0.64).clamp(0., 1.).powi(2);
-                let inner_w = alpha * (0.5 + 17. * (1. - r)).clamp(0., 1.);
+                let halo_w = (alpha * 0.25 * ((1.64 - r) / 0.64).clamp(0., 1.).powi(2) * 255.)
+                    .round()
+                    .clamp(0., 255.) as u8;
+                let inner_w = (alpha * (0.5 + 17. * (1. - r)).clamp(0., 1.) * 255.)
+                    .round()
+                    .clamp(0., 255.) as u8;
                 grid[((j + 28) * 56 + i + 28) as usize] = (base, c, halo_w, inner_w);
             }
         }
@@ -327,7 +417,7 @@ fn orb(
         let s_off = (j + 28) as usize * 56;
         for i in -28..28 {
             let (base, c, halo_w, inner_w) = samples[s_off + (i + 28) as usize];
-            if halo_w == 0. && inner_w == 0. {
+            if halo_w == 0 && inner_w == 0 {
                 continue;
             }
             let px = x + i;
@@ -335,10 +425,13 @@ fn orb(
                 continue;
             }
             let pixel = &mut pixels[row_off + px as usize];
-            let back = [pixel.red(), pixel.green(), pixel.blue()];
-            let halo = mix(back, base, halo_w);
-            let rgb = mix(halo, c, inner_w);
-            *pixel = PremultipliedColorU8::from_rgba(rgb[0], rgb[1], rgb[2], 255)
+            let hr = lerp_u8(pixel.red(), base[0], halo_w);
+            let hg = lerp_u8(pixel.green(), base[1], halo_w);
+            let hb = lerp_u8(pixel.blue(), base[2], halo_w);
+            let r = lerp_u8(hr, c[0], inner_w);
+            let g = lerp_u8(hg, c[1], inner_w);
+            let b = lerp_u8(hb, c[2], inner_w);
+            *pixel = PremultipliedColorU8::from_rgba(r, g, b, 255)
                 .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
     }
@@ -359,19 +452,25 @@ fn line(p: &mut Pixmap, points: &[(f32, f32)], w: f32, brush: &Paint) {
 }
 fn label(p: &mut Pixmap, f: &mut Font, text: &str, mut x: f32, y: f32, size: f32, brush: &Paint) {
     // A negative size selects the semibold face for short labels.
+    let (rgb, src_a) = paint_color(brush);
+    if src_a == 0 {
+        return;
+    }
     let scale = size.abs() / f.em;
+    let iy = y.round() as i32;
+    let strong = size < 0.;
     for c in text.chars() {
-        let glyph = f.weight(c, size < 0.);
-        if let Some(ref path) = glyph.path {
-            p.fill_path(
-                path,
-                brush,
-                FillRule::Winding,
-                Transform::from_row(scale, 0., 0., scale, x, y),
-                None,
-            )
+        let mut ix = x.floor() as i32;
+        let mut sub = ((x - ix as f32) * 4.).round() as u8;
+        if sub == 4 {
+            ix += 1;
+            sub = 0;
         }
-        x += scale * glyph.advance
+        let bm = f.bitmap(c, size, sub, strong);
+        if bm.w > 0 {
+            blit_glyph(p, bm, ix, iy, rgb, src_a);
+        }
+        x += scale * bm.advance;
     }
 }
 fn fitted(f: &mut Font, text: &str, size: f32, limit: f32) -> (String, f32) {
@@ -864,6 +963,8 @@ pub struct Layout {
     shell_cache: Option<ShellCache>,
     orb_cache: Option<OrbCache>,
     header_cache: Option<HeaderCache>,
+    transcript_cache: Option<TranscriptCache>,
+    last_stream_format: Option<Instant>,
     history_seqs: Vec<u64>,
     history_blocks: Vec<Block>,
     revision: u64,
@@ -887,6 +988,8 @@ impl Default for Layout {
             shell_cache: None,
             orb_cache: None,
             header_cache: None,
+            transcript_cache: None,
+            last_stream_format: None,
             history_seqs: Vec::new(),
             history_blocks: Vec::new(),
             revision: 0,
@@ -937,12 +1040,24 @@ impl Layout {
         self.total += block.height();
         self.blocks.push(block);
     }
-    fn measure(&mut self, f: &mut Font, ui: &Ui) {
+    fn measure(&mut self, f: &mut Font, ui: &Ui, now: Instant) {
         if self.revision == ui.revision {
             return;
         }
-        self.revision = ui.revision;
         let c = &ui.chat;
+        // Throttle full Markdown re-parsing on large streaming replies (>2 KiB)
+        // to at most ~20 Hz; always format immediately when the turn finishes.
+        if c.waiting
+            && c.answer.len() > 2048
+            && self.history_revision == Some(ui.turn)
+            && self.last_stream_format.is_some_and(|t| {
+                now.saturating_duration_since(t) < std::time::Duration::from_millis(50)
+            })
+        {
+            return;
+        }
+        self.revision = ui.revision;
+        self.last_stream_format = Some(now);
         if self.history_revision != Some(ui.turn) {
             // Reuse already-formatted & wrapped past turns; only wrap newly added turns.
             let mut new_seqs = Vec::with_capacity(ui.history.len());
@@ -1049,7 +1164,7 @@ impl Layout {
             self.push(f, Kind::Answer, &crate::format::plain(&c.answer));
         }
     }
-    fn transcript(&self, p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
+    fn transcript(&mut self, p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
         if self.blocks.is_empty() || a <= 0. {
             return;
         }
@@ -1058,11 +1173,57 @@ impl Layout {
         if view < 19. {
             return;
         }
+        let s = &ui.style;
+        let cache_key = TranscriptKey {
+            revision: self.revision,
+            turn: ui.turn,
+            scroll: ui.chat.scroll,
+            bx: b.x as u32,
+            bh: b.h as u32,
+            field_h: b.field_h as u32,
+            alpha_q: (a * 255.).round() as u8,
+            waiting: ui.chat.waiting,
+            details: ui.details,
+            hover_details: ui.hover == Hit::Details,
+            waiting_tick: if ui.chat.waiting && ui.chat.answer.is_empty() {
+                (self.seconds, (self.phase * 120.).round() as i32)
+            } else {
+                (0, 0)
+            },
+            surface: s.surface,
+            ink: s.ink,
+            blue: s.blue,
+        };
+        let rx0 = (b.x as usize).saturating_add(8).min(WIDTH as usize);
+        let rx1 = ((b.x + b.w) as usize).saturating_sub(8).min(WIDTH as usize);
+        let ry0 = (top as usize).min(HEIGHT as usize);
+        let ry1 = ((top + view) as usize)
+            .saturating_add(2)
+            .min(HEIGHT as usize);
+        let clip_rect = Damage {
+            x: rx0 as u32,
+            y: ry0 as u32,
+            w: rx1.saturating_sub(rx0) as u32,
+            h: ry1.saturating_sub(ry0) as u32,
+        };
+        if let Some(c) = self.transcript_cache.as_ref()
+            && c.key == cache_key
+            && c.rect == clip_rect
+        {
+            b.details = c.details;
+            let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
+            let w = clip_rect.w as usize;
+            let x0 = clip_rect.x as usize;
+            for dy in 0..clip_rect.h as usize {
+                rows[clip_rect.y as usize + dy][x0..x0 + w]
+                    .copy_from_slice(&c.pixels[dy * w..(dy + 1) * w]);
+            }
+            return;
+        }
         let overflow = (self.total - view).max(0.);
         let offset = (self.latest.min(overflow) + ui.chat.scroll as f32 * 21.).clamp(0., overflow);
         let left = b.x + 23.;
         let right = b.x + b.w - 22.;
-        let s = &ui.style;
         for block in self.history_blocks.iter().chain(self.blocks.iter()) {
             let y = top + block.top - offset;
             if y + block.height() < top || y > top + view {
@@ -1161,6 +1322,20 @@ impl Layout {
                 &paint(s.ink, a * 0.29),
             );
         }
+        let rows = p.pixels().as_chunks::<{ WIDTH as usize }>().0;
+        let rw = clip_rect.w as usize;
+        let rh = clip_rect.h as usize;
+        let rx = clip_rect.x as usize;
+        let mut pixels = Vec::with_capacity(rw * rh);
+        for dy in 0..rh {
+            pixels.extend_from_slice(&rows[clip_rect.y as usize + dy][rx..rx + rw]);
+        }
+        self.transcript_cache = Some(TranscriptCache {
+            key: cache_key,
+            rect: clip_rect,
+            details: b.details,
+            pixels,
+        });
     }
     fn prepare(&mut self, f: &mut Font, d: &Draft) -> usize {
         self.stops.clear();
@@ -1219,28 +1394,29 @@ impl Layout {
         if alpha == 0. {
             return;
         }
-        let ink = paint(s.ink, alpha);
+        let ink_a = (alpha * 255.) as u32;
         let selection = paint(s.blue, alpha * 0.28);
         let scale = 16. / f.em;
         for ((i, ch), &(_, px, py)) in d.text.char_indices().zip(&self.stops) {
             if py < y || py > y + lines * ROW || ch == '\n' || px < x {
                 continue;
             }
-            let g = f.get(ch);
-            if px + g.advance * scale > x + limit {
+            let adv = f.advance(ch) * scale;
+            if px + adv > x + limit {
                 continue;
             }
             if d.range().contains(&i) {
-                rect(p, px, py - 10., g.advance * scale, 21., &selection)
+                rect(p, px, py - 10., adv, 21., &selection)
             }
-            if let Some(ref path) = g.path {
-                p.fill_path(
-                    path,
-                    &ink,
-                    FillRule::Winding,
-                    Transform::from_row(scale, 0., 0., scale, px, py + 6.),
-                    None,
-                )
+            let mut ix = px.floor() as i32;
+            let mut sub = ((px - ix as f32) * 4.).round() as u8;
+            if sub == 4 {
+                ix += 1;
+                sub = 0;
+            }
+            let bm = f.bitmap(ch, 16., sub, false);
+            if bm.w > 0 {
+                blit_glyph(p, bm, ix, (py + 6.).round() as i32, s.ink, ink_a);
             }
         }
         if d.text.is_empty() {
@@ -1288,7 +1464,7 @@ impl Layout {
         self.seconds = ui
             .started
             .map_or(0, |start| now.saturating_duration_since(start).as_secs());
-        self.measure(f, ui);
+        self.measure(f, ui, now);
         let rows = self.prepare(f, &ui.draft);
         let capacity = 216. - (rows - 1) as f32 * ROW;
         let view = self.total.min(capacity);
