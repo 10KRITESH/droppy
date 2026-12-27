@@ -1,0 +1,1002 @@
+use crate::{font, render::Layout, ui::*};
+use anyhow::{Context, Result};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{MemfdFlags, ftruncate, inotify, memfd_create},
+};
+use std::{
+    fs::{File, TryLockError},
+    io::Write,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::fs::{FileExt, OpenOptionsExt},
+    },
+    path::Path,
+    time::{Duration, Instant},
+};
+use tiny_skia::Pixmap;
+use wayland_client::{
+    Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry,
+        wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    },
+};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1 as cursor, wp_cursor_shape_manager_v1 as cm,
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as layer,
+};
+use xkbcommon::xkb;
+
+const BYTES: usize = (WIDTH * HEIGHT * 4) as usize;
+
+// One owner per login. A second launch wakes the owner without a daemon,
+// socket server, PID lookup or polling timer. No draft bytes leave memory.
+struct Toggle {
+    lock: File,
+    wake: OwnedFd,
+}
+impl Toggle {
+    fn open(dir: &Path, quit: bool) -> Result<Option<Self>> {
+        let path = dir.join("island-preview.lock");
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?;
+        let wake = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
+        inotify::add_watch(&wake, &path, inotify::WatchFlags::MODIFY)?;
+        match file.try_lock() {
+            Ok(()) if quit => Ok(None),
+            Ok(()) => Ok(Some(Self { lock: file, wake })),
+            Err(TryLockError::WouldBlock) => {
+                file.write_all(if quit { b"q" } else { b"1" })?;
+                Ok(None)
+            }
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+}
+#[derive(Default)]
+struct Devices {
+    manager: Option<cm::WpCursorShapeManagerV1>,
+    cursor: Option<cursor::WpCursorShapeDeviceV1>,
+    serial: Option<u32>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keys: Option<wl_keyboard::WlKeyboard>,
+}
+use crate::focus::{
+    hyprland_focus_grab_manager_v1::HyprlandFocusGrabManagerV1 as GrabManager,
+    hyprland_focus_grab_v1 as grab,
+};
+struct State {
+    discovery: Option<crate::models::Discovery>,
+    warmed: bool,
+    context: crate::context::Context,
+    stream: String,
+    stream_changed: bool,
+    job: Option<crate::agy::Job>,
+    conversation: Option<String>,
+    devices: Devices,
+    ui: Ui,
+    layout: Layout,
+    bounds: Bounds,
+    pointer: (f32, f32),
+    keyboard: Option<xkb::State>,
+    repeat: Option<(u32, Instant)>,
+    repeat_delay: Duration,
+    period: Option<Duration>,
+    busy: [bool; 2],
+    configured: bool,
+    frame: bool,
+    dirty: bool,
+    done: bool,
+}
+pub fn run(quit: bool) -> Result<()> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").context("No desktop runtime directory")?;
+    let Some(toggle) = Toggle::open(Path::new(&dir), quit)? else {
+        return Ok(());
+    };
+    let conn = Connection::connect_to_env().context("Connect to Wayland")?;
+    let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+    let q = queue.handle();
+    let comp: wl_compositor::WlCompositor = globals.bind(&q, 4..=4, ())?;
+    let manager: shell::ZwlrLayerShellV1 = globals.bind(&q, 1..=4, ())?;
+    let shm: wl_shm::WlShm = globals.bind(&q, 1..=1, ())?;
+    let _seat: wl_seat::WlSeat = globals.bind(&q, 5..=5, ())?;
+    let grab_manager: Option<GrabManager> = globals.bind(&q, 1..=1, ()).ok();
+    let mut focus: Option<grab::HyprlandFocusGrabV1> = None;
+    let create_view = || {
+        let surface = comp.create_surface(&q, ());
+        let panel = manager.get_layer_surface(
+            &surface,
+            None,
+            shell::Layer::Overlay,
+            "island-preview".into(),
+            &q,
+            (),
+        );
+        panel.set_anchor(layer::Anchor::Top);
+        panel.set_exclusive_zone(-1);
+        panel.set_keyboard_interactivity(layer::KeyboardInteractivity::Exclusive);
+        panel.set_size(WIDTH, HEIGHT);
+        surface.commit();
+        (surface, panel)
+    };
+    let mut view = Some(create_view());
+    queue.flush()?;
+
+    let fd = memfd_create("island-pixels", MemfdFlags::CLOEXEC)?;
+    ftruncate(&fd, (2 * BYTES) as u64)?;
+    // SAFETY: private, fixed-size memfd, only written here and only after the
+    // compositor releases the corresponding buffer. Never resize during use.
+    let mut pixels = unsafe { memmap2::MmapMut::map_mut(&fd)? };
+    let pool = shm.create_pool(fd.as_fd(), (2 * BYTES) as i32, &q, ());
+    let buffers: [_; 2] = std::array::from_fn(|i| {
+        pool.create_buffer(
+            (i * BYTES) as i32,
+            WIDTH as i32,
+            HEIGHT as i32,
+            (WIDTH * 4) as i32,
+            wl_shm::Format::Argb8888,
+            &q,
+            i,
+        )
+    });
+    pool.destroy();
+    let data = font::load()?;
+    let mut face = font::Font::new(&data)?;
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut st = State::new(Ui::new(Style::load(), Instant::now()));
+    st.ui.picker = crate::models::Picker::load();
+    st.devices.manager = globals.bind(&q, 1..=1, ()).ok();
+    loop {
+        queue.dispatch_pending(&mut st)?;
+        let now = Instant::now();
+        if st.done {
+            break;
+        }
+        if st.ui.closed(now)
+            && let Some((surface, panel)) = view.take()
+        {
+            if let Some(g) = focus.take() {
+                g.destroy();
+            }
+            panel.destroy();
+            surface.destroy();
+            st.configured = false;
+            st.frame = false;
+            st.repeat = None;
+            st.devices.serial = None;
+            st.pointer = (-1., -1.);
+            st.bounds = Bounds::new(0., 0.);
+            st.discovery = None;
+        }
+        // While text is streaming, never outpace the compositor.
+        st.check_job();
+        st.check_models();
+        // Warm once per conversation. An idle failure is retried only on
+        // submission, never in an unattended restart loop.
+        if !st.warmed && !st.ui.closing() && !st.ui.picker.open {
+            st.warmed = true;
+            let _ = st.ensure_session();
+        }
+        if let Some((key, when)) = st.repeat
+            && now >= when
+        {
+            st.press(key);
+            st.repeat = st.period.map(|delay| (key, now + delay));
+        }
+        if let Some((surface, _)) = &view
+            && st.configured
+            && st.dirty
+            && !st.frame
+            && let Some(i) = st.busy.iter().position(|b| !*b)
+        {
+            let b = st.layout.draw(&mut canvas, &mut face, &st.ui, now);
+            crate::bgra(canvas.data(), &mut pixels[i * BYTES..(i + 1) * BYTES]);
+            if b.w != st.bounds.w || b.h != st.bounds.h {
+                let region = comp.create_region(&q, ());
+                region.add(b.x as i32, TOP as i32, b.w as i32, b.h as i32);
+                surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+            st.bounds = b;
+            st.busy[i] = true;
+            surface.attach(Some(&buffers[i]), 0, 0);
+            surface.damage_buffer(0, 0, WIDTH as i32, HEIGHT as i32);
+            st.frame = st.ui.moving(now)
+                || st.layout.animating(now)
+                || (st.ui.chat.waiting && !st.ui.chat.answer.is_empty() && st.stream_changed);
+            st.stream_changed = false;
+            if st.frame {
+                surface.frame(&q, ());
+            }
+            surface.commit();
+            if focus.is_none()
+                && let Some(manager) = &grab_manager
+            {
+                let g = manager.create_grab(&q, ());
+                g.add_surface(surface);
+                g.commit();
+                focus = Some(g);
+            }
+            st.dirty = false;
+        }
+        queue.flush()?;
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let mut fds = vec![
+            PollFd::new(&conn, PollFlags::IN),
+            PollFd::new(&toggle.wake, PollFlags::IN),
+        ];
+        if let Some(job) = &st.job {
+            fds.push(PollFd::new(&job.output, PollFlags::IN));
+            if job.pending() {
+                fds.push(PollFd::new(&job.input, PollFlags::OUT));
+            }
+        }
+        // A hidden output may stop issuing frame callbacks while closing.
+        let timeout = if view.is_some() && st.ui.closing() {
+            Some(Duration::from_millis(25))
+        } else {
+            st.repeat
+                .map(|(_, at)| at.saturating_duration_since(Instant::now()))
+        };
+        let thinking = view.is_some()
+            && st.ui.chat.waiting
+            && st.ui.chat.answer.is_empty()
+            && st.ui.expanded()
+            && st.ui.style.speed > 0.
+            && !st.frame;
+        let timeout = if thinking || st.discovery.is_some() {
+            Some(
+                timeout
+                    .unwrap_or(Duration::MAX)
+                    .min(Duration::from_millis(60)),
+            )
+        } else {
+            timeout
+        }
+        .map(|duration| Timespec::try_from(duration).unwrap());
+        match poll(&mut fds, timeout.as_ref()) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Ok(0) if thinking => st.dirty = true,
+            r => {
+                r?;
+            }
+        }
+        if !fds[1].revents().is_empty() {
+            rustix::io::read(&toggle.wake, &mut [0u8; 128])?;
+            let mut signal = [0];
+            toggle.lock.read_exact_at(&mut signal, 0)?;
+            if signal[0] == b'q' {
+                st.done = true;
+            } else if st.ui.closing() {
+                if view.is_none() {
+                    st.ui.style = Style::load();
+                    if st.job.is_none() {
+                        st.warmed = false;
+                    }
+                    st.configured = false;
+                    view = Some(create_view());
+                }
+                st.ui.reopen(Instant::now());
+            } else {
+                st.ui.close(Instant::now());
+            }
+            st.dirty = true;
+        }
+        if !fds[0].revents().is_empty() {
+            guard.read()?;
+        }
+    }
+    if let Some(g) = focus {
+        g.destroy();
+    }
+    if let Some((surface, panel)) = view {
+        panel.destroy();
+        surface.destroy();
+    }
+    queue.flush()?;
+    Ok(())
+}
+
+impl State {
+    fn new(ui: Ui) -> Self {
+        Self {
+            job: None,
+            discovery: None,
+            warmed: false,
+            context: Default::default(),
+            stream: String::new(),
+            stream_changed: false,
+            conversation: None,
+            devices: Devices::default(),
+            ui,
+            layout: Layout::default(),
+            bounds: Bounds::new(0., 0.),
+            pointer: (-1., -1.),
+            keyboard: None,
+            repeat: None,
+            repeat_delay: Duration::from_millis(400),
+            period: None,
+            busy: [false; 2],
+            configured: false,
+            frame: false,
+            dirty: true,
+            done: false,
+        }
+    }
+
+    fn ensure_session(&mut self) -> Result<()> {
+        if self.job.is_none() {
+            self.job = Some(crate::agy::Job::start(
+                &self.ui.picker.active.id,
+                self.conversation.as_deref(),
+            )?);
+        }
+        Ok(())
+    }
+    fn submit(&mut self, now: Instant) {
+        if self.ui.chat.waiting || self.ui.draft.text.trim().is_empty() || self.ui.closing() {
+            return;
+        }
+        self.stream.clear();
+        self.ui.submitted(now);
+        self.dirty = true;
+        let result = self.ensure_session().and_then(|()| {
+            self.job
+                .as_mut()
+                .unwrap()
+                .send(&self.context.prompt(&self.ui.chat.question))
+        });
+        if let Err(e) = result {
+            self.job = None;
+            self.ui.answered(format!("{e:#}"), true)
+        }
+    }
+    fn check_job(&mut self) {
+        use crate::agy::Event;
+        let Some(job) = self.job.as_mut() else { return };
+        let events = job
+            .read()
+            .unwrap_or_else(|e| vec![Event::End(format!("{e:#}"))]);
+        for ev in events {
+            match ev {
+                Event::Conversation(id) => self.conversation = Some(id),
+                Event::Delta(text) if self.ui.chat.waiting => {
+                    self.stream_changed = true;
+                    let remaining = 256_000usize.saturating_sub(self.stream.len());
+                    self.stream
+                        .push_str(&text[..text.floor_char_boundary(remaining.min(text.len()))]);
+                    let answer = self.context.visible(&self.stream);
+                    self.ui.chat.answer.clear();
+                    self.ui.chat.answer.push_str(answer);
+                    self.ui.revision += 1;
+                    self.dirty = true;
+                }
+                Event::Tool if self.ui.chat.waiting => {
+                    self.ui.tool = true;
+                    self.ui.revision += 1;
+                    self.dirty = true;
+                }
+                Event::Done(mut text) if self.ui.chat.waiting => {
+                    if text.trim().is_empty() {
+                        text = std::mem::take(&mut self.stream)
+                    }
+                    if text.trim().is_empty() {
+                        text = "Completed without a text reply.".into()
+                    }
+                    let answer = self.context.complete(&self.ui.chat.question, &text);
+                    self.stream.clear();
+                    self.ui.answered(answer, false);
+                    self.ui.carried = self.context.fresh();
+                    if self.context.fresh() {
+                        self.conversation = None;
+                        self.job = None;
+                        self.warmed = false;
+                        self.dirty = true;
+                        break;
+                    }
+                    self.dirty = true;
+                }
+                Event::Failed(reason) | Event::End(reason) => {
+                    self.job = None;
+                    if self.ui.chat.waiting {
+                        self.ui.answered(reason, true);
+                        self.dirty = true
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    fn open_picker(&mut self) {
+        if self.ui.chat.waiting {
+            return;
+        }
+        self.ui.set_expanded(Instant::now(), true);
+        self.ui.picker.open = true;
+        self.ui.picker.right = false;
+        self.ui.picker.align();
+        if self.discovery.is_none() && self.ui.picker.groups.is_empty() {
+            self.discover()
+        }
+        self.dirty = true;
+    }
+    fn discover(&mut self) {
+        self.discovery = crate::models::Discovery::start().ok();
+        self.ui.picker.failed = self.discovery.is_none();
+        self.dirty = true;
+    }
+    fn check_models(&mut self) {
+        if let Some(model_job) = &mut self.discovery {
+            match model_job.check() {
+                Ok(None) => return,
+                Ok(Some(groups)) => {
+                    self.ui.picker.groups = groups;
+                    self.ui.picker.align();
+                }
+                Err(_) => self.ui.picker.failed = true,
+            }
+            self.discovery = None;
+            self.dirty = true
+        }
+    }
+    fn choose(&mut self, i: usize) {
+        if self.ui.picker.commit(i) {
+            self.job = None; // next launch resumes this island's conversation ID
+            self.warmed = false;
+        }
+        self.dirty = true;
+    }
+    fn scroll(&mut self, delta: isize) {
+        if self.ui.picker.open {
+            self.ui.picker.right = false;
+            self.ui.picker.step(delta.signum());
+            self.dirty = true;
+            return;
+        }
+        let c = &mut self.ui.chat;
+        let next = c
+            .scroll
+            .saturating_add(delta)
+            .clamp(self.layout.min_scroll, self.layout.max_scroll);
+        if c.scroll != next {
+            c.scroll = next;
+            self.dirty = true
+        }
+    }
+    fn press(&mut self, key: u32) {
+        use xkb::keysyms as k;
+        let Some(state) = self.keyboard.as_ref() else {
+            return;
+        };
+        let code = xkb::Keycode::new(key + 8);
+        let sym = state.key_get_one_sym(code).raw();
+        let active = |name: &str| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
+        let shift = active(xkb::MOD_NAME_SHIFT);
+        let now = Instant::now();
+        self.dirty = true;
+        if self.ui.closing() {
+            return;
+        }
+        if active(xkb::MOD_NAME_CTRL) && sym == k::KEY_q {
+            self.done = true;
+            return;
+        }
+        if active(xkb::MOD_NAME_CTRL) && sym == k::KEY_n {
+            let style = Style::load();
+            let picker = std::mem::take(&mut self.ui.picker);
+            self.ui = Ui::new(style, now);
+            self.ui.picker = picker;
+            self.ui.picker.open = false;
+            self.layout = Layout::default();
+            self.conversation = None;
+            self.context = Default::default();
+            self.stream.clear();
+            self.job = None;
+            self.warmed = false;
+            self.repeat = None;
+            return;
+        }
+        if active(xkb::MOD_NAME_CTRL) && sym == k::KEY_m {
+            if self.ui.picker.open {
+                self.ui.picker.open = false
+            } else {
+                self.open_picker()
+            }
+            return;
+        }
+        if self.ui.picker.open && !active(xkb::MOD_NAME_LOGO) {
+            let p = &mut self.ui.picker;
+            match sym {
+                k::KEY_Escape => p.open = false,
+                k::KEY_Left => p.right = false,
+                k::KEY_Right => p.right = true,
+                k::KEY_Up => p.step(-1),
+                k::KEY_Down => p.step(1),
+                k::KEY_Return | k::KEY_KP_Enter => {
+                    let level = p.level;
+                    self.choose(level);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let d = &mut self.ui.draft;
+        if sym == k::KEY_Escape || (active(xkb::MOD_NAME_LOGO) && sym == k::KEY_i) {
+            if sym == k::KEY_Escape && self.ui.chat.waiting {
+                self.job = None;
+                self.ui.answered("Stopped by you.".into(), true);
+            }
+            self.ui.close(now);
+        } else if active(xkb::MOD_NAME_CTRL) {
+            if sym == k::KEY_a {
+                d.anchor = 0;
+                d.cursor = d.text.len()
+            }
+        } else if !active(xkb::MOD_NAME_ALT) && !active(xkb::MOD_NAME_LOGO) {
+            match sym {
+                k::KEY_Return | k::KEY_KP_Enter if shift => self.ui.insert(now, "\n"),
+                k::KEY_Return | k::KEY_KP_Enter => self.submit(now),
+                k::KEY_Page_Up => self.scroll(-7),
+                k::KEY_Page_Down => self.scroll(7),
+                k::KEY_Left => d.step(false, shift),
+                k::KEY_Right => d.step(true, shift),
+                k::KEY_Up | k::KEY_Down => d.move_to(
+                    self.layout
+                        .vertical(d.cursor, if sym == k::KEY_Up { -1. } else { 1. }),
+                    shift,
+                ),
+                k::KEY_Home => d.move_to(0, shift),
+                k::KEY_End => d.move_to(d.text.len(), shift),
+                k::KEY_BackSpace => d.erase(false),
+                k::KEY_Delete => d.erase(true),
+                _ => {
+                    let text = state.key_get_utf8(code);
+                    if !text.is_empty() && !text.chars().any(char::is_control) {
+                        self.ui.insert(now, &text)
+                    }
+                }
+            }
+        }
+    }
+    fn motion(&mut self, x: f64, y: f64) {
+        self.pointer = (x as f32, y as f32);
+        let hit = self.bounds.hit(x as f32, y as f32);
+        if self.ui.hover != hit {
+            self.ui.hover = hit;
+            self.dirty = true;
+            if let (Some(cursor), Some(serial)) = (&self.devices.cursor, self.devices.serial) {
+                cursor.set_shape(
+                    serial,
+                    match hit {
+                        Hit::Draft => cursor::Shape::Text,
+                        Hit::Model
+                        | Hit::Family(_)
+                        | Hit::Level(_)
+                        | Hit::Refresh
+                        | Hit::Expand
+                        | Hit::Close
+                        | Hit::Send
+                        | Hit::Details => cursor::Shape::Pointer,
+                        Hit::Transcript => cursor::Shape::Default,
+                        Hit::None => cursor::Shape::Default,
+                    },
+                );
+            }
+        }
+        if self.ui.pressed == Hit::Draft {
+            let at = self.layout.nearest(self.pointer.0, self.pointer.1);
+            self.ui.draft.move_to(at, true);
+            self.dirty = true;
+        }
+    }
+    fn click(&mut self, down: bool) {
+        let hit = self.bounds.hit(self.pointer.0, self.pointer.1);
+        if down {
+            self.ui.pressed = hit;
+            if hit == Hit::Draft {
+                let pos = self.layout.nearest(self.pointer.0, self.pointer.1);
+                self.ui.draft.move_to(pos, false)
+            }
+        } else {
+            if hit == self.ui.pressed {
+                let now = Instant::now();
+                match hit {
+                    Hit::Expand => {
+                        self.ui.picker.open = false;
+                        self.ui.set_expanded(now, !self.ui.expanded());
+                    }
+                    Hit::Model => {
+                        if self.ui.picker.open {
+                            self.ui.picker.open = false
+                        } else {
+                            self.open_picker()
+                        }
+                    }
+                    Hit::Refresh => self.discover(),
+                    Hit::Family(row) => {
+                        let p = &mut self.ui.picker;
+                        let index = p.first + row;
+                        if index < p.groups.len() {
+                            p.select(index);
+                            p.right = true;
+                            if p.groups[index].len() == 1 {
+                                self.choose(0)
+                            }
+                        }
+                    }
+                    Hit::Level(i) => self.choose(i),
+                    Hit::Close => self.done = true,
+                    Hit::Details => self.ui.toggle_details(),
+                    Hit::Send if self.ui.chat.waiting => {
+                        self.job = None;
+                        self.ui.answered("Stopped by you.".into(), true);
+                    }
+                    Hit::Send => {
+                        if self.ui.retry() {
+                            self.ui.draft.insert(&self.ui.chat.question);
+                        }
+                        self.submit(now);
+                    }
+                    _ => {}
+                }
+            }
+            self.ui.pressed = Hit::None;
+        }
+        self.dirty = true;
+    }
+}
+
+fn read_keymap(file: File, size: u32) -> Option<xkb::State> {
+    if !(2..16 * 1024 * 1024).contains(&size) {
+        return None;
+    }
+    let mut bytes = vec![0; size as usize - 1];
+    file.read_exact_at(&mut bytes, 0).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_string(
+        &ctx,
+        String::from_utf8(bytes).ok()?,
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )?;
+    Some(xkb::State::new(&map))
+}
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(
+        st: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        ev: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wl_keyboard::Event::*;
+        match ev {
+            Keymap {
+                fd,
+                size,
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+            } => {
+                st.keyboard = read_keymap(File::from(fd), size);
+            }
+            Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(k) = &mut st.keyboard {
+                    k.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                }
+            }
+            RepeatInfo { rate, delay } => {
+                st.period = (rate > 0).then(|| Duration::from_secs_f64(1. / rate.min(100) as f64));
+                st.repeat_delay = Duration::from_millis(delay.max(0) as u64);
+            }
+            Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                st.press(key);
+                if key != 28
+                    && key != 96
+                    && st.period.is_some()
+                    && st
+                        .keyboard
+                        .as_ref()
+                        .is_some_and(|s| s.get_keymap().key_repeats(xkb::Keycode::new(key + 8)))
+                {
+                    st.repeat = Some((key, Instant::now() + st.repeat_delay));
+                }
+            }
+            Key { key, .. } if st.repeat.is_some_and(|v| v.0 == key) => st.repeat = None,
+            Leave { .. } => st.repeat = None,
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(
+        st: &mut Self,
+        _: &wl_pointer::WlPointer,
+        ev: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wl_pointer::Event::*;
+        match ev {
+            Enter {
+                serial,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                st.devices.serial = Some(serial);
+                st.motion(surface_x, surface_y)
+            }
+            Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => st.motion(surface_x, surface_y),
+            Leave { .. } => {
+                st.devices.serial = None;
+                st.ui.pressed = Hit::None;
+                st.motion(-1., -1.)
+            }
+            Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } if value != 0. => st.scroll(if value > 0. { 2 } else { -2 }),
+            Button {
+                button: 0x110,
+                state: WEnum::Value(state),
+                ..
+            } => st.click(state == wl_pointer::ButtonState::Pressed),
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        st: &mut Self,
+        seat: &wl_seat::WlSeat,
+        ev: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        q: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(c),
+        } = ev
+        {
+            let d = &mut st.devices;
+            if c.contains(wl_seat::Capability::Keyboard) {
+                d.keys.get_or_insert_with(|| seat.get_keyboard(q, ()));
+            } else if let Some(keys) = d.keys.take() {
+                keys.release();
+                st.repeat = None;
+                st.keyboard = None;
+            }
+            if c.contains(wl_seat::Capability::Pointer) {
+                if d.pointer.is_none() {
+                    let pointer = seat.get_pointer(q, ());
+                    d.cursor = d.manager.as_ref().map(|m| m.get_pointer(&pointer, q, ()));
+                    d.pointer = Some(pointer);
+                }
+            } else if let Some(pointer) = d.pointer.take() {
+                if let Some(cursor) = d.cursor.take() {
+                    cursor.destroy()
+                }
+                pointer.release();
+                d.serial = None;
+            }
+        }
+    }
+}
+impl Dispatch<layer::ZwlrLayerSurfaceV1, ()> for State {
+    fn event(
+        st: &mut Self,
+        p: &layer::ZwlrLayerSurfaceV1,
+        ev: layer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match ev {
+            layer::Event::Configure { serial, .. } => {
+                p.ack_configure(serial);
+                st.configured = true;
+                st.dirty = true;
+            }
+            layer::Event::Closed => st.done = true,
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_buffer::WlBuffer, usize> for State {
+    fn event(
+        st: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        _: wl_buffer::Event,
+        i: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        st.busy[*i] = false;
+    }
+}
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(
+        st: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        st.frame = false;
+        st.dirty = true;
+    }
+}
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+delegate_noop!(State: ignore cm::WpCursorShapeManagerV1);
+delegate_noop!(State: ignore cursor::WpCursorShapeDeviceV1);
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(State: ignore wl_region::WlRegion);
+delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore shell::ZwlrLayerShellV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keyboard_and_escape() {
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut st = State::new(Ui::new(style, Instant::now()));
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+        st.keyboard = Some(xkb::State::new(&map));
+        st.press(30);
+        st.keyboard.as_mut().unwrap().update_mask(1, 0, 0, 0, 0, 0);
+        st.press(28);
+        st.keyboard.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+        st.press(48);
+        assert_eq!(st.ui.draft.text, "a\nb");
+        assert!(st.ui.expanded());
+        st.press(14);
+        assert_eq!(st.ui.draft.text, "a\n");
+        st.press(1);
+        assert!(st.ui.closed(Instant::now()));
+    }
+    #[test]
+    fn model_menu_navigation_preserves_draft() {
+        let mut style = Style::load();
+        style.speed = 0.;
+        let now = Instant::now();
+        let mut st = State::new(Ui::new(style, now));
+        st.ui.insert(now, "draft");
+        st.ui.picker.groups =
+            crate::models::parse("a-low A (Low)\na-high A (High)\nb-medium B (Medium)");
+        st.bounds = Bounds::new(1., 1.);
+        st.motion((st.bounds.x + 86.) as f64, (TOP + 30.) as f64);
+        st.click(true);
+        st.click(false);
+        assert!(st.ui.picker.open);
+        st.bounds.menu = true;
+        st.bounds.h = 180.;
+        assert_eq!(st.bounds.hit(st.bounds.x + 400., TOP + 130.), Hit::Level(1));
+        st.ui.picker.right = true;
+        st.ui.picker.step(1);
+        assert_eq!(st.ui.picker.level, 1);
+        assert_eq!(st.ui.draft.text, "draft");
+    }
+    #[test]
+    fn click_controls() {
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut st = State::new(Ui::new(style, Instant::now()));
+        st.bounds = Bounds::new(1., 0.);
+        for offset in [67., 29.] {
+            st.motion(
+                (st.bounds.x + st.bounds.w - offset) as f64,
+                (TOP + 30.) as f64,
+            );
+            st.click(true);
+            st.click(false);
+        }
+        assert!(st.ui.expanded());
+        assert!(st.done);
+    }
+    #[test]
+    fn dismiss_keeps_chat_and_manual_reset_forgets_it() {
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut st = State::new(Ui::new(style, now));
+        st.conversation = Some("only-this-chat".into());
+        st.ui.insert(now, "question");
+        st.ui.submitted(now);
+        st.ui.close(now);
+        assert!(st.ui.closed(now));
+        assert!(!st.done);
+        st.ui.answered("answer received while hidden".into(), false);
+        st.ui.reopen(now);
+        assert!(!st.ui.closing());
+        assert_eq!(st.conversation.as_deref(), Some("only-this-chat"));
+        assert!(st.ui.chat.answer.contains("while hidden"));
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+        let mut kb = xkb::State::new(&map);
+        kb.update_mask(4, 0, 0, 0, 0, 0);
+        st.keyboard = Some(kb);
+        st.press(49);
+        assert!(st.conversation.is_none() && st.ui.chat.answer.is_empty());
+        assert!(!st.done);
+        st.press(16);
+        assert!(st.done);
+    }
+    #[test]
+    fn toggle_wakes_owner() {
+        let dir = std::env::temp_dir().join(format!("island-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let owner = Toggle::open(&dir, false).unwrap().unwrap();
+        assert!(Toggle::open(&dir, false).unwrap().is_none());
+        assert!(rustix::io::read(&owner.wake, &mut [0u8; 128]).unwrap() > 0);
+        assert!(Toggle::open(&dir, true).unwrap().is_none());
+        let mut code = [0];
+        owner.lock.read_exact_at(&mut code, 0).unwrap();
+        assert_eq!(code, *b"q");
+        drop(owner);
+        assert!(Toggle::open(&dir, false).unwrap().is_some());
+        std::fs::remove_file(dir.join("island-preview.lock")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
+
+delegate_noop!(State:ignore GrabManager);
+impl Dispatch<grab::HyprlandFocusGrabV1, ()> for State {
+    fn event(
+        st: &mut Self,
+        _: &grab::HyprlandFocusGrabV1,
+        _: grab::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        st.ui.close(Instant::now());
+        st.dirty = true;
+    }
+}
