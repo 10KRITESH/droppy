@@ -402,6 +402,7 @@ pub struct Layout {
     pub link_targets: Vec<LinkTarget>,
     prev_damage: Damage,
     shell_cache: Option<shell::ShellCache>,
+    pip: Pixmap,
     orb_cache: Option<orb::OrbCache>,
     header_cache: Option<widgets::HeaderCache>,
     transcript_cache: Option<TranscriptCache>,
@@ -433,6 +434,8 @@ impl Default for Layout {
             link_targets: Vec::new(),
             prev_damage: Damage::EMPTY,
             shell_cache: None,
+            pip: Pixmap::decode_png(include_bytes!("../../assets/dropy-44.png"))
+                .expect("valid embedded Dropy icon"),
             orb_cache: None,
             header_cache: None,
             transcript_cache: None,
@@ -585,15 +588,31 @@ impl Layout {
         if a == 0. || b.w < 300. {
             return b;
         }
-        orb::draw(
-            p,
-            b.x as i32 + 30,
-            TOP as i32 + 30,
-            1. - show + e + 0.32 * self.phase.sin(),
-            &ui.style,
-            a,
-            &mut self.orb_cache,
-        );
+        let x = b.x as i32 + 30;
+        let y = TOP as i32 + 30;
+        if ui.chat.waiting {
+            orb::draw(
+                p,
+                x,
+                y,
+                1. - show + e + 0.32 * self.phase.sin(),
+                &ui.style,
+                a,
+                &mut self.orb_cache,
+            );
+        } else {
+            p.draw_pixmap(
+                x - self.pip.width() as i32 / 2,
+                y - self.pip.height() as i32 / 2,
+                self.pip.as_ref(),
+                &PixmapPaint {
+                    opacity: a,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
         widgets::header(p, f, ui, b, a, e, &mut self.header_cache);
         if ui.picker.open {
             if e > 0.85 && b.w >= 500. && b.h >= 127. {

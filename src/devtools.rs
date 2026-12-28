@@ -173,7 +173,7 @@ pub fn benchmark() -> Result<()> {
     }
     static_samples.sort_unstable();
     println!(
-        "200 settled frames (cached shell+orb): median {:?}, p95 {:?}",
+        "200 settled frames (cached shell+icon): median {:?}, p95 {:?}",
         static_samples[100], static_samples[190]
     );
     let mut chat_style = Style::load();

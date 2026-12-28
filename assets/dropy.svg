@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>Dropy</title>
+  <defs>
+    <linearGradient id="sky" x1="20%" y1="12%" x2="77%" y2="94%">
+      <stop stop-color="#57F4FC"/>
+      <stop offset=".52" stop-color="#609DFF"/>
+      <stop offset="1" stop-color="#9966FF"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M119 46C154 46 183 34 205 19C215 12 225 17 225 30V127C225 185 181 228 119 228A91 91 0 0 1 119 46Z"/>
+  <path fill="#FFFFFF" fill-opacity=".29" d="M45 123C50 87 80 62 117 62C132 62 146 60 159 56C133 79 78 65 45 123Z"/>
+  <g fill="#101532">
+    <rect x="86" y="102" width="32" height="62" rx="16"/>
+    <rect x="148" y="102" width="32" height="62" rx="16"/>
+  </g>
+</svg>

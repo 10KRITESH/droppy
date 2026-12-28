@@ -1,6 +1,8 @@
 <div align="center">
 
-# 💬 Dropy
+<img src="assets/dropy.svg" width="96" alt="">
+
+# Dropy
 
 **A Small Rust Wayland Chat Overlay for Antigravity CLI (AGY ACP)**
 
@@ -211,7 +213,7 @@ Run renderer and layout micro-benchmarks.
 | Ctrl + Z / Ctrl + Shift + Z | Undo / redo in the draft input. |
 | Ctrl + Left/Right, Ctrl + Backspace/W/Delete | Word navigation and word deletion. |
 | Camera button / Ctrl + Shift + S / Ctrl + Shift + R / Ctrl + Shift + X | Recapture screen / region capture / dismiss attached screenshot. |
-| Ctrl + M or click model orb/name | Open the model picker between turns. |
+| Ctrl + M or click Pip or the model name | Open the model picker between turns. |
 | Page Up / Page Down / wheel | Scroll the transcript, or step the model picker when it is open. |
 | Esc | Close the model menu, otherwise stop the current local request and hide. |
 | Ctrl + N | Stop the local request and start a clean conversation. |
@@ -281,7 +283,7 @@ dropy/
 │   │   ├── transcript.rs      # Transcript painting and hit targets
 │   │   ├── widgets.rs         # Header, menu, composer, approval bar
 │   │   ├── shell.rs           # Overlay chrome and glass surface
-│   │   └── orb.rs             # Animated header orb
+│   │   └── orb.rs             # Animated busy indicator
 │   ├── capture.rs             # Capture orchestration and outcomes
 │   ├── capture/
 │   │   ├── image.rs           # Downscale, JPEG encode, thumbnail
