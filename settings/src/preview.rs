@@ -22,54 +22,75 @@ pub fn overlay() -> Result<Command> {
     Ok(Command::new(path))
 }
 
-pub fn overlay_running() -> bool {
-    let Ok(mut cmd) = overlay() else {
-        return false;
-    };
-    let Ok(mut child) = cmd
-        .arg("--status")
-        .stdin(Stdio::null())
+fn run_overlay(
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let mut cmd = overlay()?;
+    cmd.args(args)
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd
         .spawn()
-    else {
-        return false;
-    };
-    let Some(stdout) = child.stdout.take() else {
+        .context("Install toggle beside dropy-settings")?;
+    if let Some(data) = stdin_data
+        && let Err(err) = child
+            .stdin
+            .take()
+            .context("Overlay stdin unavailable")?
+            .write_all(data)
+    {
         let _ = child.kill();
         let _ = child.wait();
-        return false;
-    };
+        return Err(err.into());
+    }
+    let stdout = child.stdout.take().context("Overlay stdout unavailable")?;
     let reader = thread::spawn(move || {
         let mut buf = Vec::new();
-        stdout
-            .take((MAX_STATUS_BYTES + 1) as u64)
-            .read_to_end(&mut buf)?;
+        stdout.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
         Ok::<_, std::io::Error>(buf)
     });
-    let deadline = Instant::now() + STATUS_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            _ => {
+            Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
-                return false;
+                bail!("Overlay command timed out");
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(err.into());
             }
         }
     };
-    if !status.success() {
-        let _ = reader.join();
-        return false;
-    }
-    let Ok(Ok(bytes)) = reader.join() else {
+    let bytes = reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("Overlay reader panicked"))??;
+    ensure!(bytes.len() <= max_bytes, "Overlay response too large");
+    ensure!(
+        status.success(),
+        "Update the local Dropy launcher to enable previews"
+    );
+    Ok(bytes)
+}
+
+pub fn overlay_running() -> bool {
+    let Ok(bytes) = run_overlay(&["--status"], None, MAX_STATUS_BYTES, STATUS_TIMEOUT) else {
         return false;
     };
-    if bytes.len() > MAX_STATUS_BYTES {
-        return false;
-    }
     serde_json::from_slice::<serde_json::Value>(&bytes)
         .ok()
         .and_then(|v| {
@@ -108,52 +129,12 @@ pub struct Request {
 impl Request {
     pub fn render(&self) -> Result<Arc<RenderImage>> {
         let input = serde_json::to_vec(&(&self.appearance, self.expanded))?;
-        let mut child = overlay()?
-            .arg("--settings-preview")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Install toggle beside dropy-settings")?;
-        let sent = child
-            .stdin
-            .take()
-            .context("Preview input")?
-            .write_all(&input);
-        if let Err(err) = sent {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err.into());
-        }
-        let stdout = child.stdout.take().context("Preview output")?;
-        let reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            stdout
-                .take((MAX_PREVIEW_BYTES + 1) as u64)
-                .read_to_end(&mut buf)?;
-            Ok::<_, std::io::Error>(buf)
-        });
-        let deadline = Instant::now() + PREVIEW_TIMEOUT;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                bail!("Preview timed out");
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-        let bytes = reader
-            .join()
-            .map_err(|_| anyhow::anyhow!("Preview reader panicked"))??;
-        ensure!(bytes.len() <= MAX_PREVIEW_BYTES, "Preview image too large");
-        ensure!(
-            status.success(),
-            "Update the local Dropy launcher to enable previews"
-        );
+        let bytes = run_overlay(
+            &["--settings-preview"],
+            Some(&input),
+            MAX_PREVIEW_BYTES,
+            PREVIEW_TIMEOUT,
+        )?;
         let layer =
             image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.into_rgba8();
         let bg = preview_bg(self.wallpaper);

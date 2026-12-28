@@ -1,6 +1,6 @@
 use super::*;
 
-fn divider(cx: &App) -> Div {
+pub(crate) fn divider(cx: &App) -> Div {
     div().h(px(1.)).bg(cx.theme().border)
 }
 
@@ -669,9 +669,16 @@ impl Settings {
                     .child(
                         surface_group(cx).child(
                             h_flex()
-                                .gap_2()
+                                .gap_3()
                                 .px_4()
                                 .py_2p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .child("Test title"),
+                                )
                                 .child(
                                     div()
                                         .flex_1()

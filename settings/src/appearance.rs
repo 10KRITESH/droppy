@@ -67,7 +67,7 @@ impl Settings {
                 h_flex()
                     .id(("wallpaper", idx))
                     .gap_2()
-                    .h_8()
+                    .h_7()
                     .px_2()
                     .rounded(theme.radius)
                     .border_1()
@@ -86,8 +86,8 @@ impl Settings {
                     })
                     .child(
                         div()
-                            .w(px(28.))
-                            .h(px(18.))
+                            .w(px(24.))
+                            .h(px(15.))
                             .rounded_sm()
                             .overflow_hidden()
                             .border_1()
@@ -217,7 +217,10 @@ impl Settings {
                     .justify_center()
                     .border_2()
                     .when(active, |d| d.border_color(theme.foreground))
-                    .when(!active, |d| d.border_color(theme.group_box))
+                    .when(!active, |d| {
+                        d.border_color(theme.group_box)
+                            .hover(|d| d.border_color(theme.muted_foreground))
+                    })
                     .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
                     .child(div().size_4().rounded_full().bg(rgb(color)))
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -237,15 +240,18 @@ impl Settings {
         };
 
         let glass = surface_group(cx)
-            .child(self.slider_row_opts(
-                SliderId::Opacity,
-                "Opacity",
-                None,
-                Some(readable_badge),
-                false,
-                cx,
-            ))
-            .child(div().h(px(1.)).bg(theme.border))
+            .child(
+                self.slider_row_opts(
+                    SliderId::Opacity,
+                    "Opacity",
+                    a.high_contrast
+                        .then_some("Overridden to 100% by High contrast."),
+                    Some(readable_badge),
+                    a.high_contrast,
+                    cx,
+                ),
+            )
+            .child(pages::divider(cx))
             .child(self.slider_row_opts(
                 SliderId::Blur,
                 "Preview blur",
@@ -254,21 +260,21 @@ impl Settings {
                 false,
                 cx,
             ))
-            .child(div().h(px(1.)).bg(theme.border))
+            .child(pages::divider(cx))
             .child(self.slider_row(SliderId::CornerRadius, "Corner radius", cx))
-            .child(div().h(px(1.)).bg(theme.border))
+            .child(pages::divider(cx))
             .child(self.slider_row(SliderId::Shadow, "Shadow", cx));
 
         let motion = surface_group(cx)
             .child(self.slider_row_opts(
                 SliderId::TopMargin,
                 "Top margin",
-                Some("Distance below the top screen edge."),
+                Some("Adds space below the top edge above 16 px."),
                 None,
                 false,
                 cx,
             ))
-            .child(div().h(px(1.)).bg(theme.border))
+            .child(pages::divider(cx))
             .child(
                 self.slider_row_opts(
                     SliderId::AnimationSpeed,
@@ -326,19 +332,22 @@ impl Settings {
                     .child(motion),
             )
             .child(
-                surface_group(cx).child(
-                    h_flex()
-                        .justify_between()
-                        .min_h_12()
-                        .px_4()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .child("Accent"),
-                        )
-                        .child(accent_row),
+                v_flex().gap_2().child(section_title(cx, "Accent")).child(
+                    surface_group(cx).child(
+                        h_flex()
+                            .justify_between()
+                            .min_h_12()
+                            .px_4()
+                            .py_2p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child("Accent color"),
+                            )
+                            .child(accent_row),
+                    ),
                 ),
             )
     }

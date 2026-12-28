@@ -128,7 +128,7 @@ fn render_material_card(wallpaper_index: usize, material: Material) -> RgbaImage
         ),
     };
 
-    let (x0, y0, x1, y1, radius) = (10., 8., 170., 48., 12.);
+    let (x0, y0, x1, y1, radius) = (10., 8., 170., 48., 9.);
     for y in 0..MATERIAL_CARD_HEIGHT {
         let py = y as f32 + 0.5;
         let t = ((py - y0) / (y1 - y0)).clamp(0., 1.);

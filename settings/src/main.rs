@@ -218,6 +218,7 @@ struct Settings {
     draft: Config,
     saved: Config,
     history: Vec<Config>,
+    last_slider_undo: Option<SliderId>,
     load_error: Option<&'static str>,
     message: String,
     search: Entity<InputState>,
@@ -266,7 +267,15 @@ impl Settings {
             let slider = &sliders[id as usize];
             let sub = cx.subscribe(slider, move |this, _, event: &SliderEvent, cx| {
                 if let SliderEvent::Change(value) = event {
-                    if !id.write_to(this, value.start()) {
+                    let n = value.start().round();
+                    if (id.read_from(&this.draft) - n).abs() < 0.5 {
+                        return;
+                    }
+                    if this.last_slider_undo != Some(id) {
+                        this.push_undo();
+                        this.last_slider_undo = Some(id);
+                    }
+                    if !id.write_to(this, n) {
                         return;
                     }
                     if id.affects_preview() {
@@ -288,6 +297,7 @@ impl Settings {
             draft: saved.clone(),
             saved,
             history: Vec::new(),
+            last_slider_undo: None,
             load_error,
             message: String::new(),
             search,
@@ -322,6 +332,7 @@ impl Settings {
     }
 
     pub(crate) fn push_undo(&mut self) {
+        self.last_slider_undo = None;
         if self.history.last() == Some(&self.draft) {
             return;
         }
@@ -335,6 +346,7 @@ impl Settings {
         let Some(prev) = self.history.pop() else {
             return;
         };
+        self.last_slider_undo = None;
         self.draft = prev;
         self.message.clear();
         self.sync_controls(window, cx);
@@ -443,11 +455,13 @@ impl Settings {
                 s.message = match result {
                     Ok((next, true)) => {
                         s.saved = next;
+                        s.last_slider_undo = None;
                         "Saved and applied".into()
                     }
                     Ok((next, false)) => {
                         s.saved = next;
-                        "Saved. Restart Dropy to apply.".into()
+                        s.last_slider_undo = None;
+                        "Saved — restart Dropy to apply".into()
                     }
                     Err(e) => format!("Couldn’t save · {e}"),
                 };
