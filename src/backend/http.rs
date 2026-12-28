@@ -886,7 +886,11 @@ pub fn test_connection(provider: &ProviderConfig) -> Result<String> {
                 "Model list received (HTTP {code}) — {count} models"
             ))
         }
-        ProviderKind::Agy | ProviderKind::OpenCode | ProviderKind::Codex | ProviderKind::Claude => {
+        ProviderKind::Agy
+        | ProviderKind::OpenCode
+        | ProviderKind::Codex
+        | ProviderKind::Claude
+        | ProviderKind::Pi => {
             let bin = provider
                 .active
                 .binary_name()

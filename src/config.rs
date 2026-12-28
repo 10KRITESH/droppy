@@ -199,6 +199,7 @@ pub enum ProviderKind {
     OpenCode,
     Codex,
     Claude,
+    Pi,
     Ollama,
     #[serde(rename = "openai-compat")]
     OpenAiCompat,
@@ -208,11 +209,12 @@ pub enum ProviderKind {
 impl ProviderKind {
     // Consumed by the standalone dropy-settings crate via #[path].
     #[allow(dead_code)]
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Agy,
         Self::OpenCode,
         Self::Codex,
         Self::Claude,
+        Self::Pi,
         Self::Ollama,
         Self::OpenAiCompat,
         Self::Anthropic,
@@ -224,6 +226,7 @@ impl ProviderKind {
             Self::OpenCode => "OpenCode",
             Self::Codex => "Codex",
             Self::Claude => "Claude",
+            Self::Pi => "Pi",
             Self::Ollama => "Ollama",
             Self::OpenAiCompat => "OpenAI-compat",
             Self::Anthropic => "Anthropic",
@@ -262,6 +265,7 @@ impl ProviderKind {
             Self::OpenCode => Some("opencode"),
             Self::Codex => Some("codex"),
             Self::Claude => Some("claude"),
+            Self::Pi => Some("pi"),
             _ => None,
         }
     }
@@ -280,7 +284,7 @@ impl ProviderKind {
     pub fn supports_tools(self) -> bool {
         matches!(
             self,
-            Self::Agy | Self::OpenCode | Self::Codex | Self::Claude
+            Self::Agy | Self::OpenCode | Self::Codex | Self::Claude | Self::Pi
         )
     }
 
@@ -291,7 +295,7 @@ impl ProviderKind {
     pub fn supports_images(self) -> bool {
         matches!(
             self,
-            Self::Agy | Self::Ollama | Self::OpenAiCompat | Self::Anthropic
+            Self::Agy | Self::Pi | Self::Ollama | Self::OpenAiCompat | Self::Anthropic
         )
     }
 

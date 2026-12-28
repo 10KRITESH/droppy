@@ -76,6 +76,7 @@ impl EventTx {
 
 pub enum Session {
     Agy(Box<Job>),
+    Pi(Box<cli::PiJob>),
     Stream(Box<StreamJob>),
 }
 
@@ -224,12 +225,16 @@ impl StreamJob {
                             &event_tx,
                         )
                     }
-                    ProviderKind::OpenCode | ProviderKind::Codex | ProviderKind::Claude => {
+                    ProviderKind::OpenCode
+                    | ProviderKind::Codex
+                    | ProviderKind::Claude
+                    | ProviderKind::Pi => {
                         let prompt_owned = cli_prompt(provider.active, &history, prompt_owned);
                         cli::stream_turn(
                             &provider,
                             &prompt_owned,
                             session_id.as_deref(),
+                            image_b64,
                             &cancel,
                             &event_tx,
                         )
@@ -407,7 +412,12 @@ fn serialize_bounded_history(history: &[ChatTurn], max_bytes: usize) -> Option<S
 }
 
 fn cli_prompt(kind: ProviderKind, history: &[ChatTurn], prompt: String) -> String {
-    if history.is_empty() || !matches!(kind, ProviderKind::Codex | ProviderKind::Claude) {
+    if history.is_empty()
+        || !matches!(
+            kind,
+            ProviderKind::Codex | ProviderKind::Claude | ProviderKind::Pi
+        )
+    {
         return prompt;
     }
     let Some(json) = serialize_bounded_history(history, MAX_HISTORY_BYTES) else {
@@ -468,6 +478,8 @@ impl Session {
                 conversation,
                 auto_approve,
             )?)))
+        } else if provider.active == ProviderKind::Pi {
+            Ok(Self::Pi(Box::new(cli::PiJob::start(provider)?)))
         } else {
             Ok(Self::Stream(Box::new(StreamJob::start(
                 provider,
@@ -479,6 +491,7 @@ impl Session {
     pub fn send(&mut self, prompt: &str) -> Result<()> {
         match self {
             Self::Agy(job) => job.send(prompt),
+            Self::Pi(pi) => pi.send_inner(prompt, None),
             Self::Stream(s) => s.send_inner(prompt, None),
         }
     }
@@ -492,6 +505,7 @@ impl Session {
         }
         match self {
             Self::Agy(job) => job.send_with_image(prompt, image_b64),
+            Self::Pi(pi) => pi.send_inner(prompt, Some(Zeroizing::new(image_b64))),
             Self::Stream(s) => s.send_inner(prompt, Some(Zeroizing::new(image_b64))),
         }
     }
@@ -499,6 +513,7 @@ impl Session {
     pub fn read(&mut self) -> Vec<Event> {
         match self {
             Self::Agy(job) => job.read(),
+            Self::Pi(pi) => pi.read(),
             Self::Stream(s) => s.read(),
         }
     }
@@ -506,6 +521,7 @@ impl Session {
     pub fn timeout(&self) -> Option<Duration> {
         match self {
             Self::Agy(job) => job.timeout(),
+            Self::Pi(pi) => pi.timeout(),
             Self::Stream(s) => s.timeout(),
         }
     }
@@ -517,6 +533,7 @@ impl Session {
                 job.err.as_ref().map(|e| (e.as_fd(), PollFlags::IN)),
                 job.pending().then_some((job.input.as_fd(), PollFlags::OUT)),
             ],
+            Self::Pi(pi) => [Some((pi.poll_fd(), PollFlags::IN)), None, None],
             Self::Stream(s) => [Some((s.wakeup.as_fd(), PollFlags::IN)), None, None],
         }
     }
@@ -527,21 +544,21 @@ impl Session {
     ) -> Result<PermissionOutcome> {
         match self {
             Self::Agy(job) => job.respond_permission(decision),
-            Self::Stream(_) => Ok(PermissionOutcome::Stale),
+            Self::Pi(_) | Self::Stream(_) => Ok(PermissionOutcome::Stale),
         }
     }
 
     pub fn has_always_allow(&self) -> bool {
         match self {
             Self::Agy(job) => job.has_always_allow(),
-            Self::Stream(_) => false,
+            Self::Pi(_) | Self::Stream(_) => false,
         }
     }
 
     pub fn always_allow_count(&self) -> usize {
         match self {
             Self::Agy(job) => job.always_allow_count(),
-            Self::Stream(_) => 0,
+            Self::Pi(_) | Self::Stream(_) => 0,
         }
     }
 
@@ -560,6 +577,7 @@ impl Session {
     pub fn provider_kind(&self) -> ProviderKind {
         match self {
             Self::Agy(_) => ProviderKind::Agy,
+            Self::Pi(_) => ProviderKind::Pi,
             Self::Stream(s) => s.provider.active,
         }
     }
@@ -567,6 +585,7 @@ impl Session {
     pub fn shutdown(self) {
         match self {
             Self::Agy(job) => job.shutdown(),
+            Self::Pi(pi) => pi.shutdown(),
             Self::Stream(s) => s.shutdown(),
         }
     }
@@ -574,6 +593,7 @@ impl Session {
     pub fn kill_async(self) {
         match self {
             Self::Agy(job) => job.kill_async(),
+            Self::Pi(pi) => pi.kill_async(),
             Self::Stream(s) => s.kill_async(),
         }
     }

@@ -17,12 +17,14 @@ pub(crate) fn unsupported_image_notice(
         (crate::config::ProviderKind::Claude, true) => {
             "Claude lacks image support; remove it first"
         }
+        (crate::config::ProviderKind::Pi, true) => "Pi lacks image support; remove it first",
         (_, true) => "Provider lacks image support; remove it first",
         (crate::config::ProviderKind::OpenCode, false) => {
             "OpenCode does not support image attachments"
         }
         (crate::config::ProviderKind::Codex, false) => "Codex does not support image attachments",
         (crate::config::ProviderKind::Claude, false) => "Claude does not support image attachments",
+        (crate::config::ProviderKind::Pi, false) => "Pi does not support image attachments",
         (_, false) => "Provider does not support image attachments",
     }
 }

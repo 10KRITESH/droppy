@@ -40,6 +40,7 @@ fn model_placeholder(kind: ProviderKind) -> &'static str {
         ProviderKind::Ollama => "e.g. qwen3:4b-instruct",
         ProviderKind::OpenAiCompat => "e.g. gpt-4o-mini",
         ProviderKind::Anthropic => "e.g. claude-sonnet-4-20250514",
+        ProviderKind::Pi => "e.g. openai/gpt-4o-mini",
         _ => "Default CLI model",
     }
 }
