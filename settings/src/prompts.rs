@@ -247,7 +247,7 @@ impl Settings {
                     .child(list)
                     .child(hint(
                         cx,
-                        "Quick prompts are saved in config.toml and never auto-run without your review.",
+                        "Press Ctrl + P in Dropy to pick a saved prompt. Prompts insert into your draft for review and never auto-send.",
                     )),
             )
     }

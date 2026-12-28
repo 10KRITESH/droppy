@@ -125,6 +125,7 @@ fn apply_initial_config(
     reason: Option<&'static str>,
 ) {
     app.config = config;
+    app.ui.quick_prompts = app.config.quick_prompts.clone();
     app.apply_ui_prefs();
     app.set_approval(app.config.auto_approve_default);
     if app.config.start_expanded {

@@ -18,6 +18,16 @@ impl State {
             self.app.dirty = true;
             return;
         }
+        if self.app.ui.quick_picker_open {
+            let len = self.app.config.quick_prompts.len();
+            if len > 0 {
+                let cur = self.app.ui.quick_picker_idx.min(len - 1) as isize;
+                self.app.ui.quick_picker_idx =
+                    (cur + delta.signum()).rem_euclid(len as isize) as usize;
+                self.app.dirty = true;
+            }
+            return;
+        }
         let c = &mut self.app.ui.chat;
         let next = c
             .scroll
@@ -66,10 +76,75 @@ impl State {
             return;
         }
         if ctrl && matches!(sym, k::KEY_m | k::KEY_M) {
+            self.app.ui.quick_picker_open = false;
+            self.app.ui.quick_picker_idx = 0;
             if self.app.ui.picker.open {
                 self.app.ui.picker.open = false
             } else {
                 self.app.open_picker()
+            }
+            return;
+        }
+        if ctrl && matches!(sym, k::KEY_p | k::KEY_P) {
+            self.app.ui.picker.open = false;
+            if self.app.config.quick_prompts.is_empty() {
+                self.app.ui.quick_picker_open = false;
+                self.app.ui.quick_picker_idx = 0;
+                self.app.ui.quick_prompts.clear();
+                self.app.ui.notify("No quick prompts saved in Settings");
+                return;
+            }
+            self.app.ui.quick_prompts = self.app.config.quick_prompts.clone();
+            if self.app.ui.quick_picker_open {
+                self.app.ui.quick_picker_open = false;
+            } else {
+                self.app.ui.quick_picker_open = true;
+                self.app.ui.quick_picker_idx = self
+                    .app
+                    .ui
+                    .quick_picker_idx
+                    .min(self.app.config.quick_prompts.len() - 1);
+                self.app.ui.set_expanded(now, true);
+            }
+            self.app.dirty = true;
+            return;
+        }
+        if self.app.ui.quick_picker_open && !active(xkb::MOD_NAME_LOGO) {
+            let len = self.app.config.quick_prompts.len();
+            if len == 0 {
+                self.app.ui.quick_picker_open = false;
+                self.app.ui.quick_picker_idx = 0;
+                return;
+            }
+            let idx = self.app.ui.quick_picker_idx.min(len - 1);
+            match sym {
+                k::KEY_Escape => self.app.ui.quick_picker_open = false,
+                k::KEY_Up => {
+                    self.app.ui.quick_picker_idx = if idx == 0 { len - 1 } else { idx - 1 };
+                }
+                k::KEY_Down => {
+                    self.app.ui.quick_picker_idx = if idx + 1 >= len { 0 } else { idx + 1 };
+                }
+                k::KEY_Return | k::KEY_KP_Enter => {
+                    let qp = self.app.config.quick_prompts[idx].clone();
+                    self.app.ui.quick_picker_open = false;
+                    self.app.ui.set_expanded(now, true);
+                    if !self.app.ui.draft.fits(&qp.prompt) {
+                        self.app.ui.notify("Draft exceeds 8192-byte limit");
+                        return;
+                    }
+                    self.app.ui.draft.insert(&qp.prompt);
+                    match qp.attach {
+                        crate::config::PromptAttach::None => {}
+                        crate::config::PromptAttach::Full => {
+                            self.pending_capture = Some(crate::capture::CaptureRequest::Full);
+                        }
+                        crate::config::PromptAttach::Region => {
+                            self.pending_capture = Some(crate::capture::CaptureRequest::Region);
+                        }
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -219,7 +294,11 @@ impl State {
         }
     }
     pub(super) fn hit_at(&self, x: f32, y: f32) -> Hit {
-        if self.app.ui.expanded() && !self.app.ui.closing() && !self.bounds.menu {
+        if self.app.ui.expanded()
+            && !self.app.ui.closing()
+            && !self.bounds.menu
+            && !self.bounds.quick_menu
+        {
             for (i, t) in self.layout.copy_targets.iter().enumerate() {
                 if x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h {
                     return Hit::CopyCode(i);
@@ -323,6 +402,7 @@ impl State {
                 match hit {
                     Hit::Expand => {
                         self.app.ui.picker.open = false;
+                        self.app.ui.quick_picker_open = false;
                         self.app.ui.set_expanded(now, !self.app.ui.expanded());
                     }
                     Hit::AutoApprove if !self.app.ui.chat.waiting => {
@@ -386,6 +466,8 @@ impl State {
                         }
                     }
                     Hit::Model => {
+                        self.app.ui.quick_picker_open = false;
+                        self.app.ui.quick_picker_idx = 0;
                         if self.app.ui.picker.open {
                             self.app.ui.picker.open = false
                         } else {

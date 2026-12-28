@@ -525,13 +525,15 @@ impl Layout {
             }
         }
         let rows = self.prepare(f, &ui.draft);
-        let chip_h = if !ui.picker.open && ui.attachment.visible() {
+        let quick_open = !ui.picker.open && ui.quick_picker_open && !ui.quick_prompts.is_empty();
+        let chip_h = if !ui.picker.open && !quick_open && ui.attachment.visible() {
             42.
         } else {
             0.
         };
         let panel_w = ui.style.panel_width.clamp(420., 580.);
         let approval_h = if !ui.picker.open
+            && !quick_open
             && let Some(req) = ui.chat.approval.as_ref()
         {
             widgets::approval_height(
@@ -553,6 +555,9 @@ impl Layout {
                 .map_or(1, |g| g.len().max(ui.picker.groups.len()))
                 .clamp(1, crate::models::VISIBLE);
             36. * count as f32 - 11.
+        } else if quick_open {
+            let count = ui.quick_prompts.len().clamp(1, widgets::QUICK_VISIBLE);
+            (36. * count as f32 + 6.).min(232.)
         } else if view > 0. {
             view + 16.
         } else {
@@ -563,13 +568,14 @@ impl Layout {
         let mut b = Bounds::with_panel_width(show, e, panel_w);
         b.chip_h = chip_h;
         b.approval_h = approval_h;
-        if !ui.picker.open {
+        if !ui.picker.open && !quick_open {
             b.field_h = 44. + (rows - 1) as f32 * ROW;
         }
         b.h +=
             ((resize.at(now) * 232. + b.field_h - 44. + chip_h + approval_h).min(232.) * show * e)
                 .round();
         b.menu = ui.picker.open;
+        b.quick_menu = quick_open;
         b.header_busy = ui.notice.is_some();
         b.auto_approve = ui.auto_approve;
         b.refreshing = ui.refreshing;
@@ -642,6 +648,12 @@ impl Layout {
         if ui.picker.open {
             if e > 0.85 && b.w >= 500. && b.h >= 127. {
                 widgets::menu(p, f, ui, b, a * ((e - 0.85) / 0.15).min(1.));
+            }
+            return b;
+        }
+        if quick_open {
+            if e > 0.85 && b.w >= 380. && b.h >= 127. {
+                widgets::quick_picker(p, f, ui, b, a * ((e - 0.85) / 0.15).min(1.));
             }
             return b;
         }

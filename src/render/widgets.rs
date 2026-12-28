@@ -185,6 +185,147 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
     }
 }
 
+pub const QUICK_VISIBLE: usize = 6;
+
+pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
+    use crate::config::PromptAttach;
+    if ui.quick_prompts.is_empty() || a <= 0. {
+        return;
+    }
+    let s = &ui.style;
+    let x = b.x;
+    let left = x + 16.;
+    let right = x + b.w - 16.;
+    let t = TOP + 87.;
+    let bottom = TOP + b.h - 15.;
+    let footer_y = bottom - 3.;
+    let rows_bottom = bottom - 18.;
+    let dim = paint(s.ink, a * 0.60);
+    let ink = paint(s.ink, a);
+    let accent = paint(s.blue, a);
+    rect(p, left, TOP + 56., b.w - 32., 1., &paint(s.ink, a * 0.10));
+    label(p, f, "Quick Prompts", left + 9., t - 10., -12.5, &dim);
+
+    let len = ui.quick_prompts.len();
+    let idx = ui.quick_picker_idx.min(len - 1);
+    let first = if idx >= QUICK_VISIBLE {
+        (idx + 1 - QUICK_VISIBLE).min(len.saturating_sub(QUICK_VISIBLE))
+    } else {
+        0
+    };
+    let has_scroll = len > QUICK_VISIBLE;
+    let row_w = (b.w - 32. - if has_scroll { 8. } else { 0. }).max(120.);
+
+    for (slot, (i, qp)) in ui
+        .quick_prompts
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(QUICK_VISIBLE)
+        .enumerate()
+    {
+        let y = t + 36. * slot as f32;
+        if y + 33. > rows_bottom {
+            break;
+        }
+        let selected = i == idx;
+        if selected {
+            fill(
+                p,
+                &round(left, y, row_w, 34., 10.),
+                &paint(s.blue, a * 0.16),
+            );
+        }
+        let badge = match qp.attach {
+            PromptAttach::None => None,
+            PromptAttach::Full => Some("Full"),
+            PromptAttach::Region => Some("Region"),
+        };
+        let row_end = left + row_w - 8.;
+        let text_end = if let Some(lbl) = badge {
+            let bw = text_width(f, lbl, 11.5) + 12.;
+            let bx = row_end - bw;
+            let by = y + 8.;
+            fill(
+                p,
+                &round(bx, by, bw, 18., 6.),
+                &paint(
+                    if selected { s.blue } else { s.ink },
+                    a * if selected { 0.16 } else { 0.08 },
+                ),
+            );
+            label(
+                p,
+                f,
+                lbl,
+                bx + 6.,
+                by + 13.,
+                11.5,
+                if selected { &accent } else { &dim },
+            );
+            bx - 10.
+        } else {
+            row_end - 2.
+        };
+        let text_x = left + 10.;
+        let limit = (text_end - text_x).max(40.);
+        let name_budget = (limit * 0.42).clamp(60., 160.);
+        let (clean_name, name_w) = fitted(
+            f,
+            &qp.name
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>(),
+            -13.5,
+            name_budget,
+        );
+        label(
+            p,
+            f,
+            &clean_name,
+            text_x,
+            y + 22.,
+            -13.5,
+            if selected { &accent } else { &ink },
+        );
+        let preview_budget = (limit - name_w - 10.).max(0.);
+        if preview_budget > 24. {
+            let body: String = qp
+                .prompt
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(120)
+                .collect();
+            let (preview, _) = fitted(f, body.trim(), 12.5, preview_budget);
+            label(p, f, &preview, text_x + name_w + 10., y + 22., 12.5, &dim);
+        }
+    }
+
+    if has_scroll {
+        let track_h = (rows_bottom - t).max(36.);
+        let thumb_h = (track_h * QUICK_VISIBLE as f32 / len as f32).max(20.);
+        let pos = first as f32 / (len - QUICK_VISIBLE) as f32;
+        rect(
+            p,
+            right - 3.,
+            t + (track_h - thumb_h) * pos,
+            2.,
+            thumb_h,
+            &paint(s.ink, a * 0.32),
+        );
+    }
+
+    label(
+        p,
+        f,
+        "↑↓ select · Enter insert · Esc close",
+        left + 9.,
+        footer_y,
+        11.5,
+        &paint(s.ink, a * 0.50),
+    );
+}
+
 pub fn header(
     p: &mut Pixmap,
     f: &mut Font,

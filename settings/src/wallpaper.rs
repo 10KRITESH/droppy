@@ -6,7 +6,7 @@ use image::{Rgba, RgbaImage, imageops};
 use std::sync::{Arc, OnceLock};
 
 pub const PREVIEW_WIDTH: u32 = 760;
-pub const PREVIEW_HEIGHT: u32 = 216;
+pub const PREVIEW_HEIGHT: u32 = 232;
 pub const THUMB_WIDTH: u32 = 32;
 pub const THUMB_HEIGHT: u32 = 20;
 pub const MATERIAL_CARD_WIDTH: u32 = 180;

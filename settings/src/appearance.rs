@@ -79,16 +79,10 @@ const ACCENTS: [(&str, &str, u32); 6] = [
 impl Settings {
     pub(super) fn appearance_page(&self, a: Appearance, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let active_material = MATERIALS
-            .iter()
-            .find(|(m, _)| *m == a.material)
-            .map_or("Clear", |(_, name)| *name);
-        let mode_label = if self.expanded { "Expanded" } else { "Compact" };
-
         let mut preview_stage = div()
             .relative()
             .w_full()
-            .h(px(216.)) // Matches the 760x216 synthetic preview wallpaper raster.
+            .h(px(232.)) // Matches the 760x232 synthetic preview wallpaper raster.
             .rounded(theme.radius)
             .overflow_hidden()
             .bg(theme.group_box)
@@ -106,15 +100,6 @@ impl Settings {
         } else {
             preview_stage = preview_stage.child(hint(cx, "Rendering…"));
         }
-
-        preview_stage = preview_stage.child(
-            div().absolute().top_2p5().right_2p5().child(
-                Tag::secondary()
-                    .outline()
-                    .small()
-                    .child(format!("{active_material} · {mode_label}")),
-            ),
-        );
 
         let mut wallpaper_row = h_flex().gap_1p5();
         for (idx, name) in WALLPAPERS {
@@ -296,40 +281,35 @@ impl Settings {
             Tag::warning().outline().small().child("Low")
         };
 
-        let mut starter_row = h_flex().gap_2();
+        let mut starter_row = h_flex().gap_2().flex_wrap().px_3p5().py_2p5();
         for (idx, (name, meta, look)) in starter_looks().into_iter().enumerate() {
             let active = self.draft.appearance.as_ref() == Some(&look);
             starter_row = starter_row.child(
-                v_flex()
+                h_flex()
                     .id(("starter-look", idx))
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
+                    .gap_1p5()
+                    .h_7()
                     .px_3()
-                    .py_2()
-                    .rounded(theme.radius)
+                    .rounded_full()
                     .border_1()
+                    .text_xs()
                     .when(active, |d| {
                         d.bg(theme.accent)
                             .border_color(theme.foreground.opacity(0.4))
+                            .text_color(theme.foreground)
+                            .font_weight(FontWeight::MEDIUM)
                     })
                     .when(!active, |d| {
-                        d.bg(theme.group_box)
+                        d.bg(theme.muted.opacity(0.45))
                             .border_color(theme.border)
+                            .text_color(theme.foreground)
                             .hover(|d| d.bg(theme.muted))
                     })
+                    .child(name)
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .truncate()
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
                             .text_color(theme.muted_foreground)
+                            .font_weight(FontWeight::NORMAL)
                             .child(meta),
                     )
                     .on_click(cx.listener(move |s, _, window, cx| {
@@ -355,45 +335,47 @@ impl Settings {
         let presets_full = self.draft.presets.len() >= MAX_PRESETS;
         let can_save_preset = !presets_full && !preset_duplicate && preset_candidate.valid();
 
-        let mut presets_group = surface_group(cx).child(
-            h_flex()
-                .gap_2()
-                .px_4()
-                .py_2p5()
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&self.preset_name).cleanable(true)),
-                )
-                .child(
-                    Button::new("save-preset")
-                        .outline()
-                        .small()
-                        .label("Save current")
-                        .disabled(!can_save_preset)
-                        .on_click(cx.listener(|s, _, window, cx| {
-                            let name = s.preset_name.read(cx).value().trim().to_owned();
-                            let candidate = AppearancePreset {
-                                name,
-                                appearance: s.appearance_ref(),
-                            };
-                            if s.draft.presets.len() >= MAX_PRESETS
-                                || !candidate.valid()
-                                || s.draft
-                                    .presets
-                                    .iter()
-                                    .any(|p| p.name.trim().eq_ignore_ascii_case(&candidate.name))
-                            {
-                                return;
-                            }
-                            s.push_undo();
-                            s.draft.presets.push(candidate);
-                            s.preset_name
-                                .update(cx, |i, cx| i.set_value("", window, cx));
-                            cx.notify();
-                        })),
-                ),
-        );
+        let mut presets_group = surface_group(cx)
+            .child(starter_row)
+            .child(pages::divider(cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .px_3p5()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.preset_name).cleanable(true)),
+                    )
+                    .child(
+                        Button::new("save-preset")
+                            .primary()
+                            .small()
+                            .label("Save current")
+                            .disabled(!can_save_preset)
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                let name = s.preset_name.read(cx).value().trim().to_owned();
+                                let candidate = AppearancePreset {
+                                    name,
+                                    appearance: s.appearance_ref(),
+                                };
+                                if s.draft.presets.len() >= MAX_PRESETS
+                                    || !candidate.valid()
+                                    || s.draft.presets.iter().any(|p| {
+                                        p.name.trim().eq_ignore_ascii_case(&candidate.name)
+                                    })
+                                {
+                                    return;
+                                }
+                                s.push_undo();
+                                s.draft.presets.push(candidate);
+                                s.preset_name
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                cx.notify();
+                            })),
+                    ),
+            );
         for (idx, preset) in self.draft.presets.iter().enumerate() {
             presets_group = presets_group.child(pages::divider(cx));
             let name_owned = preset.name.clone();
@@ -410,15 +392,15 @@ impl Settings {
                 ElementId::Name(format!("remove-preset:{idx}:{name_owned}").into());
             presets_group = presets_group.child(
                 h_flex()
-                    .min_h_12()
-                    .px_4()
-                    .py_2()
-                    .gap_3()
+                    .min_h_10()
+                    .px_3p5()
+                    .py_1p5()
+                    .gap_2p5()
                     .child(
-                        v_flex()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_0p5()
+                            .gap_2()
                             .child(
                                 div()
                                     .text_sm()
@@ -431,6 +413,7 @@ impl Settings {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
+                                    .flex_none()
                                     .child(meta),
                             ),
                     )
@@ -449,7 +432,7 @@ impl Settings {
                         Button::new(remove_id)
                             .ghost()
                             .xsmall()
-                            .label("Delete")
+                            .label("Remove")
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if let Some(pos) =
                                     s.draft.presets.iter().position(|p| p.name == name_owned)
@@ -464,7 +447,7 @@ impl Settings {
         }
 
         let preset_note = if presets_full {
-            Some("Maximum of 12 presets saved. Delete one to add another.")
+            Some("Maximum of 12 presets saved. Remove one to add another.")
         } else if preset_duplicate {
             Some("A preset with this name already exists.")
         } else {
@@ -486,8 +469,8 @@ impl Settings {
             .child(pages::divider(cx))
             .child(self.slider_row_opts(
                 SliderId::Blur,
-                "Preview blur",
-                Some("Simulated here only; Hyprland controls live blur."),
+                "Sample blur",
+                Some("Blurs the synthetic preview only — Hyprland controls real overlay blur."),
                 None,
                 false,
                 cx,
@@ -507,6 +490,16 @@ impl Settings {
             ))
             .child(pages::divider(cx))
             .child(self.slider_row(SliderId::PanelWidth, "Panel width", cx));
+
+        let (margin_label, margin_desc, margin_disabled) = match a.anchor {
+            Anchor::Top => ("Top margin", "Distance below the top screen edge.", false),
+            Anchor::Bottom => (
+                "Bottom margin",
+                "Distance above the bottom screen edge.",
+                false,
+            ),
+            Anchor::Center => ("Edge margin", "Unused when anchored to Center.", true),
+        };
 
         let motion = surface_group(cx)
             .child(pages::row_item(
@@ -534,10 +527,10 @@ impl Settings {
             .child(pages::divider(cx))
             .child(self.slider_row_opts(
                 SliderId::TopMargin,
-                "Top margin",
-                Some("Adds edge spacing for Top and Bottom anchors."),
+                margin_label,
+                Some(margin_desc),
                 None,
-                false,
+                margin_disabled,
                 cx,
             ))
             .child(pages::divider(cx))
@@ -600,7 +593,7 @@ impl Settings {
                                     Button::new("reset-appearance")
                                         .ghost()
                                         .xsmall()
-                                        .label("Use system theme")
+                                        .label("Reset appearance")
                                         .on_click(cx.listener(|s, _, window, cx| {
                                             s.push_undo();
                                             s.draft.appearance = None;
@@ -614,6 +607,12 @@ impl Settings {
             .child(
                 v_flex()
                     .gap_2()
+                    .child(section_title(cx, "Surface"))
+                    .child(glass),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
                     .child(
                         h_flex()
                             .justify_between()
@@ -623,15 +622,8 @@ impl Settings {
                                 format!("{} / {} saved", self.draft.presets.len(), MAX_PRESETS),
                             )),
                     )
-                    .child(starter_row)
                     .child(presets_group)
                     .when_some(preset_note, |d, msg| d.child(hint(cx, msg))),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(section_title(cx, "Surface"))
-                    .child(glass),
             )
             .child(
                 v_flex()

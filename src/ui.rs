@@ -85,6 +85,7 @@ pub struct Bounds {
     pub approve_always_rect: Option<(f32, f32, f32, f32)>,
     pub deny_rect: Option<(f32, f32, f32, f32)>,
     pub menu: bool,
+    pub quick_menu: bool,
     pub header_busy: bool,
     pub auto_approve: bool,
     pub badge_visible: bool,
@@ -114,6 +115,7 @@ impl Bounds {
             approve_always_rect: None,
             deny_rect: None,
             menu: false,
+            quick_menu: false,
             header_busy: false,
             auto_approve: false,
             badge_visible: show == 1. && expand == 1.,
@@ -172,6 +174,9 @@ impl Bounds {
                     }
                 }
             }
+            return Hit::Transcript;
+        }
+        if self.quick_menu {
             return Hit::Transcript;
         }
         if let Some((cx, cy, cw, ch)) = self.chip_rect
@@ -629,6 +634,9 @@ pub struct Ui {
     pub notice: Option<(&'static str, Instant)>,
     pub hovered_url: Option<std::sync::Arc<str>>,
     pub picker: crate::models::Picker,
+    pub quick_picker_open: bool,
+    pub quick_picker_idx: usize,
+    pub quick_prompts: Vec<crate::config::QuickPrompt>,
     pub attachment: Attachment,
     pub auto_approve: bool,
     pub show_tool_activity: bool,
@@ -663,6 +671,9 @@ impl Ui {
             chat: Chat::default(),
             history: Vec::new(),
             picker: Default::default(),
+            quick_picker_open: false,
+            quick_picker_idx: 0,
+            quick_prompts: Vec::new(),
             notice: None,
             hovered_url: None,
             attachment: Attachment::None,
@@ -723,6 +734,8 @@ impl Ui {
         self.hovered_url = None;
         self.auto_approve = false;
         self.picker.open = false;
+        self.quick_picker_open = false;
+        self.quick_picker_idx = 0;
         self.chat = Chat::default();
         self.approval_expanded = false;
         self.history.clear();
@@ -750,6 +763,8 @@ impl Ui {
         self.hovered_url = None;
         self.pressed = Hit::None;
         self.picker.open = false;
+        self.quick_picker_open = false;
+        self.quick_picker_idx = 0;
         self.show.go(now, 0., 160. * self.style.speed)
     }
     pub fn closing(&self) -> bool {
@@ -798,6 +813,8 @@ impl Ui {
             ..Default::default()
         };
         self.approval_expanded = false;
+        self.quick_picker_open = false;
+        self.quick_picker_idx = 0;
         self.set_expanded(now, true);
     }
     pub fn answered(&mut self, message: String, error: bool) {

@@ -557,6 +557,7 @@ impl Settings {
                     ("Open settings", "Ctrl + ,"),
                     ("New chat", "Ctrl + N"),
                     ("Choose model", "Ctrl + M"),
+                    ("Quick prompts", "Ctrl + P"),
                     ("Capture monitor", "Ctrl + Shift + S"),
                     ("Select region", "Ctrl + Shift + R"),
                     ("Remove attachment", "Ctrl + Shift + X"),
@@ -1036,7 +1037,7 @@ impl Settings {
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.muted_foreground)
-                                        .child("Test title"),
+                                        .child("Test class/title"),
                                 )
                                 .child(
                                     div()

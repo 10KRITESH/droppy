@@ -678,3 +678,115 @@ fn ipc_revoke_grants_and_cancel_task() {
     assert!(!st.app.ui.chat.waiting);
     assert!(st.app.conversation.is_none());
 }
+
+#[test]
+fn quick_prompts_picker_inserts_without_autosubmit_and_queues_capture() {
+    use crate::capture::CaptureRequest;
+    use crate::config::{PromptAttach, QuickPrompt};
+
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+    let kb = xkb::State::new(&map);
+    st.keyboard = Some(kb);
+
+    // evdev keycodes: p=25, m=50, enter=28, up=103, down=108, esc=1
+    // Ctrl+P with no saved prompts notifies cleanly and stays closed.
+    st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
+    st.press(25);
+    assert!(!st.app.ui.quick_picker_open);
+    assert_eq!(
+        st.app.ui.notice.map(|(msg, _)| msg),
+        Some("No quick prompts saved in Settings")
+    );
+
+    st.app.config.quick_prompts = vec![
+        QuickPrompt {
+            name: "Explain".into(),
+            prompt: "Explain this screen.".into(),
+            attach: PromptAttach::Full,
+        },
+        QuickPrompt {
+            name: "Inspect".into(),
+            prompt: "Check this region.".into(),
+            attach: PromptAttach::Region,
+        },
+    ];
+    st.app.ui.set_expanded(now, false);
+    st.app.ui.picker.open = true;
+
+    // Ctrl+P closes model picker, opens quick picker, and expands overlay.
+    st.press(25);
+    assert!(!st.app.ui.picker.open);
+    assert!(st.app.ui.quick_picker_open);
+    assert!(st.app.ui.expanded());
+    assert_eq!(st.app.ui.quick_picker_idx, 0);
+
+    // Ctrl+M closes quick picker.
+    st.press(50);
+    assert!(!st.app.ui.quick_picker_open);
+    st.app.ui.picker.open = false;
+
+    // Reopen, navigate down, press Enter -> inserts into draft, no auto-submit, queues Region.
+    st.press(25);
+    st.keyboard.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+    st.press(108);
+    assert_eq!(st.app.ui.quick_picker_idx, 1);
+    st.press(28);
+    assert!(!st.app.ui.quick_picker_open);
+    assert_eq!(st.app.ui.draft.text, "Check this region.");
+    assert!(!st.app.ui.chat.waiting);
+    assert_eq!(st.app.ui.turn, 0);
+    assert!(st.app.ui.expanded());
+    assert!(matches!(st.pending_capture, Some(CaptureRequest::Region)));
+
+    // Reset draft, reopen (idx stays 1), wrap down -> 0, up -> 1, down -> 0, select Full.
+    st.pending_capture = None;
+    st.app.ui.draft = Draft::default();
+    st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
+    st.press(25);
+    st.keyboard.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+    st.press(108);
+    assert_eq!(st.app.ui.quick_picker_idx, 0);
+    st.press(103);
+    assert_eq!(st.app.ui.quick_picker_idx, 1);
+    st.press(108);
+    assert_eq!(st.app.ui.quick_picker_idx, 0);
+    st.press(28);
+    assert_eq!(st.app.ui.draft.text, "Explain this screen.");
+    assert!(!st.app.ui.chat.waiting);
+    assert!(matches!(st.pending_capture, Some(CaptureRequest::Full)));
+
+    // Esc closes quick picker without leaking into draft.
+    st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
+    st.press(25);
+    assert!(st.app.ui.quick_picker_open);
+    st.keyboard.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+    st.press(1);
+    assert!(!st.app.ui.quick_picker_open);
+    assert!(!st.app.ui.closing());
+    assert_eq!(st.app.ui.draft.text, "Explain this screen.");
+
+    // Live reload clamps index and closes picker when prompts become empty.
+    st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
+    st.press(25);
+    st.app.ui.quick_picker_idx = 1;
+    st.apply_live_settings(crate::config::Config {
+        quick_prompts: vec![QuickPrompt {
+            name: "Only".into(),
+            prompt: "Only one.".into(),
+            attach: PromptAttach::None,
+        }],
+        ..Default::default()
+    });
+    assert!(st.app.ui.quick_picker_open);
+    assert_eq!(st.app.ui.quick_picker_idx, 0);
+    assert_eq!(st.app.ui.quick_prompts.len(), 1);
+    st.apply_live_settings(crate::config::Config::default());
+    assert!(!st.app.ui.quick_picker_open);
+    assert_eq!(st.app.ui.quick_picker_idx, 0);
+    assert!(st.app.ui.quick_prompts.is_empty());
+}

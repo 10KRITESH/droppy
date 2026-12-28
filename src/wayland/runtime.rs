@@ -5,11 +5,14 @@ use std::process::{Command, Stdio};
 
 impl State {
     fn caret_blink_deadline(&self, now: Instant) -> Option<Instant> {
-        (!self.app.ui.closing() && !self.app.ui.picker.open && self.app.ui.draft.range().is_empty())
-            .then(|| {
-                now + Duration::from_millis(530)
-                    .saturating_sub(now.saturating_duration_since(self.caret_timer))
-            })
+        (!self.app.ui.closing()
+            && !self.app.ui.picker.open
+            && !self.app.ui.quick_picker_open
+            && self.app.ui.draft.range().is_empty())
+        .then(|| {
+            now + Duration::from_millis(530)
+                .saturating_sub(now.saturating_duration_since(self.caret_timer))
+        })
     }
 
     pub(super) fn open_settings(&mut self, now: Instant) {
@@ -113,6 +116,7 @@ impl State {
             && !self.app.warmed
             && !self.app.ui.closing()
             && !self.app.ui.picker.open
+            && !self.app.ui.quick_picker_open
         {
             self.app.warmed = true;
             if self.app.ensure_session().is_err() {
@@ -326,6 +330,18 @@ impl State {
         self.app.config.jpeg_quality = cfg.jpeg_quality;
         self.app.config.escape_mode = cfg.escape_mode;
         self.app.config.permission_timeout_mins = cfg.permission_timeout_mins;
+        self.app.config.quick_prompts = cfg.quick_prompts;
+        self.app.ui.quick_prompts = self.app.config.quick_prompts.clone();
+        if self.app.ui.quick_prompts.is_empty() {
+            self.app.ui.quick_picker_open = false;
+            self.app.ui.quick_picker_idx = 0;
+        } else {
+            self.app.ui.quick_picker_idx = self
+                .app
+                .ui
+                .quick_picker_idx
+                .min(self.app.ui.quick_prompts.len() - 1);
+        }
         self.app.apply_permission_timeout();
         self.app.apply_ui_prefs();
         self.app.dirty = true;
@@ -379,6 +395,17 @@ impl State {
                     let (cfg, reason) = crate::config::Config::load_with_reason();
                     let config_ok = cfg.is_some();
                     self.app.reload_config_with_reason(cfg, reason);
+                    self.app.ui.quick_prompts = self.app.config.quick_prompts.clone();
+                    if self.app.ui.quick_prompts.is_empty() {
+                        self.app.ui.quick_picker_open = false;
+                        self.app.ui.quick_picker_idx = 0;
+                    } else {
+                        self.app.ui.quick_picker_idx = self
+                            .app
+                            .ui
+                            .quick_picker_idx
+                            .min(self.app.ui.quick_prompts.len() - 1);
+                    }
                     self.app.ui.style = configured_style(&self.app.config);
                     if reopening_from_hidden
                         && self.app.config.new_chat_on_open
