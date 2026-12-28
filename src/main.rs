@@ -119,8 +119,10 @@ fn main() -> Result<()> {
             let raw = read_stdin_bounded(1024)?;
             let req: KeyReq = serde_json::from_slice(&raw)?;
             config::validate_key_name(&req.key_name).map_err(|e| anyhow::anyhow!(e))?;
+            let status = keys::status(&req.key_name);
             print_json(&serde_json::json!({
-                "configured": keys::exists(&req.key_name)
+                "configured": status.is_configured(),
+                "status": status.as_str()
             }))
         }
         Some("--key-store") => {

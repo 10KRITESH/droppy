@@ -199,13 +199,6 @@ pub(crate) fn parse_codex_line(line: &str) -> Vec<Event> {
     };
     let mut out = Vec::new();
     match val.get("type").and_then(Value::as_str).unwrap_or("") {
-        "thread.started" => {
-            if let Some(id) = val.get("thread_id").and_then(Value::as_str)
-                && is_valid_session_id(id)
-            {
-                out.push(Event::Conversation(id.to_owned()));
-            }
-        }
         "item.started" => {
             let kind = val
                 .pointer("/item/type")
@@ -266,13 +259,6 @@ pub(crate) fn parse_claude_line(line: &str, saw_delta: &mut bool) -> Vec<Event> 
     };
     let mut out = Vec::new();
     match val.get("type").and_then(Value::as_str).unwrap_or("") {
-        "system" => {
-            if let Some(id) = val.get("session_id").and_then(Value::as_str)
-                && is_valid_session_id(id)
-            {
-                out.push(Event::Conversation(id.to_owned()));
-            }
-        }
         "assistant" => {
             if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
                 for block in blocks {
@@ -304,7 +290,10 @@ pub(crate) fn parse_claude_line(line: &str, saw_delta: &mut bool) -> Vec<Event> 
                 .get("is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
-                || val.get("subtype").and_then(Value::as_str) == Some("error");
+                || val
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s == "error" || s.starts_with("error_"));
             if is_error {
                 let msg = val
                     .get("result")
@@ -536,12 +525,15 @@ pub(crate) fn stream_turn(
                         }));
                         return Ok(());
                     }
-                    if saw_done || saw_delta {
+                    if saw_done || (provider.active == ProviderKind::OpenCode && saw_delta) {
                         tx.send(Event::Done);
                     } else {
                         let err = sanitize_err(&String::from_utf8_lossy(&err_buf));
                         tx.send(Event::Failed(if err.is_empty() {
-                            format!("{} returned no response", provider.active.label())
+                            format!(
+                                "{} exited without a complete response",
+                                provider.active.label()
+                            )
                         } else {
                             err
                         }));
@@ -681,10 +673,7 @@ mod tests {
 
     #[test]
     fn codex_jsonl_parser() {
-        assert_eq!(
-            parse_codex_line(r#"{"type":"thread.started","thread_id":"thr_1"}"#),
-            vec![Event::Conversation("thr_1".into())]
-        );
+        assert!(parse_codex_line(r#"{"type":"thread.started","thread_id":"thr_1"}"#).is_empty());
         assert_eq!(
             parse_codex_line(
                 r#"{"type":"item.completed","item":{"type":"agent_message","text":"Done text"}}"#
@@ -708,9 +697,9 @@ mod tests {
     #[test]
     fn claude_jsonl_parser() {
         let mut saw_delta = false;
-        assert_eq!(
-            parse_claude_line(r#"{"type":"system","session_id":"cl_1"}"#, &mut saw_delta),
-            vec![Event::Conversation("cl_1".into())]
+        assert!(
+            parse_claude_line(r#"{"type":"system","session_id":"cl_1"}"#, &mut saw_delta)
+                .is_empty()
         );
         assert_eq!(
             parse_claude_line(
@@ -741,6 +730,13 @@ mod tests {
                 &mut saw_none
             ),
             vec![Event::Failed("unauthorized".into())]
+        );
+        assert_eq!(
+            parse_claude_line(
+                r#"{"type":"result","subtype":"error_max_turns","result":"limit"}"#,
+                &mut saw_none
+            ),
+            vec![Event::Failed("limit".into())]
         );
     }
 }

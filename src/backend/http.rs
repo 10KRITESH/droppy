@@ -243,7 +243,7 @@ fn run_curl_get(
                     };
                     let text = String::from_utf8_lossy(&out);
                     let (body, code) = split_status_footer(&text);
-                    if !status.success() && code.unwrap_or(0) == 0 {
+                    if !status.success() {
                         let msg = sanitize_error_text(&String::from_utf8_lossy(&err_buf));
                         bail!(
                             "{}",
@@ -363,8 +363,8 @@ pub(crate) fn parse_openai_sse_data(data: &str) -> SseOutcome {
     if trimmed == "[DONE]" {
         return SseOutcome::Done;
     }
-    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return SseOutcome::Ignore;
+    let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) else {
+        return SseOutcome::Error("Malformed provider event".into());
     };
     if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
         return SseOutcome::Error(sanitize_error_text(msg));
@@ -387,8 +387,8 @@ pub(crate) fn parse_anthropic_sse_data(event_name: &str, data: &str) -> SseOutco
     if trimmed.is_empty() {
         return SseOutcome::Ignore;
     }
-    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return SseOutcome::Ignore;
+    let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) else {
+        return SseOutcome::Error("Malformed provider event".into());
     };
     let kind = if !event_name.is_empty() {
         event_name
@@ -417,6 +417,158 @@ pub(crate) fn parse_anthropic_sse_data(event_name: &str, data: &str) -> SseOutco
     }
 }
 
+#[derive(Default)]
+struct SseEvent {
+    name: String,
+    data: String,
+}
+impl SseEvent {
+    fn push(&mut self, field: &str) -> SseOutcome {
+        if self.data.len().saturating_add(field.len()) >= MAX_SSE_LINE_BYTES {
+            return SseOutcome::Error("Oversized SSE event".into());
+        }
+        self.data.push_str(field);
+        self.data.push('\n');
+        SseOutcome::Ignore
+    }
+    fn dispatch(&mut self, anthropic: bool) -> SseOutcome {
+        let outcome = if anthropic {
+            parse_anthropic_sse_data(&self.name, &self.data)
+        } else {
+            parse_openai_sse_data(&self.data)
+        };
+        self.name.clear();
+        self.data.clear();
+        outcome
+    }
+}
+
+struct SseState {
+    is_anthropic: bool,
+    event: SseEvent,
+    non_sse_buf: String,
+    http_code: Option<u16>,
+    emitted_bytes: usize,
+    saw_done: bool,
+    saw_error: bool,
+}
+
+impl SseState {
+    fn new(is_anthropic: bool) -> Self {
+        Self {
+            is_anthropic,
+            event: SseEvent::default(),
+            non_sse_buf: String::new(),
+            http_code: None,
+            emitted_bytes: 0,
+            saw_done: false,
+            saw_error: false,
+        }
+    }
+
+    fn apply_outcome(&mut self, outcome: SseOutcome, emit: &mut impl FnMut(Event) -> bool) -> bool {
+        match outcome {
+            SseOutcome::Ignore => true,
+            SseOutcome::Delta(text) => {
+                self.emitted_bytes = self.emitted_bytes.saturating_add(text.len());
+                if self.emitted_bytes > MAX_REPLY_BYTES {
+                    self.saw_error = true;
+                    emit(Event::Failed("Provider reply exceeded 1 MiB limit".into()));
+                    return false;
+                }
+                emit(Event::Delta(text))
+            }
+            SseOutcome::Done => {
+                self.saw_done = true;
+                true
+            }
+            SseOutcome::Error(msg) => {
+                self.saw_error = true;
+                emit(Event::Failed(msg));
+                false
+            }
+        }
+    }
+
+    fn flush_pending(&mut self, emit: &mut impl FnMut(Event) -> bool) -> bool {
+        if self.event.data.is_empty() {
+            return true;
+        }
+        let outcome = self.event.dispatch(self.is_anthropic);
+        self.apply_outcome(outcome, emit)
+    }
+
+    fn feed_line(&mut self, raw_line: &str, emit: &mut impl FnMut(Event) -> bool) -> bool {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = line.strip_prefix(STATUS_MARKER) {
+            if !self.flush_pending(emit) {
+                return false;
+            }
+            self.http_code = rest.trim().parse::<u16>().ok();
+            return true;
+        }
+        if line == "event" || line.starts_with("event:") {
+            self.event.name = line.strip_prefix("event:").unwrap_or("").trim().to_owned();
+            return true;
+        }
+        if line.is_empty() || line == "data" || line.starts_with("data:") {
+            let outcome = if line.is_empty() {
+                self.event.dispatch(self.is_anthropic)
+            } else {
+                let field = line.strip_prefix("data:").unwrap_or("");
+                self.event.push(field.strip_prefix(' ').unwrap_or(field))
+            };
+            self.apply_outcome(outcome, emit)
+        } else {
+            if !line.starts_with(':')
+                && !line.starts_with("id:")
+                && !line.starts_with("retry:")
+                && self.non_sse_buf.len() < MAX_ERROR_BODY_BYTES
+            {
+                let avail = MAX_ERROR_BODY_BYTES - self.non_sse_buf.len();
+                let take = super::floor_char_boundary(line, avail);
+                self.non_sse_buf.push_str(&line[..take]);
+                self.non_sse_buf.push('\n');
+            }
+            true
+        }
+    }
+
+    fn finalize_event(&self, curl_status_ok: bool, stderr: &str) -> Option<Event> {
+        if self.saw_error {
+            return None;
+        }
+        if let Some(code) = self.http_code
+            && !(200..300).contains(&code)
+        {
+            let detail =
+                extract_error_message(&self.non_sse_buf).unwrap_or_else(|| format!("HTTP {code}"));
+            return Some(Event::Failed(format!("HTTP {code}: {detail}")));
+        }
+        if !curl_status_ok {
+            let err = sanitize_error_text(stderr);
+            return Some(Event::Failed(if err.is_empty() {
+                "HTTP request failed".into()
+            } else {
+                err
+            }));
+        }
+        if self.saw_done
+            && self
+                .http_code
+                .is_some_and(|code| (200..300).contains(&code))
+        {
+            Some(Event::Done)
+        } else if let Some(msg) = extract_error_message(&self.non_sse_buf) {
+            Some(Event::Failed(msg))
+        } else {
+            Some(Event::Failed(
+                "Provider stream ended without confirmed completion".into(),
+            ))
+        }
+    }
+}
+
 pub(crate) fn stream_turn(
     provider: &ProviderConfig,
     history: &[ChatTurn],
@@ -439,7 +591,7 @@ pub(crate) fn stream_turn(
         crate::config::validate_provider_model(model).map_err(|e| anyhow::anyhow!(e))?;
     }
 
-    let api_key = resolve_api_key(provider)?;
+    let api_key = super::resolve_key_cancellable(provider, cancel)?;
     if !provider.is_local() && api_key.is_none() && provider.active != ProviderKind::Ollama {
         bail!(
             "Missing API key for {} (set it in Settings or enable env fallback)",
@@ -493,6 +645,9 @@ pub(crate) fn stream_turn(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if cancel.load(Ordering::Acquire) {
+        bail!("Request cancelled");
+    }
     let mut child = cmd.spawn().context("Failed to launch curl")?;
     let deadline = Instant::now() + TURN_TIMEOUT;
     if let Err(e) = write_config_stdin(&mut child, &cfg, Some(cancel), deadline) {
@@ -519,68 +674,11 @@ pub(crate) fn stream_turn(
 
     let mut line_buf = Vec::new();
     let mut err_buf = Vec::new();
-    let mut non_sse_buf = String::new();
-    let mut current_event = String::new();
-    let mut http_code: Option<u16> = None;
-    let mut emitted_bytes = 0usize;
-    let mut saw_done = false;
-    let mut saw_error = false;
+    let mut sse = SseState::new(is_anthropic);
     let mut chunk = [0u8; 8192];
 
-    let mut handle_line = |raw_line: &str| -> bool {
-        let line = raw_line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix(STATUS_MARKER) {
-            http_code = rest.trim().parse::<u16>().ok();
-            return true;
-        }
-        if line.is_empty() {
-            current_event.clear();
-            return true;
-        }
-        if line.starts_with(':') || line.starts_with("id:") || line.starts_with("retry:") {
-            return true;
-        }
-        if let Some(ev) = line.strip_prefix("event:") {
-            current_event = ev.trim().to_owned();
-            return true;
-        }
-        if let Some(data) = line.strip_prefix("data:") {
-            let outcome = if is_anthropic {
-                parse_anthropic_sse_data(&current_event, data)
-            } else {
-                parse_openai_sse_data(data)
-            };
-            match outcome {
-                SseOutcome::Ignore => true,
-                SseOutcome::Delta(text) => {
-                    emitted_bytes = emitted_bytes.saturating_add(text.len());
-                    if emitted_bytes > MAX_REPLY_BYTES {
-                        saw_error = true;
-                        tx.send(Event::Failed("Provider reply exceeded 1 MiB limit".into()));
-                        return false;
-                    }
-                    tx.send(Event::Delta(text))
-                }
-                SseOutcome::Done => {
-                    saw_done = true;
-                    true
-                }
-                SseOutcome::Error(msg) => {
-                    saw_error = true;
-                    tx.send(Event::Failed(msg));
-                    false
-                }
-            }
-        } else {
-            if non_sse_buf.len() < MAX_ERROR_BODY_BYTES {
-                let avail = MAX_ERROR_BODY_BYTES - non_sse_buf.len();
-                let take = super::floor_char_boundary(line, avail);
-                non_sse_buf.push_str(&line[..take]);
-                non_sse_buf.push('\n');
-            }
-            true
-        }
-    };
+    let mut handle_line =
+        |raw_line: &str| -> bool { sse.feed_line(raw_line, &mut |ev| tx.send(ev)) };
 
     loop {
         crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, true);
@@ -612,7 +710,14 @@ pub(crate) fn stream_turn(
                     if !line_buf.is_empty() {
                         let tail = String::from_utf8_lossy(&line_buf).into_owned();
                         line_buf.clear();
-                        let _ = handle_line(&tail);
+                        if !handle_line(&tail) {
+                            crate::agy::terminate_group(child, true);
+                            return Ok(());
+                        }
+                    }
+                    if !sse.flush_pending(&mut |ev| tx.send(ev)) {
+                        crate::agy::terminate_group(child, true);
+                        return Ok(());
                     }
                     crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, true);
                     let status = loop {
@@ -637,32 +742,10 @@ pub(crate) fn stream_turn(
                         tx.send(Event::Cancelled);
                         return Ok(());
                     }
-                    if saw_error {
-                        return Ok(());
-                    }
-                    if let Some(code) = http_code
-                        && !(200..300).contains(&code)
+                    if let Some(ev) =
+                        sse.finalize_event(status.success(), &String::from_utf8_lossy(&err_buf))
                     {
-                        let detail = extract_error_message(&non_sse_buf)
-                            .unwrap_or_else(|| format!("HTTP {code}"));
-                        tx.send(Event::Failed(format!("HTTP {code}: {detail}")));
-                        return Ok(());
-                    }
-                    if !status.success() && !saw_done {
-                        let err = sanitize_error_text(&String::from_utf8_lossy(&err_buf));
-                        tx.send(Event::Failed(if err.is_empty() {
-                            format!("HTTP request failed ({status})")
-                        } else {
-                            err
-                        }));
-                        return Ok(());
-                    }
-                    if saw_done || emitted_bytes > 0 {
-                        tx.send(Event::Done);
-                    } else if let Some(msg) = extract_error_message(&non_sse_buf) {
-                        tx.send(Event::Failed(msg));
-                    } else {
-                        tx.send(Event::Failed("Provider returned an empty response".into()));
+                        tx.send(ev);
                     }
                     return Ok(());
                 }
@@ -696,6 +779,27 @@ pub(crate) fn stream_turn(
     }
 }
 
+fn parse_ollama_models(body: &str) -> Result<Vec<String>> {
+    let val: Value = serde_json::from_str(body).context("Invalid JSON from Ollama")?;
+    let arr = val
+        .get("models")
+        .and_then(Value::as_array)
+        .context("Expected an Ollama models array")?;
+    let mut models = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .context("Expected a model name for each Ollama entry")?;
+        models.push(name.to_owned());
+    }
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
 pub fn list_ollama_models(endpoint: Option<&str>) -> Result<Vec<String>> {
     let raw = endpoint
         .map(str::trim)
@@ -708,20 +812,23 @@ pub fn list_ollama_models(endpoint: Option<&str>) -> Result<Vec<String>> {
         let detail = extract_error_message(&body).unwrap_or_else(|| format!("HTTP {code}"));
         bail!("Ollama returned {detail}");
     }
-    let val: Value = serde_json::from_str(&body).context("Invalid JSON from Ollama")?;
-    let mut models: Vec<String> = val
-        .get("models")
+    parse_ollama_models(&body)
+}
+
+fn model_count(body: &str) -> Result<usize> {
+    let response: Value = serde_json::from_str(body).context("Invalid models JSON")?;
+    let models = response
+        .get("data")
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("name").and_then(Value::as_str))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    models.sort();
-    models.dedup();
-    Ok(models)
+        .context("Expected a models data array")?;
+    if models.iter().any(|m| {
+        m.get("id")
+            .and_then(Value::as_str)
+            .is_none_or(|id| id.trim().is_empty())
+    }) {
+        bail!("Expected a model ID for each entry");
+    }
+    Ok(models.len())
 }
 
 pub fn test_connection(provider: &ProviderConfig) -> Result<String> {
@@ -737,12 +844,16 @@ pub fn test_connection(provider: &ProviderConfig) -> Result<String> {
                 .filter(|s| !s.is_empty())
             {
                 if models.iter().any(|x| x == m) {
-                    Ok(format!("Connected — {count} models ({m} available)"))
+                    Ok(format!(
+                        "Model list received — {count} models ({m} available)"
+                    ))
                 } else {
-                    Ok(format!("Connected — {count} models ({m} not pulled)"))
+                    Ok(format!(
+                        "Model list received — {count} models ({m} not pulled)"
+                    ))
                 }
             } else {
-                Ok(format!("Connected — {count} models"))
+                Ok(format!("Model list received — {count} models"))
             }
         }
         ProviderKind::OpenAiCompat | ProviderKind::Anthropic => {
@@ -770,13 +881,10 @@ pub fn test_connection(provider: &ProviderConfig) -> Result<String> {
                 let detail = extract_error_message(&body).unwrap_or_else(|| format!("HTTP {code}"));
                 bail!("HTTP {code}: {detail}");
             }
-            let count = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|v| v.get("data").and_then(Value::as_array).map(Vec::len));
-            match count {
-                Some(n) => Ok(format!("Connected (HTTP {code}) — {n} models")),
-                None => Ok(format!("Connected (HTTP {code})")),
-            }
+            let count = model_count(&body)?;
+            Ok(format!(
+                "Model list received (HTTP {code}) — {count} models"
+            ))
         }
         ProviderKind::Agy | ProviderKind::OpenCode | ProviderKind::Codex | ProviderKind::Claude => {
             let bin = provider
@@ -798,9 +906,12 @@ pub fn test_connection(provider: &ProviderConfig) -> Result<String> {
                 .take(120)
                 .collect::<String>();
             if first_line.is_empty() {
-                Ok(format!("{} ready", provider.active.label()))
+                Ok(format!("{} installed", provider.active.label()))
             } else {
-                Ok(format!("{} ready ({first_line})", provider.active.label()))
+                Ok(format!(
+                    "{} installed ({first_line})",
+                    provider.active.label()
+                ))
             }
         }
     }
@@ -862,7 +973,10 @@ mod tests {
             SseOutcome::Ignore
         );
         assert_eq!(parse_openai_sse_data(" [DONE] "), SseOutcome::Done);
-        assert_eq!(parse_openai_sse_data("{not json"), SseOutcome::Ignore);
+        assert_eq!(
+            parse_openai_sse_data("{not json"),
+            SseOutcome::Error("Malformed provider event".into())
+        );
         assert_eq!(
             parse_openai_sse_data(r#"{"error":{"message":"Invalid API key"}}"#),
             SseOutcome::Error("Invalid API key".into())
@@ -893,5 +1007,141 @@ mod tests {
             parse_anthropic_sse_data("ping", r#"{"type":"ping"}"#),
             SseOutcome::Ignore
         );
+    }
+
+    #[test]
+    fn sse_state_handles_multiline_eof_and_completion_gates() {
+        // Multi-line data joined with blank line + STATUS_MARKER.
+        let mut s = SseState::new(false);
+        let mut events = Vec::new();
+        assert!(s.feed_line("data: {\"choices\":[", &mut |e| {
+            events.push(e);
+            true
+        }));
+        assert!(
+            s.feed_line("data: {\"delta\":{\"content\":\"hi\"}}]}", &mut |e| {
+                events.push(e);
+                true
+            })
+        );
+        assert!(s.feed_line("", &mut |e| {
+            events.push(e);
+            true
+        }));
+        // Final [DONE] without trailing blank line before STATUS_MARKER.
+        assert!(s.feed_line("data: [DONE]", &mut |e| {
+            events.push(e);
+            true
+        }));
+        assert!(s.feed_line(&format!("{STATUS_MARKER}200"), &mut |e| {
+            events.push(e);
+            true
+        }));
+        assert_eq!(events, vec![Event::Delta("hi".into())]);
+        assert_eq!(s.finalize_event(true, ""), Some(Event::Done));
+
+        // Curl non-zero exit after saw_done must fail.
+        assert!(matches!(
+            s.finalize_event(false, "transfer closed"),
+            Some(Event::Failed(msg)) if msg.contains("transfer closed")
+        ));
+
+        // Clean HTTP 200 EOF without completion marker fails.
+        let mut incomplete = SseState::new(false);
+        let mut events = Vec::new();
+        assert!(incomplete.feed_line(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}",
+            &mut |e| {
+                events.push(e);
+                true
+            }
+        ));
+        assert!(
+            incomplete.feed_line(&format!("{STATUS_MARKER}200"), &mut |e| {
+                events.push(e);
+                true
+            })
+        );
+        assert!(matches!(
+            incomplete.finalize_event(true, ""),
+            Some(Event::Failed(msg)) if msg.contains("without confirmed completion")
+        ));
+
+        // Anthropic event name resets on blank line and bare event; final event flushes on EOF.
+        let mut anth = SseState::new(true);
+        let mut events = Vec::new();
+        assert!(anth.feed_line("event: content_block_delta", &mut |e| {
+            events.push(e);
+            true
+        }));
+        assert!(
+            anth.feed_line("data: {\"delta\":{\"text\":\"ok\"}}", &mut |e| {
+                events.push(e);
+                true
+            })
+        );
+        assert!(anth.feed_line("", &mut |e| {
+            events.push(e);
+            true
+        }));
+        assert!(anth.feed_line("event: message_stop", &mut |e| {
+            events.push(e);
+            true
+        }));
+        assert!(anth.feed_line("data: {}", &mut |e| {
+            events.push(e);
+            true
+        }));
+        assert!(anth.flush_pending(&mut |e| {
+            events.push(e);
+            true
+        }));
+        assert!(anth.feed_line(&format!("{STATUS_MARKER}200"), &mut |e| {
+            events.push(e);
+            true
+        }));
+        assert_eq!(events, vec![Event::Delta("ok".into())]);
+        assert_eq!(anth.finalize_event(true, ""), Some(Event::Done));
+
+        // Malformed JSON stops stream immediately.
+        let mut bad = SseState::new(false);
+        let mut events = Vec::new();
+        assert!(bad.feed_line("data: {broken", &mut |e| {
+            events.push(e);
+            true
+        }));
+        assert!(!bad.feed_line("", &mut |e| {
+            events.push(e);
+            true
+        }));
+        assert!(bad.saw_error);
+        assert_eq!(
+            events,
+            vec![Event::Failed("Malformed provider event".into())]
+        );
+        assert_eq!(bad.finalize_event(true, ""), None);
+
+        // Non-JSON 200 HTML response fails.
+        let mut html = SseState::new(false);
+        assert!(html.feed_line("<html><body>Welcome</body></html>", &mut |_| true));
+        assert!(html.feed_line(&format!("{STATUS_MARKER}200"), &mut |_| true));
+        assert!(matches!(
+            html.finalize_event(true, ""),
+            Some(Event::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn model_list_validators_reject_invalid_payloads() {
+        assert_eq!(
+            parse_ollama_models(r#"{"models":[{"name":"b"},{"name":"a"},{"name":"a"}]}"#).unwrap(),
+            vec!["a", "b"]
+        );
+        assert!(parse_ollama_models("<html>welcome</html>").is_err());
+        assert!(parse_ollama_models(r#"{"models":[{}]}"#).is_err());
+        assert!(parse_ollama_models(r#"{"models":[{"name":""}]}"#).is_err());
+        assert_eq!(model_count(r#"{"data":[{"id":"gpt-test"}]}"#).unwrap(), 1);
+        assert!(model_count("<html>welcome</html>").is_err());
+        assert!(model_count(r#"{"data":[{"id":" "}]}"#).is_err());
     }
 }

@@ -9,6 +9,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -23,6 +24,61 @@ const ALLOWED_ENV: &[&str] = &[
     "PATH",
     "LANG",
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyStatus {
+    Configured,
+    Absent,
+    Unavailable,
+    Timeout,
+}
+
+impl KeyStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Configured => "configured",
+            Self::Absent => "absent",
+            Self::Unavailable => "unavailable",
+            Self::Timeout => "timeout",
+        }
+    }
+
+    pub const fn is_configured(self) -> bool {
+        matches!(self, Self::Configured)
+    }
+}
+
+#[derive(Debug)]
+struct TimeoutError(&'static str);
+
+impl std::fmt::Display for TimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TimeoutError {}
+
+fn classify_exit_code(code: Option<i32>, has_secret: bool) -> KeyStatus {
+    match code {
+        Some(0) if has_secret => KeyStatus::Configured,
+        Some(0) | Some(1) => KeyStatus::Absent,
+        _ => KeyStatus::Unavailable,
+    }
+}
+
+fn classify_lookup_error(err: &anyhow::Error) -> KeyStatus {
+    if err.is::<TimeoutError>() {
+        KeyStatus::Timeout
+    } else {
+        KeyStatus::Unavailable
+    }
+}
+
+enum LookupRaw {
+    MissingTool,
+    Completed(Zeroizing<Vec<u8>>, std::process::ExitStatus),
+}
 
 fn validate_secret(secret: &str) -> Result<()> {
     if secret.is_empty() {
@@ -75,6 +131,7 @@ fn wait_with_stdout_zeroized(
     mut child: Child,
     deadline: Instant,
     limit: usize,
+    cancel: &AtomicBool,
 ) -> Result<(Zeroizing<Vec<u8>>, std::process::ExitStatus)> {
     let mut stdout = match child.stdout.take() {
         Some(s) => s,
@@ -91,9 +148,13 @@ fn wait_with_stdout_zeroized(
     let mut chunk = Zeroizing::new([0u8; 1024]);
     loop {
         let now = Instant::now();
+        if cancel.load(Ordering::Acquire) {
+            crate::agy::terminate_group(child, true);
+            bail!("Key lookup cancelled");
+        }
         if now >= deadline {
             crate::agy::terminate_group(child, true);
-            bail!("secret-tool timed out");
+            return Err(TimeoutError("secret-tool timed out").into());
         }
         let rem = deadline.saturating_duration_since(now);
         let ts = Timespec::try_from(rem.min(Duration::from_millis(50))).ok();
@@ -113,12 +174,19 @@ fn wait_with_stdout_zeroized(
                     let status = loop {
                         match child.try_wait() {
                             Ok(Some(status)) => break status,
-                            Ok(None) if Instant::now() < deadline => {
+                            Ok(None)
+                                if Instant::now() < deadline && !cancel.load(Ordering::Acquire) =>
+                            {
                                 std::thread::sleep(Duration::from_millis(5));
                             }
                             _ => {
                                 crate::agy::terminate_group(child, true);
-                                bail!("secret-tool timed out waiting to exit");
+                                if cancel.load(Ordering::Acquire) {
+                                    bail!("Key lookup cancelled");
+                                }
+                                return Err(
+                                    TimeoutError("secret-tool timed out waiting to exit").into()
+                                );
                             }
                         }
                     };
@@ -189,11 +257,10 @@ fn parse_lookup_output(mut raw: Zeroizing<Vec<u8>>) -> Result<Option<Zeroizing<S
     }
 }
 
-pub fn exists(key_name: &str) -> bool {
-    matches!(lookup(key_name), Ok(Some(_)))
-}
-
-pub fn lookup(key_name: &str) -> Result<Option<Zeroizing<String>>> {
+fn run_lookup(key_name: &str, cancel: &AtomicBool) -> Result<LookupRaw> {
+    if cancel.load(Ordering::Acquire) {
+        bail!("Key lookup cancelled");
+    }
     crate::config::validate_key_name(key_name).map_err(|e| anyhow::anyhow!(e))?;
     let mut cmd = secret_tool_cmd();
     cmd.args(["lookup", "service", SERVICE_VALUE, "key", key_name])
@@ -203,18 +270,47 @@ pub fn lookup(key_name: &str) -> Result<Option<Zeroizing<String>>> {
         .stderr(Stdio::null());
     let child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LookupRaw::MissingTool),
         Err(e) => return Err(e).context("Failed to launch secret-tool"),
     };
     let deadline = Instant::now() + TIMEOUT;
-    let (raw, status) = wait_with_stdout_zeroized(child, deadline, MAX_SECRET_BYTES + 2)?;
-    if !status.success() {
-        if status.code() == Some(1) {
-            return Ok(None);
+    let (raw, status) = wait_with_stdout_zeroized(child, deadline, MAX_SECRET_BYTES + 2, cancel)?;
+    Ok(LookupRaw::Completed(raw, status))
+}
+
+pub fn status(key_name: &str) -> KeyStatus {
+    match run_lookup(key_name, &AtomicBool::new(false)) {
+        Ok(LookupRaw::MissingTool) => KeyStatus::Unavailable,
+        Ok(LookupRaw::Completed(raw, exit)) => {
+            if !exit.success() {
+                return classify_exit_code(exit.code(), false);
+            }
+            match parse_lookup_output(raw) {
+                Ok(Some(_)) => classify_exit_code(exit.code(), true),
+                Ok(None) => classify_exit_code(exit.code(), false),
+                Err(err) => classify_lookup_error(&err),
+            }
         }
-        bail!("secret-tool lookup failed ({status})");
+        Err(err) => classify_lookup_error(&err),
     }
-    parse_lookup_output(raw)
+}
+
+pub fn lookup_cancellable(
+    key_name: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<Zeroizing<String>>> {
+    match run_lookup(key_name, cancel)? {
+        LookupRaw::MissingTool => Ok(None),
+        LookupRaw::Completed(raw, exit) => {
+            if !exit.success() {
+                if exit.code() == Some(1) {
+                    return Ok(None);
+                }
+                bail!("secret-tool lookup failed ({exit})");
+            }
+            parse_lookup_output(raw)
+        }
+    }
 }
 
 pub fn store(key_name: &str, secret: &str) -> Result<()> {
@@ -284,16 +380,19 @@ mod tests {
     #[test]
     fn rejects_invalid_key_names() {
         for bad in ["", "-foo", ".hidden", "a/b", "a b", "bad$name"] {
-            assert!(lookup(bad).is_err(), "lookup should reject {bad:?}");
+            assert!(
+                lookup_cancellable(bad, &AtomicBool::new(false)).is_err(),
+                "lookup should reject {bad:?}"
+            );
             assert!(
                 store(bad, "sk-test").is_err(),
                 "store should reject {bad:?}"
             );
             assert!(clear(bad).is_err(), "clear should reject {bad:?}");
-            assert!(!exists(bad));
+            assert_eq!(status(bad), KeyStatus::Unavailable);
         }
         let too_long = "a".repeat(65);
-        assert!(lookup(&too_long).is_err());
+        assert!(lookup_cancellable(&too_long, &AtomicBool::new(false)).is_err());
     }
 
     #[test]
@@ -333,5 +432,28 @@ mod tests {
                 "unexpected env var {name}"
             );
         }
+    }
+
+    #[test]
+    fn classifies_key_status_exit_codes_and_errors() {
+        assert_eq!(classify_exit_code(Some(0), true), KeyStatus::Configured);
+        assert_eq!(classify_exit_code(Some(0), false), KeyStatus::Absent);
+        assert_eq!(classify_exit_code(Some(1), false), KeyStatus::Absent);
+        assert_eq!(classify_exit_code(Some(2), false), KeyStatus::Unavailable);
+        assert_eq!(classify_exit_code(None, false), KeyStatus::Unavailable);
+
+        let timeout_err: anyhow::Error = TimeoutError("secret-tool timed out").into();
+        let other_err = anyhow::anyhow!("spawn failed");
+        assert_eq!(classify_lookup_error(&timeout_err), KeyStatus::Timeout);
+        assert_eq!(classify_lookup_error(&other_err), KeyStatus::Unavailable);
+
+        assert!(KeyStatus::Configured.is_configured());
+        assert!(!KeyStatus::Absent.is_configured());
+        assert!(!KeyStatus::Unavailable.is_configured());
+        assert!(!KeyStatus::Timeout.is_configured());
+        assert_eq!(KeyStatus::Configured.as_str(), "configured");
+        assert_eq!(KeyStatus::Absent.as_str(), "absent");
+        assert_eq!(KeyStatus::Unavailable.as_str(), "unavailable");
+        assert_eq!(KeyStatus::Timeout.as_str(), "timeout");
     }
 }

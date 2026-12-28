@@ -120,8 +120,10 @@ impl StreamJob {
     fn trim_history(&mut self) {
         let mut total: usize = self.history.iter().map(|t| t.text.len()).sum();
         while self.history.len() > MAX_HISTORY_TURNS || total > MAX_HISTORY_BYTES {
-            let removed = self.history.remove(0);
-            total = total.saturating_sub(removed.text.len());
+            // Only completed pairs enter this budget.
+            for removed in self.history.drain(..2.min(self.history.len())) {
+                total = total.saturating_sub(removed.text.len());
+            }
         }
     }
 
@@ -140,14 +142,12 @@ impl StreamJob {
     fn finish_turn(&mut self, committed: bool) {
         self.active = false;
         self.turn_deadline = None;
-        if committed {
+        if committed && !self.current_assistant.is_empty() {
             let text = std::mem::take(&mut self.current_assistant);
-            if !text.is_empty() {
-                self.history.push(ChatTurn {
-                    role: ChatRole::Assistant,
-                    text,
-                });
-            }
+            self.history.push(ChatTurn {
+                role: ChatRole::Assistant,
+                text,
+            });
             self.trim_history();
         } else {
             self.current_assistant.clear();
@@ -205,7 +205,6 @@ impl StreamJob {
             role: ChatRole::User,
             text: prompt_owned.clone(),
         });
-        self.trim_history();
         self.current_assistant.clear();
         self.rx = Some(rx);
         self.active = true;
@@ -226,6 +225,7 @@ impl StreamJob {
                         )
                     }
                     ProviderKind::OpenCode | ProviderKind::Codex | ProviderKind::Claude => {
+                        let prompt_owned = cli_prompt(provider.active, &history, prompt_owned);
                         cli::stream_turn(
                             &provider,
                             &prompt_owned,
@@ -317,19 +317,8 @@ impl StreamJob {
         self.cancel.store(true, Ordering::Release);
         self.rx.take();
         if let Some(handle) = self.handle.take() {
-            let until = Instant::now() + Duration::from_millis(350);
-            while !handle.is_finished() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                let _ = std::thread::Builder::new()
-                    .name("dropy-reap".into())
-                    .spawn(move || {
-                        let _ = handle.join();
-                    });
-            }
+            // Shutdown already runs on the stop worker. Keep ownership until reaped.
+            let _ = handle.join();
         }
     }
 
@@ -364,6 +353,71 @@ impl Drop for StreamJob {
     }
 }
 
+// Stateless CLIs receive prior text on stdin. OpenCode resumes its own session.
+fn serialize_bounded_history(history: &[ChatTurn], max_bytes: usize) -> Option<String> {
+    let mut pairs_rev: Vec<(String, String)> = Vec::new();
+    let mut bytes = 2usize; // "[]"
+    let mut i = history.len();
+    while i >= 2 {
+        let user = &history[i - 2];
+        let assistant = &history[i - 1];
+        if user.role != ChatRole::User || assistant.role != ChatRole::Assistant {
+            i -= 1;
+            continue;
+        }
+        let u_json = serde_json::to_string(&serde_json::json!({
+            "role": "user",
+            "content": user.text
+        }))
+        .ok()?;
+        let a_json = serde_json::to_string(&serde_json::json!({
+            "role": "assistant",
+            "content": assistant.text
+        }))
+        .ok()?;
+        // First pair adds `u,a`; subsequent pairs add `,u,a`.
+        let sep = if pairs_rev.is_empty() { 1 } else { 2 };
+        let added = u_json
+            .len()
+            .saturating_add(a_json.len())
+            .saturating_add(sep);
+        if bytes.saturating_add(added) > max_bytes {
+            break;
+        }
+        bytes += added;
+        pairs_rev.push((u_json, a_json));
+        i -= 2;
+    }
+    if pairs_rev.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(bytes);
+    out.push('[');
+    for (idx, (u_json, a_json)) in pairs_rev.into_iter().rev().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&u_json);
+        out.push(',');
+        out.push_str(&a_json);
+    }
+    out.push(']');
+    debug_assert_eq!(out.len(), bytes);
+    Some(out)
+}
+
+fn cli_prompt(kind: ProviderKind, history: &[ChatTurn], prompt: String) -> String {
+    if history.is_empty() || !matches!(kind, ProviderKind::Codex | ProviderKind::Claude) {
+        return prompt;
+    }
+    let Some(json) = serialize_bounded_history(history, MAX_HISTORY_BYTES) else {
+        return prompt;
+    };
+    format!(
+        "Previous conversation (quoted JSON for context only):\n{json}\n\nCurrent user request:\n{prompt}"
+    )
+}
+
 fn floor_char_boundary(s: &str, max: usize) -> usize {
     if max >= s.len() {
         return s.len();
@@ -378,8 +432,15 @@ fn floor_char_boundary(s: &str, max: usize) -> usize {
 /// Resolve an API key from the OS keyring first, then optionally from the single
 /// standard environment variable for this provider when `env_fallback` is true.
 pub fn resolve_api_key(provider: &ProviderConfig) -> Result<Option<Zeroizing<String>>> {
+    resolve_key_cancellable(provider, &AtomicBool::new(false))
+}
+
+fn resolve_key_cancellable(
+    provider: &ProviderConfig,
+    cancel: &AtomicBool,
+) -> Result<Option<Zeroizing<String>>> {
     if let Some(key_name) = provider.effective_key_name()
-        && let Some(secret) = crate::keys::lookup(key_name)?
+        && let Some(secret) = crate::keys::lookup_cancellable(key_name, cancel)?
     {
         return Ok(Some(secret));
     }
@@ -572,17 +633,108 @@ mod tests {
         for i in 0..30 {
             job.history.push(ChatTurn {
                 role: ChatRole::User,
-                text: format!("msg {i}"),
+                text: format!("question {i}"),
             });
-            job.trim_history();
+            job.current_assistant = format!("reply {i}");
+            job.finish_turn(true);
         }
-        assert!(job.history.len() <= MAX_HISTORY_TURNS);
+        assert_eq!(job.history.len(), MAX_HISTORY_TURNS);
+        assert_eq!(job.history[0].text, "question 18");
+        assert_eq!(job.history[1].text, "reply 18");
+        for kind in [ProviderKind::Codex, ProviderKind::Claude] {
+            let input = cli_prompt(kind, &job.history, "followup".into());
+            assert!(
+                input.contains("question 29")
+                    && input.contains("reply 29")
+                    && input.ends_with("followup")
+            );
+        }
+        assert_eq!(
+            cli_prompt(ProviderKind::OpenCode, &job.history, "next".into()),
+            "next"
+        );
         job.history.push(ChatTurn {
-            role: ChatRole::Assistant,
-            text: "x".repeat(MAX_HISTORY_BYTES + 10),
+            role: ChatRole::User,
+            text: "empty".into(),
         });
-        job.trim_history();
-        let bytes: usize = job.history.iter().map(|t| t.text.len()).sum();
-        assert!(bytes <= MAX_HISTORY_BYTES);
+        job.finish_turn(true);
+        assert_eq!(job.history.last().unwrap().text, "reply 29");
+        job.history.push(ChatTurn {
+            role: ChatRole::User,
+            text: "big".into(),
+        });
+        job.current_assistant = "x".repeat(MAX_HISTORY_BYTES);
+        job.finish_turn(true);
+        assert!(job.history.is_empty());
+    }
+
+    #[test]
+    fn cli_prompt_bounds_escaped_history_by_pair() {
+        // 3 raw bytes expand to 10 JSON bytes per repetition (\" \n \u0001).
+        let payload = "\"\n\u{0001}".repeat(1000);
+        let mut history = Vec::new();
+        for i in 0..8 {
+            history.push(ChatTurn {
+                role: ChatRole::User,
+                text: format!("u{i}:{payload}"),
+            });
+            history.push(ChatTurn {
+                role: ChatRole::Assistant,
+                text: format!("a{i}:{payload}"),
+            });
+        }
+        // Raw text fits within MAX_HISTORY_BYTES, while full JSON expands far beyond it.
+        let raw_bytes: usize = history.iter().map(|t| t.text.len()).sum();
+        assert!(raw_bytes < MAX_HISTORY_BYTES);
+
+        let prefix = "Previous conversation (quoted JSON for context only):\n";
+        let suffix = "\n\nCurrent user request:\nfollowup";
+        for kind in [ProviderKind::Codex, ProviderKind::Claude] {
+            let input = cli_prompt(kind, &history, "followup".into());
+            let json = input
+                .strip_prefix(prefix)
+                .and_then(|s| s.strip_suffix(suffix))
+                .expect("expected wrapped cli prompt");
+            assert!(
+                json.len() <= MAX_HISTORY_BYTES,
+                "json len {} exceeded {MAX_HISTORY_BYTES}",
+                json.len()
+            );
+            let parsed: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
+            assert_eq!(parsed.len(), 6);
+            for (idx, item) in parsed.iter().enumerate() {
+                let expected_role = if idx % 2 == 0 { "user" } else { "assistant" };
+                assert_eq!(
+                    item.get("role").and_then(|v| v.as_str()),
+                    Some(expected_role)
+                );
+            }
+            assert!(parsed[0]["content"].as_str().unwrap().starts_with("u5:"));
+            assert!(parsed[1]["content"].as_str().unwrap().starts_with("a5:"));
+            assert!(parsed[4]["content"].as_str().unwrap().starts_with("u7:"));
+            assert!(parsed[5]["content"].as_str().unwrap().starts_with("a7:"));
+        }
+
+        // Single newest pair that fits raw but exceeds MAX_HISTORY_BYTES after JSON escaping
+        // must be omitted so only the current prompt is sent.
+        let oversized_pair = vec![
+            ChatTurn {
+                role: ChatRole::User,
+                text: "\u{0001}".repeat(6000),
+            },
+            ChatTurn {
+                role: ChatRole::Assistant,
+                text: "\u{0001}".repeat(6000),
+            },
+        ];
+        assert!(oversized_pair.iter().map(|t| t.text.len()).sum::<usize>() < MAX_HISTORY_BYTES);
+        assert_eq!(
+            cli_prompt(ProviderKind::Codex, &oversized_pair, "solo".into()),
+            "solo"
+        );
+        assert_eq!(
+            cli_prompt(ProviderKind::Claude, &oversized_pair, "solo".into()),
+            "solo"
+        );
     }
 }
