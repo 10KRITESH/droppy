@@ -51,7 +51,7 @@ impl State {
         }
         let ctrl = active(xkb::MOD_NAME_CTRL);
         if ctrl && matches!(sym, k::KEY_q | k::KEY_Q) {
-            self.done = true;
+            self.request_quit(now);
             return;
         }
         if ctrl && sym == k::KEY_comma {
@@ -405,7 +405,7 @@ impl State {
                         }
                     }
                     Hit::Level(i) => self.app.choose(self.app.ui.picker.first_level() + i),
-                    Hit::Close => self.done = true,
+                    Hit::Close => self.request_quit(now),
                     Hit::Details => self.app.ui.toggle_details(),
                     Hit::Send if self.app.ui.chat.waiting => {
                         self.app.cancel_turn();

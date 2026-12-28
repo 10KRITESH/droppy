@@ -87,19 +87,57 @@ fn run_overlay(
     Ok(bytes)
 }
 
-pub fn overlay_running() -> bool {
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverlayStatus {
+    pub running: bool,
+    pub auto_approve: bool,
+    pub waiting: bool,
+    pub active_grants: usize,
+    pub model: Option<String>,
+}
+
+pub fn overlay_status() -> OverlayStatus {
     let Ok(bytes) = run_overlay(&["--status"], None, MAX_STATUS_BYTES, STATUS_TIMEOUT) else {
-        return false;
+        return OverlayStatus::default();
     };
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|v| {
-            v.get("status")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        })
-        .as_deref()
-        == Some("running")
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return OverlayStatus::default();
+    };
+    if v.get("status").and_then(serde_json::Value::as_str) != Some("running") {
+        return OverlayStatus::default();
+    }
+    let model = v
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    OverlayStatus {
+        running: true,
+        auto_approve: v
+            .get("auto_approve")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        waiting: v
+            .get("waiting")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        active_grants: v
+            .get("active_grants")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
+        model,
+    }
+}
+
+pub fn revoke_grants() -> Result<()> {
+    run_overlay(&["--revoke-grants"], None, MAX_STATUS_BYTES, STATUS_TIMEOUT)?;
+    Ok(())
+}
+
+pub fn cancel_task() -> Result<()> {
+    run_overlay(&["--cancel-task"], None, MAX_STATUS_BYTES, STATUS_TIMEOUT)?;
+    Ok(())
 }
 
 pub fn open_overlay() -> Result<()> {

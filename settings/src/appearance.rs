@@ -1,12 +1,68 @@
 use super::*;
 use crate::wallpaper::{material_card, wallpaper_thumb};
 
-const MATERIALS: [(Material, &str); 4] = [
+const MATERIALS: [(Material, &str); 5] = [
     (Material::Frost, "Frost"),
     (Material::Clear, "Clear"),
     (Material::Smoke, "Smoke"),
     (Material::Opal, "Opal"),
+    (Material::Solid, "Solid"),
 ];
+
+const MAX_PRESETS: usize = 12;
+
+fn starter_looks() -> [(&'static str, &'static str, Appearance); 3] {
+    [
+        (
+            "Quiet Graphite",
+            "Smoke · 82%",
+            Appearance {
+                material: Material::Smoke,
+                opacity: 82,
+                blur: 18,
+                border_opacity: 75,
+                ..Appearance::default()
+            },
+        ),
+        (
+            "Airy Clear",
+            "Clear · 40%",
+            Appearance {
+                material: Material::Clear,
+                opacity: 40,
+                blur: 14,
+                border_opacity: 85,
+                ..Appearance::default()
+            },
+        ),
+        (
+            "Daylight Frost",
+            "Frost · 76%",
+            Appearance {
+                material: Material::Frost,
+                opacity: 76,
+                blur: 20,
+                border_opacity: 90,
+                ..Appearance::default()
+            },
+        ),
+    ]
+}
+
+fn anchor_label(anchor: Anchor) -> &'static str {
+    match anchor {
+        Anchor::Top => "Top",
+        Anchor::Center => "Center",
+        Anchor::Bottom => "Bottom",
+    }
+}
+
+fn material_label(material: Material) -> &'static str {
+    MATERIALS
+        .iter()
+        .find(|(m, _)| *m == material)
+        .map_or("Clear", |(_, name)| *name)
+}
 
 const WALLPAPERS: [(usize, &str); 3] = [(0, "Silk"), (1, "Sunrise"), (2, "Graphite")];
 
@@ -121,15 +177,16 @@ impl Settings {
             cx,
         );
 
-        let mut material_row = h_flex().gap_2p5();
+        let mut material_row = h_flex().gap_2();
         for (idx, (material, name)) in MATERIALS.into_iter().enumerate() {
             let active = a.material == material;
             material_row = material_row.child(
                 v_flex()
                     .id(("material", idx))
                     .flex_1()
-                    .gap_2()
-                    .p_2()
+                    .min_w_0()
+                    .gap_1p5()
+                    .p_1p5()
                     .rounded(theme.radius)
                     .border_1()
                     .when(active, |d| {
@@ -144,7 +201,7 @@ impl Settings {
                     .child(
                         div()
                             .w_full()
-                            .h(px(56.))
+                            .h(px(48.))
                             .rounded_md()
                             .overflow_hidden()
                             .border_1()
@@ -239,6 +296,181 @@ impl Settings {
             Tag::warning().outline().small().child("Low")
         };
 
+        let mut starter_row = h_flex().gap_2();
+        for (idx, (name, meta, look)) in starter_looks().into_iter().enumerate() {
+            let active = self.draft.appearance.as_ref() == Some(&look);
+            starter_row = starter_row.child(
+                v_flex()
+                    .id(("starter-look", idx))
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .when(active, |d| {
+                        d.bg(theme.accent)
+                            .border_color(theme.foreground.opacity(0.4))
+                    })
+                    .when(!active, |d| {
+                        d.bg(theme.group_box)
+                            .border_color(theme.border)
+                            .hover(|d| d.bg(theme.muted))
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .truncate()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(meta),
+                    )
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        s.push_undo();
+                        s.draft.appearance = Some(look.clone());
+                        s.sync_controls(window, cx);
+                    })),
+            );
+        }
+
+        let preset_input = self.preset_name.read(cx).value();
+        let preset_trimmed = preset_input.trim();
+        let preset_candidate = AppearancePreset {
+            name: preset_trimmed.to_owned(),
+            appearance: a.clone(),
+        };
+        let preset_duplicate = !preset_trimmed.is_empty()
+            && self
+                .draft
+                .presets
+                .iter()
+                .any(|p| p.name.trim().eq_ignore_ascii_case(preset_trimmed));
+        let presets_full = self.draft.presets.len() >= MAX_PRESETS;
+        let can_save_preset = !presets_full && !preset_duplicate && preset_candidate.valid();
+
+        let mut presets_group = surface_group(cx).child(
+            h_flex()
+                .gap_2()
+                .px_4()
+                .py_2p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&self.preset_name).cleanable(true)),
+                )
+                .child(
+                    Button::new("save-preset")
+                        .outline()
+                        .small()
+                        .label("Save current")
+                        .disabled(!can_save_preset)
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            let name = s.preset_name.read(cx).value().trim().to_owned();
+                            let candidate = AppearancePreset {
+                                name,
+                                appearance: s.appearance_ref(),
+                            };
+                            if s.draft.presets.len() >= MAX_PRESETS
+                                || !candidate.valid()
+                                || s.draft
+                                    .presets
+                                    .iter()
+                                    .any(|p| p.name.trim().eq_ignore_ascii_case(&candidate.name))
+                            {
+                                return;
+                            }
+                            s.push_undo();
+                            s.draft.presets.push(candidate);
+                            s.preset_name
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                            cx.notify();
+                        })),
+                ),
+        );
+        for (idx, preset) in self.draft.presets.iter().enumerate() {
+            presets_group = presets_group.child(pages::divider(cx));
+            let name_owned = preset.name.clone();
+            let look_owned = preset.appearance.clone();
+            let meta = format!(
+                "{} · {}% · {}",
+                material_label(preset.appearance.material),
+                preset.appearance.opacity,
+                anchor_label(preset.appearance.anchor),
+            );
+            let apply_id: ElementId =
+                ElementId::Name(format!("apply-preset:{idx}:{name_owned}").into());
+            let remove_id: ElementId =
+                ElementId::Name(format!("remove-preset:{idx}:{name_owned}").into());
+            presets_group = presets_group.child(
+                h_flex()
+                    .min_h_12()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(name_owned.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(meta),
+                            ),
+                    )
+                    .child(
+                        Button::new(apply_id)
+                            .outline()
+                            .xsmall()
+                            .label("Apply")
+                            .on_click(cx.listener(move |s, _, window, cx| {
+                                s.push_undo();
+                                s.draft.appearance = Some(look_owned.clone());
+                                s.sync_controls(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(remove_id)
+                            .ghost()
+                            .xsmall()
+                            .label("Delete")
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if let Some(pos) =
+                                    s.draft.presets.iter().position(|p| p.name == name_owned)
+                                {
+                                    s.push_undo();
+                                    s.draft.presets.remove(pos);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
+
+        let preset_note = if presets_full {
+            Some("Maximum of 12 presets saved. Delete one to add another.")
+        } else if preset_duplicate {
+            Some("A preset with this name already exists.")
+        } else {
+            None
+        };
+
         let glass = surface_group(cx)
             .child(
                 self.slider_row_opts(
@@ -263,13 +495,47 @@ impl Settings {
             .child(pages::divider(cx))
             .child(self.slider_row(SliderId::CornerRadius, "Corner radius", cx))
             .child(pages::divider(cx))
-            .child(self.slider_row(SliderId::Shadow, "Shadow", cx));
+            .child(self.slider_row(SliderId::Shadow, "Shadow", cx))
+            .child(pages::divider(cx))
+            .child(self.slider_row_opts(
+                SliderId::BorderOpacity,
+                "Border opacity",
+                Some("Strength of the outer hairline rim."),
+                None,
+                false,
+                cx,
+            ))
+            .child(pages::divider(cx))
+            .child(self.slider_row(SliderId::PanelWidth, "Panel width", cx));
 
         let motion = surface_group(cx)
+            .child(pages::row_item(
+                cx,
+                "Anchor",
+                Some("Vertical position of the overlay on the active monitor."),
+                self.segmented(
+                    "panel-anchor",
+                    &[
+                        ("Top", Anchor::Top),
+                        ("Center", Anchor::Center),
+                        ("Bottom", Anchor::Bottom),
+                    ],
+                    a.anchor,
+                    |s, anchor, cx| {
+                        if s.appearance_ref().anchor != anchor {
+                            s.push_undo();
+                            s.appearance().anchor = anchor;
+                            s.refresh(cx);
+                        }
+                    },
+                    cx,
+                ),
+            ))
+            .child(pages::divider(cx))
             .child(self.slider_row_opts(
                 SliderId::TopMargin,
                 "Top margin",
-                Some("Adds space below the top edge above 16 px."),
+                Some("Adds edge spacing for Top and Bottom anchors."),
                 None,
                 false,
                 cx,
@@ -285,6 +551,32 @@ impl Settings {
                     a.reduce_motion,
                     cx,
                 ),
+            );
+
+        let accent_group = surface_group(cx)
+            .child(self.toggle_row(
+                "follow-ryoku-colors",
+                "Follow Ryoku colors",
+                "Uses the active Ryoku palette when no custom accent is picked.",
+                a.follow_ryoku_colors,
+                |s, v| s.appearance().follow_ryoku_colors = v,
+                cx,
+            ))
+            .child(pages::divider(cx))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .min_h_12()
+                    .px_4()
+                    .py_2p5()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("Accent color"),
+                    )
+                    .child(accent_row),
             );
 
         v_flex()
@@ -322,6 +614,22 @@ impl Settings {
             .child(
                 v_flex()
                     .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(section_title(cx, "Presets"))
+                            .child(hint(
+                                cx,
+                                format!("{} / {} saved", self.draft.presets.len(), MAX_PRESETS),
+                            )),
+                    )
+                    .child(starter_row)
+                    .child(presets_group)
+                    .when_some(preset_note, |d, msg| d.child(hint(cx, msg))),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
                     .child(section_title(cx, "Surface"))
                     .child(glass),
             )
@@ -332,23 +640,10 @@ impl Settings {
                     .child(motion),
             )
             .child(
-                v_flex().gap_2().child(section_title(cx, "Accent")).child(
-                    surface_group(cx).child(
-                        h_flex()
-                            .justify_between()
-                            .min_h_12()
-                            .px_4()
-                            .py_2p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child("Accent color"),
-                            )
-                            .child(accent_row),
-                    ),
-                ),
+                v_flex()
+                    .gap_2()
+                    .child(section_title(cx, "Accent"))
+                    .child(accent_group),
             )
     }
 }

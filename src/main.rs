@@ -35,6 +35,8 @@ fn main() -> Result<()> {
             Err(std::process::Command::new(exe).exec().into())
         }
         Some("--reload") => wayland::run(ipc::Command::Reload),
+        Some("--revoke-grants") => wayland::run(ipc::Command::RevokeGrants),
+        Some("--cancel-task") => wayland::run(ipc::Command::CancelTask),
         Some("--settings-preview") => {
             use std::io::Read;
             let (appearance, expanded): (Option<config::Appearance>, bool) =
@@ -56,7 +58,7 @@ fn main() -> Result<()> {
         Some("--preview") => devtools::preview(args.get(2).map(std::path::Path::new)),
         Some("--bench") => devtools::benchmark(),
         _ => anyhow::bail!(
-            "Usage: dropy [--toggle | --with-screen | --region | --status | --settings | --reload | --quit | --preview frames-directory | --bench]"
+            "Usage: dropy [--toggle | --with-screen | --region | --status | --settings | --reload | --revoke-grants | --cancel-task | --quit | --preview frames-directory | --bench]"
         ),
     }
 }

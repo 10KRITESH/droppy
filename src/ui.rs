@@ -95,7 +95,11 @@ pub struct Bounds {
 }
 impl Bounds {
     pub fn new(show: f32, expand: f32) -> Self {
-        let w = ((374. + 146. * expand) * (0.25 + 0.75 * show)).round();
+        Self::with_panel_width(show, expand, 520.)
+    }
+    pub fn with_panel_width(show: f32, expand: f32, panel_width: f32) -> Self {
+        let target_w = panel_width.clamp(420., 580.);
+        let w = ((374. + (target_w - 374.) * expand) * (0.25 + 0.75 * show)).round();
         let h = ((60. + 56. * expand) * (0.38 + 0.62 * show)).round();
         Self {
             x: ((WIDTH as f32 - w) / 2.).round(),
@@ -238,6 +242,8 @@ pub struct Style {
     pub opacity: u8,
     pub corner_radius: f32,
     pub shadow: f32,
+    pub border_opacity: f32,
+    pub panel_width: f32,
     pub surface: [u8; 3],
     pub ink: [u8; 3],
     pub blue: [u8; 3],
@@ -277,12 +283,14 @@ impl Style {
         self.contrast |= prefs.high_contrast;
         self.corner_radius = prefs.corner_radius.clamp(16, 32) as f32;
         self.shadow = prefs.shadow.min(100) as f32 / 100.;
+        self.border_opacity = prefs.border_opacity.min(100) as f32 / 100.;
+        self.panel_width = prefs.panel_width.clamp(420, 580) as f32;
         if prefs.reduce_motion {
             self.speed = 0.;
         } else {
             self.speed *= prefs.animation_speed.min(200) as f32 / 100.;
         }
-        self.opacity = if self.contrast {
+        self.opacity = if self.contrast || prefs.material == Material::Solid {
             100
         } else {
             prefs.opacity.min(100)
@@ -292,6 +300,7 @@ impl Style {
             Material::Clear => [14, 16, 20],
             Material::Smoke => [14, 17, 24],
             Material::Opal => [219, 207, 249],
+            Material::Solid => [20, 22, 26],
         };
         let light = matches!(prefs.material, Material::Frost | Material::Opal);
         self.ink = match (light, self.contrast) {
@@ -300,6 +309,9 @@ impl Style {
             (false, true) => [255; 3],
             (false, false) => [238, 244, 255],
         };
+        if !prefs.follow_ryoku_colors {
+            self.blue = [106, 179, 214];
+        }
         if let Some(accent) = &prefs.accent {
             self.blue = parse_hex_color(accent, 0x79e4f4);
         }
@@ -355,6 +367,8 @@ impl Style {
             opacity: 100,
             corner_radius: 26.,
             shadow: 1.,
+            border_opacity: 1.,
+            panel_width: 520.,
             surface: color(palette.background.as_deref(), 0x0a0c0f),
             ink: color(palette.foreground.as_deref(), 0xe0e1e7),
             blue: color(palette.primary.as_deref(), 0x9ec8fb),
@@ -617,6 +631,9 @@ pub struct Ui {
     pub picker: crate::models::Picker,
     pub attachment: Attachment,
     pub auto_approve: bool,
+    pub show_tool_activity: bool,
+    pub auto_scroll: bool,
+    pub show_attachment_size: bool,
     pub refreshing: bool,
     pub caret_on: bool,
     pub copied_block: Option<std::sync::Arc<str>>,
@@ -650,6 +667,9 @@ impl Ui {
             hovered_url: None,
             attachment: Attachment::None,
             auto_approve: false,
+            show_tool_activity: true,
+            auto_scroll: true,
+            show_attachment_size: true,
             refreshing: false,
             caret_on: true,
             copied_block: None,
@@ -788,7 +808,9 @@ impl Ui {
         self.chat.uncertain = false;
         self.chat.approval = None;
         self.approval_expanded = false;
-        self.chat.scroll = 0;
+        if self.auto_scroll {
+            self.chat.scroll = 0;
+        }
         self.chat.answer.clear();
         sanitize_into(&mut self.chat.answer, &message, MAX_ANSWER_CHARS);
     }
@@ -860,6 +882,40 @@ mod tests {
             ..Default::default()
         });
         assert!((clamped.speed - 1.).abs() < 1e-6);
+
+        let solid = Style::load().with_appearance(&Appearance {
+            material: Material::Solid,
+            opacity: 30,
+            border_opacity: 40,
+            panel_width: 560,
+            follow_ryoku_colors: false,
+            ..Default::default()
+        });
+        assert_eq!(solid.opacity, 100);
+        assert_eq!(solid.surface, [20, 22, 26]);
+        assert_eq!(solid.blue, [106, 179, 214]);
+        assert!((solid.border_opacity - 0.4).abs() < 1e-6);
+        assert_eq!(solid.panel_width, 560.);
+
+        let narrow = Bounds::with_panel_width(1., 1., 420.);
+        assert_eq!(narrow.w, 420.);
+        assert_eq!(narrow.x, ((WIDTH as f32 - 420.) / 2.).round());
+        assert_eq!(Bounds::with_panel_width(1., 1., 900.).w, 580.);
+        assert_eq!(
+            Bounds::with_panel_width(1., 1., 520.).w,
+            Bounds::new(1., 1.).w
+        );
+
+        let now = Instant::now();
+        let mut ui = Ui::new(solid, now);
+        assert!(ui.show_tool_activity && ui.auto_scroll && ui.show_attachment_size);
+        ui.auto_scroll = false;
+        ui.chat.scroll = 4;
+        ui.answered("done".into(), false);
+        assert_eq!(ui.chat.scroll, 4);
+        ui.auto_scroll = true;
+        ui.answered("done again".into(), false);
+        assert_eq!(ui.chat.scroll, 0);
     }
 
     #[test]

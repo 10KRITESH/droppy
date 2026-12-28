@@ -23,6 +23,8 @@ pub enum Command {
     Toggle,
     ToggleWithScreen,
     ToggleRegion,
+    RevokeGrants,
+    CancelTask,
     Quit,
     Reload,
     Status,
@@ -38,6 +40,8 @@ pub enum Reply {
         waiting: bool,
         model: String,
         auto_approve: bool,
+        #[serde(default)]
+        active_grants: usize,
     },
 }
 
@@ -96,7 +100,14 @@ pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
         .context("Set instance lockfile permissions")?;
     match lock.try_lock() {
         Ok(()) => {
-            if matches!(cmd, Command::Quit | Command::Status | Command::Reload) {
+            if matches!(
+                cmd,
+                Command::Quit
+                    | Command::Status
+                    | Command::Reload
+                    | Command::RevokeGrants
+                    | Command::CancelTask
+            ) {
                 return Ok(OpenOutcome::NotRunning);
             }
             // Clear any stale socket left behind by an earlier crash.
@@ -299,6 +310,7 @@ mod tests {
                     waiting: false,
                     model: "gemini-helium-low".into(),
                     auto_approve: false,
+                    active_grants: 0,
                 }
             });
             if !received.is_empty() {

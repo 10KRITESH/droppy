@@ -144,6 +144,8 @@ fn dismissal_discards_ready_and_pending_images_even_during_fade() {
         jpeg_b64: "synthetic".into(),
         window_label: None,
         thumb: Box::new([1; 4]),
+        dims: (0, 0),
+        jpeg_bytes: 0,
     });
     st.app.ui.set_expanded(now, false);
     st.pending_capture = Some(crate::capture::CaptureRequest::Region);
@@ -169,6 +171,8 @@ fn collapsed_ready_attachment_expands_before_send_and_revokes_approval() {
         jpeg_b64: "synthetic".into(),
         window_label: None,
         thumb: Box::new([1; 4]),
+        dims: (0, 0),
+        jpeg_bytes: 0,
     });
     app.ui.set_expanded(now, false);
     app.submit(now);
@@ -325,6 +329,8 @@ fn startup_auto_approve_default_cleared_on_image_turn() {
         jpeg_b64: "synthetic".into(),
         window_label: None,
         thumb: Box::new([1; 4]),
+        dims: (0, 0),
+        jpeg_bytes: 0,
     });
     app.ui.picker.active.id = "--invalid".into();
     app.submit(now);
@@ -390,6 +396,8 @@ fn image_turn_after_toggled_off_auto_approve_clears_conversation() {
         jpeg_b64: "synthetic".into(),
         window_label: None,
         thumb: Box::new([1; 4]),
+        dims: (0, 0),
+        jpeg_bytes: 0,
     });
     app.ui.picker.active.id = "--invalid".into();
     app.submit(now);
@@ -485,6 +493,14 @@ fn configured_expansion_and_reload_preserve_active_turn_and_security_policy() {
             high_contrast: true,
             ..Default::default()
         }),
+        new_chat_on_open: true,
+        confirm_quit_active: true,
+        prewarm_session: false,
+        auto_scroll: false,
+        show_tool_activity: false,
+        capture_delay_ms: 500,
+        warn_region_capture: false,
+        show_attachment_size: false,
         auto_approve_default: true,
         screen_capture: ScreenMode::Auto,
         camera_mode: CameraMode::Region,
@@ -496,6 +512,17 @@ fn configured_expansion_and_reload_preserve_active_turn_and_security_policy() {
     });
     assert!(st.app.dirty && st.app.ui.style.contrast);
     assert_eq!(st.app.ui.style.speed, 0.);
+    assert!(st.app.config.new_chat_on_open);
+    assert!(st.app.config.confirm_quit_active);
+    assert!(!st.app.config.prewarm_session);
+    assert!(!st.app.config.auto_scroll);
+    assert!(!st.app.config.show_tool_activity);
+    assert_eq!(st.app.config.capture_delay_ms, 500);
+    assert!(!st.app.config.warn_region_capture);
+    assert!(!st.app.config.show_attachment_size);
+    assert!(!st.app.ui.auto_scroll);
+    assert!(!st.app.ui.show_tool_activity);
+    assert!(!st.app.ui.show_attachment_size);
     assert!(st.app.config.notify_on_permission);
     assert_eq!(st.app.config.camera_mode, CameraMode::Region);
     assert_eq!(st.app.config.jpeg_quality, 92);
@@ -561,4 +588,93 @@ fn background_notices_are_opt_in_content_free_and_edge_triggered() {
         Some("Background task ended")
     );
     assert_eq!(st.background_notice(false, false, None), None);
+}
+
+#[test]
+fn confirm_quit_active_requires_two_presses_when_waiting() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.app.config.confirm_quit_active = true;
+
+    // Idle quits immediately.
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+    let mut kb = xkb::State::new(&map);
+    kb.update_mask(4, 0, 0, 0, 0, 0);
+    st.keyboard = Some(kb);
+    st.press(16);
+    assert!(st.done);
+
+    // Waiting requires a second press within 4s (Ctrl+Q).
+    st.done = false;
+    st.app.ui.insert(now, "long task");
+    st.app.ui.submitted(now);
+    st.press(16);
+    assert!(!st.done);
+    assert!(st.confirm_quit_until.is_some());
+    assert_eq!(
+        st.app.ui.notice.map(|(msg, _)| msg),
+        Some("Task running — press again to quit")
+    );
+    st.press(16);
+    assert!(st.done);
+
+    // Close button honors confirm_quit_active too, and expiry resets confirmation.
+    st.done = false;
+    st.confirm_quit_until = None;
+    st.request_quit(now);
+    assert!(!st.done);
+    st.request_quit(now + Duration::from_secs(5));
+    assert!(!st.done);
+    st.bounds = Bounds::new(1., 1.);
+    st.motion((st.bounds.x + st.bounds.w - 29.) as f64, (TOP + 30.) as f64);
+    st.click(true);
+    st.click(false);
+    assert!(st.done);
+}
+
+#[test]
+fn ipc_revoke_grants_and_cancel_task() {
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(Style::load(), now));
+    st.app.conversation = Some("active".into());
+
+    // Idle CancelTask is a no-op.
+    assert_eq!(
+        st.handle_ipc(ipc::Command::CancelTask, true, false),
+        ipc::Reply::Ok
+    );
+    assert_eq!(st.app.conversation.as_deref(), Some("active"));
+
+    // RevokeGrants clears session grant flag, notifies, and reports 0 active grants.
+    assert_eq!(
+        st.handle_ipc(ipc::Command::RevokeGrants, true, false),
+        ipc::Reply::Ok
+    );
+    assert_eq!(
+        st.app.ui.notice.map(|(msg, _)| msg),
+        Some("Session grants revoked")
+    );
+    assert_eq!(
+        st.handle_ipc(ipc::Command::Status, true, false),
+        ipc::Reply::Running {
+            visible: true,
+            waiting: false,
+            model: st.app.ui.picker.active.id.clone(),
+            auto_approve: false,
+            active_grants: 0,
+        }
+    );
+
+    // CancelTask cancels an active turn.
+    st.app.ui.insert(now, "working");
+    st.app.ui.submitted(now);
+    assert_eq!(
+        st.handle_ipc(ipc::Command::CancelTask, true, false),
+        ipc::Reply::Ok
+    );
+    assert!(!st.app.ui.chat.waiting);
+    assert!(st.app.conversation.is_none());
 }

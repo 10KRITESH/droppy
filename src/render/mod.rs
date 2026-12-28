@@ -505,16 +505,41 @@ impl Layout {
             .started
             .map_or(0, |start| now.saturating_duration_since(start).as_secs());
         self.measure(f, ui, now);
+        if ui.chat.waiting
+            && ui.chat.answer.is_empty()
+            && let Some(blk) = self.blocks.last_mut()
+            && blk.kind == Kind::Waiting
+        {
+            let want = if ui.tool && ui.show_tool_activity {
+                "Using tools"
+            } else {
+                "Thinking"
+            };
+            let current = blk
+                .rows
+                .first()
+                .and_then(|r| r.first())
+                .map(|p| p.text.as_str());
+            if current != Some(want) {
+                *blk = build_plain_block(f, Kind::Waiting, want, blk.top);
+            }
+        }
         let rows = self.prepare(f, &ui.draft);
         let chip_h = if !ui.picker.open && ui.attachment.visible() {
             42.
         } else {
             0.
         };
+        let panel_w = ui.style.panel_width.clamp(420., 580.);
         let approval_h = if !ui.picker.open
             && let Some(req) = ui.chat.approval.as_ref()
         {
-            widgets::approval_height(f, req, Bounds::new(show, e).w, ui.approval_expanded)
+            widgets::approval_height(
+                f,
+                req,
+                Bounds::with_panel_width(show, e, panel_w).w,
+                ui.approval_expanded,
+            )
         } else {
             0.
         };
@@ -535,7 +560,7 @@ impl Layout {
         };
         let resize = self.resize.get_or_insert_with(|| Motion::zero(now));
         resize.go(now, extra / 232., 375. * ui.style.speed);
-        let mut b = Bounds::new(show, e);
+        let mut b = Bounds::with_panel_width(show, e, panel_w);
         b.chip_h = chip_h;
         b.approval_h = approval_h;
         if !ui.picker.open {
@@ -620,7 +645,8 @@ impl Layout {
             }
             return b;
         }
-        let chat_alpha = a * ((e - 0.85) / 0.15).clamp(0., 1.) * ((b.w - 490.) / 30.).clamp(0., 1.);
+        let chat_alpha =
+            a * ((e - 0.85) / 0.15).clamp(0., 1.) * ((b.w - (panel_w - 30.)) / 30.).clamp(0., 1.);
         if chat_alpha > 0. {
             transcript::draw_grouped(
                 p,
@@ -891,5 +917,47 @@ mod tests {
         style.contrast = true;
         let mut cache = None;
         shell::draw(&mut p, Bounds::new(1., 1.), &style, 1., 1., &mut cache);
+    }
+
+    #[test]
+    fn hides_tool_activity_and_respects_panel_width() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        style.panel_width = 420.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "hello");
+        ui.submitted(now);
+        ui.tool = true;
+        ui.show_tool_activity = true;
+        let b = layout.draw(&mut p, &mut f, &ui, now);
+        assert_eq!(b.w, 420.);
+        assert!(
+            layout
+                .blocks
+                .iter()
+                .flat_map(Block::row_texts)
+                .any(|s| s == "Using tools")
+        );
+        ui.show_tool_activity = false;
+        layout.draw(&mut p, &mut f, &ui, now);
+        assert!(
+            layout
+                .blocks
+                .iter()
+                .flat_map(Block::row_texts)
+                .any(|s| s == "Thinking")
+        );
+        assert!(
+            !layout
+                .blocks
+                .iter()
+                .flat_map(Block::row_texts)
+                .any(|s| s == "Using tools")
+        );
     }
 }

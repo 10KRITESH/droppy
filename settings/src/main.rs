@@ -2,9 +2,11 @@
 mod appearance;
 #[path = "../../src/config.rs"]
 mod config;
+mod diagnostics;
 mod pages;
 mod persistence;
 mod preview;
+mod prompts;
 mod theme;
 mod wallpaper;
 
@@ -14,7 +16,10 @@ mod log {
     }
 }
 
-use config::{Appearance, CameraMode, Config, EscapeMode, Material, ScreenMode};
+use config::{
+    Anchor, Appearance, AppearancePreset, CameraMode, Config, EscapeMode, Material, PromptAttach,
+    QuickPrompt, ScreenMode,
+};
 use gpui_kit::{
     assets::IconName,
     component::{
@@ -31,7 +36,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use preview::{Request, texture};
+use preview::{OverlayStatus, Request, texture};
 use std::{sync::Arc, time::Duration};
 
 const MAX_UNDO: usize = 20;
@@ -47,21 +52,27 @@ pub(crate) enum SliderId {
     Blur = 1,
     CornerRadius = 2,
     Shadow = 3,
-    TopMargin = 4,
-    AnimationSpeed = 5,
-    JpegQuality = 6,
-    MaxImageWidth = 7,
-    PermissionTimeout = 8,
+    BorderOpacity = 4,
+    TopMargin = 5,
+    PanelWidth = 6,
+    AnimationSpeed = 7,
+    CaptureDelay = 8,
+    JpegQuality = 9,
+    MaxImageWidth = 10,
+    PermissionTimeout = 11,
 }
 
-const SLIDER_COUNT: usize = 9;
+const SLIDER_COUNT: usize = 12;
 const ALL_SLIDERS: [SliderId; SLIDER_COUNT] = [
     SliderId::Opacity,
     SliderId::Blur,
     SliderId::CornerRadius,
     SliderId::Shadow,
+    SliderId::BorderOpacity,
     SliderId::TopMargin,
+    SliderId::PanelWidth,
     SliderId::AnimationSpeed,
+    SliderId::CaptureDelay,
     SliderId::JpegQuality,
     SliderId::MaxImageWidth,
     SliderId::PermissionTimeout,
@@ -74,8 +85,11 @@ impl SliderId {
             SliderId::Blur => (0., 64., 1.),
             SliderId::CornerRadius => (16., 32., 1.),
             SliderId::Shadow => (0., 100., 1.),
+            SliderId::BorderOpacity => (0., 100., 1.),
             SliderId::TopMargin => (0., 80., 2.),
+            SliderId::PanelWidth => (420., 580., 10.),
             SliderId::AnimationSpeed => (0., 200., 5.),
+            SliderId::CaptureDelay => (0., 5000., 250.),
             SliderId::JpegQuality => (60., 95., 1.),
             SliderId::MaxImageWidth => (640., 3840., 10.),
             SliderId::PermissionTimeout => (2., 30., 1.),
@@ -84,10 +98,17 @@ impl SliderId {
 
     pub(crate) fn unit(self) -> &'static str {
         match self {
-            SliderId::Opacity | SliderId::Shadow | SliderId::AnimationSpeed => "%",
-            SliderId::Blur | SliderId::CornerRadius | SliderId::TopMargin => "px",
-            SliderId::JpegQuality => "%",
-            SliderId::MaxImageWidth => "px",
+            SliderId::Opacity
+            | SliderId::Shadow
+            | SliderId::BorderOpacity
+            | SliderId::AnimationSpeed
+            | SliderId::JpegQuality => "%",
+            SliderId::Blur
+            | SliderId::CornerRadius
+            | SliderId::TopMargin
+            | SliderId::PanelWidth
+            | SliderId::MaxImageWidth => "px",
+            SliderId::CaptureDelay => "ms",
             SliderId::PermissionTimeout => "min",
         }
     }
@@ -100,8 +121,11 @@ impl SliderId {
             SliderId::Blur => a.blur as f32,
             SliderId::CornerRadius => a.corner_radius as f32,
             SliderId::Shadow => a.shadow as f32,
+            SliderId::BorderOpacity => a.border_opacity as f32,
             SliderId::TopMargin => a.top_margin as f32,
+            SliderId::PanelWidth => a.panel_width as f32,
             SliderId::AnimationSpeed => a.animation_speed as f32,
+            SliderId::CaptureDelay => c.capture_delay_ms as f32,
             SliderId::JpegQuality => c.jpeg_quality as f32,
             SliderId::MaxImageWidth => c.max_image_width as f32,
             SliderId::PermissionTimeout => c.permission_timeout_mins as f32,
@@ -111,7 +135,12 @@ impl SliderId {
     fn affects_preview(self) -> bool {
         matches!(
             self,
-            SliderId::Opacity | SliderId::Blur | SliderId::CornerRadius | SliderId::Shadow
+            SliderId::Opacity
+                | SliderId::Blur
+                | SliderId::CornerRadius
+                | SliderId::Shadow
+                | SliderId::BorderOpacity
+                | SliderId::PanelWidth
         )
     }
 
@@ -122,8 +151,11 @@ impl SliderId {
             SliderId::Blur => a.blur as f32,
             SliderId::CornerRadius => a.corner_radius as f32,
             SliderId::Shadow => a.shadow as f32,
+            SliderId::BorderOpacity => a.border_opacity as f32,
             SliderId::TopMargin => a.top_margin as f32,
+            SliderId::PanelWidth => a.panel_width as f32,
             SliderId::AnimationSpeed => a.animation_speed as f32,
+            SliderId::CaptureDelay => cfg.capture_delay_ms as f32,
             SliderId::JpegQuality => cfg.jpeg_quality as f32,
             SliderId::MaxImageWidth => cfg.max_image_width as f32,
             SliderId::PermissionTimeout => cfg.permission_timeout_mins as f32,
@@ -141,8 +173,11 @@ impl SliderId {
             SliderId::Blur => settings.appearance().blur = n as u8,
             SliderId::CornerRadius => settings.appearance().corner_radius = n as u8,
             SliderId::Shadow => settings.appearance().shadow = n as u8,
+            SliderId::BorderOpacity => settings.appearance().border_opacity = n as u8,
             SliderId::TopMargin => settings.appearance().top_margin = n as u8,
+            SliderId::PanelWidth => settings.appearance().panel_width = n as u16,
             SliderId::AnimationSpeed => settings.appearance().animation_speed = n as u8,
+            SliderId::CaptureDelay => settings.draft.capture_delay_ms = n as u16,
             SliderId::JpegQuality => settings.draft.jpeg_quality = n as u8,
             SliderId::MaxImageWidth => settings.draft.max_image_width = n as u32,
             SliderId::PermissionTimeout => settings.draft.permission_timeout_mins = n as u8,
@@ -157,9 +192,11 @@ enum Page {
     General,
     Accessibility,
     Capture,
+    Prompts,
     Privacy,
     Notifications,
     Keys,
+    Diagnostics,
 }
 
 use Page::*;
@@ -167,8 +204,8 @@ use Page::*;
 // Grouped with quiet spatial breaks instead of uppercase eyebrow labels.
 const NAV_SECTIONS: [&[Page]; 3] = [
     &[Appearance, General, Accessibility],
-    &[Capture, Privacy],
-    &[Notifications, Keys],
+    &[Capture, Prompts, Privacy],
+    &[Notifications, Keys, Diagnostics],
 ];
 
 impl Page {
@@ -177,12 +214,12 @@ impl Page {
             Appearance => (
                 "Appearance",
                 IconName::Paintbrush,
-                "material glass smoke clear frost opal wallpaper blur opacity radius shadow margin speed animation accent color theme",
+                "material glass smoke clear frost opal solid wallpaper blur opacity border radius shadow margin anchor top center bottom width panel speed animation accent ryoku color theme preset starter look quiet graphite airy clear daylight frost",
             ),
             General => (
                 "General",
                 IconName::Settings,
-                "open expanded compact startup escape cancel hide background task model chat reload config",
+                "profile balanced minimal private open expanded compact startup new chat confirm quit prewarm session agy auto scroll streaming tool activity escape cancel hide background task model reload config",
             ),
             Accessibility => (
                 "Accessibility",
@@ -192,12 +229,17 @@ impl Page {
             Capture => (
                 "Screenshots",
                 IconName::Camera,
-                "capture region window monitor camera button default jpeg quality compression attachments size width manual resolution",
+                "capture region window monitor camera button default delay timer warn bypass size chip jpeg quality compression attachments width manual resolution",
+            ),
+            Prompts => (
+                "Prompts",
+                IconName::MessageSquare,
+                "quick prompts saved snippet template attach none full region reusable message",
             ),
             Privacy => (
                 "Privacy",
                 IconName::Shield,
-                "safe mode auto approve permission timeout ignore protected windows exclusions rule test matcher",
+                "safe mode auto approve permission timeout session active grants revoke cancel task running idle ignore protected windows exclusions rule test matcher",
             ),
             Notifications => (
                 "Notifications",
@@ -208,6 +250,11 @@ impl Page {
                 "Shortcuts",
                 IconName::Keyboard,
                 "keyboard keys paste copy chat model region search save undo",
+            ),
+            Diagnostics => (
+                "Diagnostics",
+                IconName::Activity,
+                "health dependencies agy hyprctl grim slurp wl-copy wl-paste notify-send xdg-open hyprland blur layer rule user.lua copy config folder toml clear logs dropy.log saved model.json restore defaults reset tail",
             ),
         }
     }
@@ -222,6 +269,10 @@ struct Settings {
     load_error: Option<&'static str>,
     message: String,
     search: Entity<InputState>,
+    preset_name: Entity<InputState>,
+    prompt_name: Entity<InputState>,
+    prompt_body: Entity<InputState>,
+    prompt_attach: PromptAttach,
     rule: Entity<InputState>,
     rule_test: Entity<InputState>,
     sliders: [Entity<SliderState>; SLIDER_COUNT],
@@ -230,8 +281,10 @@ struct Settings {
     wallpaper: usize,
     preview: Option<Arc<RenderImage>>,
     preview_error: Option<String>,
-    overlay_running: Option<bool>,
+    overlay_status: Option<OverlayStatus>,
     checking_overlay: bool,
+    diag: diagnostics::DiagnosticsState,
+    reset_confirm: bool,
     pending: Option<Task<()>>,
     saving: bool,
     root_focus: FocusHandle,
@@ -243,12 +296,20 @@ impl Settings {
         let (loaded, load_error) = Config::load_with_reason();
         let saved = loaded.unwrap_or_default();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
+        let preset_name = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
+        let prompt_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Short label (max 40 chars)"));
+        let prompt_body =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Prompt text (max 512 chars)"));
         let rule =
             cx.new(|cx| InputState::new(window, cx).placeholder("Window title or app class"));
         let rule_test =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. KeePassXC — vault.kdbx"));
         let mut subscriptions = vec![
             cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&preset_name, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&prompt_name, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&prompt_body, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&rule, |_, _, _: &InputEvent, cx| cx.notify()),
             cx.subscribe(&rule_test, |_, _, _: &InputEvent, cx| cx.notify()),
         ];
@@ -301,6 +362,10 @@ impl Settings {
             load_error,
             message: String::new(),
             search,
+            preset_name,
+            prompt_name,
+            prompt_body,
+            prompt_attach: PromptAttach::None,
             rule,
             rule_test,
             sliders,
@@ -309,8 +374,10 @@ impl Settings {
             wallpaper: 0,
             preview: None,
             preview_error: None,
-            overlay_running: None,
+            overlay_status: None,
             checking_overlay: false,
+            diag: diagnostics::DiagnosticsState::default(),
+            reset_confirm: false,
             pending: None,
             saving: false,
             root_focus,
@@ -380,19 +447,19 @@ impl Settings {
         self.refresh(cx);
     }
 
-    fn check_overlay(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn check_overlay(&mut self, cx: &mut Context<Self>) {
         if self.checking_overlay {
             return;
         }
         self.checking_overlay = true;
         cx.spawn(async move |this, cx| {
-            let running = cx
+            let status = cx
                 .background_executor()
-                .spawn(async move { preview::overlay_running() })
+                .spawn(async move { preview::overlay_status() })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 s.checking_overlay = false;
-                s.overlay_running = Some(running);
+                s.overlay_status = Some(status);
                 cx.notify();
             });
         })
@@ -528,8 +595,15 @@ impl Settings {
                     .child(div().flex_1().child(name))
                     .on_click(cx.listener(move |s, _, window, cx| {
                         s.page = page;
+                        s.reset_confirm = false;
                         s.search
                             .update(cx, |input, cx| input.set_value("", window, cx));
+                        if page == Page::Diagnostics && !s.diag.loaded {
+                            s.refresh_diagnostics(cx);
+                        }
+                        if page == Page::Privacy {
+                            s.check_overlay(cx);
+                        }
                         cx.notify();
                     }));
                 if auto_on {
@@ -549,13 +623,14 @@ impl Settings {
             );
         }
 
-        let (status_color, status_label) = match self.overlay_running {
+        let overlay_running = self.overlay_status.as_ref().map(|s| s.running);
+        let (status_color, status_label) = match overlay_running {
             Some(true) => (theme.success, "Running"),
             Some(false) => (theme.muted_foreground, "Stopped"),
             None => (theme.muted_foreground, "Checking…"),
         };
 
-        let status_action = if self.overlay_running == Some(false) {
+        let status_action = if overlay_running == Some(false) {
             Button::new("open-overlay")
                 .ghost()
                 .xsmall()
@@ -569,7 +644,7 @@ impl Settings {
                         let _ = this.update(cx, |s, cx| s.check_overlay(cx));
                     })
                     .detach();
-                    s.overlay_running = None;
+                    s.overlay_status = None;
                     cx.notify();
                 }))
         } else {
@@ -684,13 +759,13 @@ impl Render for Settings {
         let (title, _, _) = self.page.info();
         let dirty = self.saved != self.draft;
         let can_undo = !self.history.is_empty();
-        let is_error = self.load_error.is_some() || self.message.starts_with("Couldn’t save");
+        let is_error = self.load_error.is_some() || self.message.starts_with("Couldn’t");
 
         let status = if let Some(reason) = self.load_error {
             reason.to_string()
         } else if self.saving {
             "Saving…".into()
-        } else if dirty && !self.message.starts_with("Couldn’t save") {
+        } else if dirty && !self.message.starts_with("Couldn’t") {
             "Unsaved changes".into()
         } else {
             self.message.clone()

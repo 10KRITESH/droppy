@@ -27,7 +27,7 @@ fn label_block(cx: &App, label: impl Into<SharedString>, desc: Option<&'static s
         })
 }
 
-fn row_item(
+pub(crate) fn row_item(
     cx: &App,
     label: impl Into<SharedString>,
     desc: Option<&'static str>,
@@ -76,7 +76,7 @@ impl Settings {
         bar
     }
 
-    fn toggle_row(
+    pub(crate) fn toggle_row(
         &self,
         id: &'static str,
         label: &'static str,
@@ -166,7 +166,7 @@ impl Settings {
             )
             .child(
                 div()
-                    .w(rems(3.75))
+                    .w(rems(4.5))
                     .text_right()
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
@@ -211,6 +211,7 @@ impl Settings {
             Page::Appearance => self.appearance_page(a, cx),
             Page::General => v_flex()
                 .gap_5()
+                .child(self.profiles_section(cx))
                 .child(
                     v_flex()
                         .gap_2()
@@ -223,6 +224,51 @@ impl Settings {
                                     "When off, Dropy restores the previous compact or expanded state.",
                                     cfg.start_expanded,
                                     |s, v| s.draft.start_expanded = v,
+                                    cx,
+                                ))
+                                .child(divider(cx))
+                                .child(self.toggle_row(
+                                    "new-chat-on-open",
+                                    "New chat on open",
+                                    "Starts a fresh conversation each time you open Dropy.",
+                                    cfg.new_chat_on_open,
+                                    |s, v| s.draft.new_chat_on_open = v,
+                                    cx,
+                                ))
+                                .child(divider(cx))
+                                .child(self.toggle_row(
+                                    "confirm-quit-active",
+                                    "Confirm quit during task",
+                                    "Asks for a second quit press if a reply is still running.",
+                                    cfg.confirm_quit_active,
+                                    |s, v| s.draft.confirm_quit_active = v,
+                                    cx,
+                                ))
+                                .child(divider(cx))
+                                .child(self.toggle_row(
+                                    "prewarm-session",
+                                    "Prewarm AGY session",
+                                    "Keeps the assistant ready in the background for faster first replies.",
+                                    cfg.prewarm_session,
+                                    |s, v| s.draft.prewarm_session = v,
+                                    cx,
+                                ))
+                                .child(divider(cx))
+                                .child(self.toggle_row(
+                                    "auto-scroll",
+                                    "Auto-scroll while streaming",
+                                    "Follows new response lines as they arrive.",
+                                    cfg.auto_scroll,
+                                    |s, v| s.draft.auto_scroll = v,
+                                    cx,
+                                ))
+                                .child(divider(cx))
+                                .child(self.toggle_row(
+                                    "show-tool-activity",
+                                    "Show tool activity",
+                                    "Displays live tool status lines inside assistant replies.",
+                                    cfg.show_tool_activity,
+                                    |s, v| s.draft.show_tool_activity = v,
                                     cx,
                                 ))
                                 .child(divider(cx))
@@ -440,6 +486,40 @@ impl Settings {
                 .child(
                     v_flex()
                         .gap_2()
+                        .child(section_title(cx, "Capture behavior"))
+                        .child(
+                            surface_group(cx)
+                                .child(self.slider_row_opts(
+                                    SliderId::CaptureDelay,
+                                    "Capture delay",
+                                    Some("Wait before snapping so menus or focus settle."),
+                                    None,
+                                    false,
+                                    cx,
+                                ))
+                                .child(divider(cx))
+                                .child(self.toggle_row(
+                                    "warn-region-capture",
+                                    "Warn on Region capture",
+                                    "Reminds you that drag-selected regions bypass ignore rules.",
+                                    cfg.warn_region_capture,
+                                    |s, v| s.draft.warn_region_capture = v,
+                                    cx,
+                                ))
+                                .child(divider(cx))
+                                .child(self.toggle_row(
+                                    "show-attachment-size",
+                                    "Show size on chip",
+                                    "Shows image dimensions and encoded size on the attachment chip.",
+                                    cfg.show_attachment_size,
+                                    |s, v| s.draft.show_attachment_size = v,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
                         .child(section_title(cx, "Encoding"))
                         .child(
                             surface_group(cx)
@@ -463,7 +543,9 @@ impl Settings {
                             "On-open mode takes effect next launch. Images are kept in memory only and sent to AGY on submit.",
                         )),
                 ),
+            Page::Prompts => self.prompts_page(cx),
             Page::Privacy => self.privacy(cx),
+            Page::Diagnostics => self.diagnostics_page(cx),
             Page::Keys => {
                 let mut overlay_keys = surface_group(cx);
                 let escape_label = match cfg.escape_mode {
@@ -540,9 +622,264 @@ impl Settings {
         }
     }
 
+    fn profiles_section(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let profiles = [
+            (
+                "Balanced",
+                "Prewarmed, confirms quit on task, safe approvals.",
+                0u8,
+            ),
+            (
+                "Minimal",
+                "Fresh chat each open, hides tool noise and sizes.",
+                1u8,
+            ),
+            (
+                "Private",
+                "No prewarm, fresh chat, region-only camera, safe.",
+                2u8,
+            ),
+        ];
+
+        let mut bar = h_flex().gap_2p5();
+        for (name, desc, kind) in profiles {
+            bar = bar.child(
+                v_flex()
+                    .id(("profile", kind as usize))
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .p_3()
+                    .rounded(theme.radius)
+                    .bg(theme.group_box)
+                    .border_1()
+                    .border_color(theme.border)
+                    .hover(|d| d.bg(theme.muted))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(desc),
+                    )
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        s.push_undo();
+                        s.draft.auto_approve_default = false;
+                        match kind {
+                            0 => {
+                                s.draft.start_expanded = false;
+                                s.draft.new_chat_on_open = false;
+                                s.draft.confirm_quit_active = true;
+                                s.draft.prewarm_session = true;
+                                s.draft.auto_scroll = true;
+                                s.draft.show_tool_activity = true;
+                                s.draft.screen_capture = ScreenMode::Manual;
+                                s.draft.capture_delay_ms = 0;
+                                s.draft.warn_region_capture = true;
+                                s.draft.show_attachment_size = true;
+                                s.draft.notify_on_finish = false;
+                                s.draft.notify_on_permission = false;
+                                s.message = "Applied Balanced profile — click Apply to save".into();
+                            }
+                            1 => {
+                                s.draft.start_expanded = false;
+                                s.draft.new_chat_on_open = true;
+                                s.draft.confirm_quit_active = false;
+                                s.draft.prewarm_session = true;
+                                s.draft.auto_scroll = true;
+                                s.draft.show_tool_activity = false;
+                                s.draft.screen_capture = ScreenMode::Manual;
+                                s.draft.capture_delay_ms = 0;
+                                s.draft.warn_region_capture = true;
+                                s.draft.show_attachment_size = false;
+                                s.draft.notify_on_finish = false;
+                                s.draft.notify_on_permission = false;
+                                s.message = "Applied Minimal profile — click Apply to save".into();
+                            }
+                            _ => {
+                                s.draft.start_expanded = false;
+                                s.draft.new_chat_on_open = true;
+                                s.draft.confirm_quit_active = true;
+                                s.draft.prewarm_session = false;
+                                s.draft.auto_scroll = true;
+                                s.draft.show_tool_activity = true;
+                                s.draft.screen_capture = ScreenMode::Manual;
+                                s.draft.camera_mode = CameraMode::Region;
+                                s.draft.escape_mode = EscapeMode::Cancel;
+                                s.draft.capture_delay_ms = 0;
+                                s.draft.warn_region_capture = true;
+                                s.draft.show_attachment_size = true;
+                                s.draft.notify_on_finish = false;
+                                s.draft.notify_on_permission = false;
+                                s.message = "Applied Private profile — click Apply to save".into();
+                            }
+                        }
+                        s.sync_controls(window, cx);
+                    })),
+            );
+        }
+
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(section_title(cx, "Profiles"))
+                    .child(hint(cx, "Never enables auto-approve")),
+            )
+            .child(bar)
+    }
+
     fn privacy(&self, cx: &Context<Self>) -> Div {
         let cfg = &self.draft;
         let theme = cx.theme();
+        let status = self.overlay_status.as_ref();
+        let running = status.is_some_and(|s| s.running);
+        let active_grants = status.map_or(0, |s| s.active_grants);
+        let waiting = status.is_some_and(|s| s.waiting);
+
+        let grants_tag = if !running {
+            Tag::secondary().outline().small().child("Stopped")
+        } else if active_grants > 0 {
+            Tag::warning()
+                .outline()
+                .small()
+                .child(format!("Active grants: {active_grants}"))
+        } else {
+            Tag::success().outline().small().child("Active grants: 0")
+        };
+
+        let task_tag = if !running {
+            Tag::secondary().outline().small().child("Stopped")
+        } else if waiting {
+            Tag::warning().outline().small().child("Task: Running")
+        } else {
+            Tag::success().outline().small().child("Task: Idle")
+        };
+
+        let session_group =
+            surface_group(cx)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .min_h_12()
+                        .px_4()
+                        .py_2p5()
+                        .gap_4()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .child("Active grants"),
+                                        )
+                                        .child(grants_tag),
+                                )
+                                .child(
+                                    div().text_xs().text_color(theme.muted_foreground).child(
+                                        "Clears session-scoped command approvals immediately.",
+                                    ),
+                                ),
+                        )
+                        .child(
+                            Button::new("revoke-grants")
+                                .outline()
+                                .small()
+                                .label("Revoke grants")
+                                .disabled(!running || active_grants == 0)
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move { preview::revoke_grants() })
+                                            .await;
+                                        let _ = this.update(cx, |s, cx| {
+                                            s.message = match res {
+                                                Ok(()) => "Revoked active grants".into(),
+                                                Err(err) => {
+                                                    format!("Couldn’t revoke grants · {err}")
+                                                }
+                                            };
+                                            s.check_overlay(cx);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                })),
+                        ),
+                )
+                .child(divider(cx))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .min_h_12()
+                        .px_4()
+                        .py_2p5()
+                        .gap_4()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.foreground)
+                                                .child("Current task"),
+                                        )
+                                        .child(task_tag),
+                                )
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                    "Stops any running reply or pending approval in Dropy.",
+                                )),
+                        )
+                        .child(
+                            Button::new("cancel-task")
+                                .outline()
+                                .small()
+                                .label("Cancel task")
+                                .disabled(!running || !waiting)
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move { preview::cancel_task() })
+                                            .await;
+                                        let _ = this.update(cx, |s, cx| {
+                                            s.message = match res {
+                                                Ok(()) => "Cancelled active task".into(),
+                                                Err(err) => {
+                                                    format!("Couldn’t cancel task · {err}")
+                                                }
+                                            };
+                                            s.check_overlay(cx);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                })),
+                        ),
+                );
+
         let mut rules = surface_group(cx);
         for (i, pattern) in cfg.ignore_windows.iter().enumerate() {
             if i > 0 {
@@ -651,6 +988,28 @@ impl Settings {
 
         v_flex()
             .gap_5()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(section_title(cx, "Session"))
+                            .child(
+                                Button::new("refresh-session-status")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::RefreshCw).small())
+                                    .label("Refresh")
+                                    .disabled(self.checking_overlay)
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.check_overlay(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(session_group),
+            )
             .child(
                 v_flex()
                     .gap_2()

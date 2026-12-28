@@ -13,7 +13,7 @@ pub const MATERIAL_CARD_WIDTH: u32 = 180;
 pub const MATERIAL_CARD_HEIGHT: u32 = 56;
 
 const WALLPAPER_COUNT: usize = 3;
-const MATERIAL_COUNT: usize = 4;
+const MATERIAL_COUNT: usize = 5;
 
 type Color = [f32; 3];
 
@@ -28,6 +28,7 @@ fn material_slot(material: Material) -> usize {
         Material::Clear => 1,
         Material::Smoke => 2,
         Material::Opal => 3,
+        Material::Solid => 4,
     }
 }
 
@@ -82,10 +83,15 @@ fn rounded_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32
 fn render_material_card(wallpaper_index: usize, material: Material) -> RgbaImage {
     let bg = wallpaper(wallpaper_index, MATERIAL_CARD_WIDTH, MATERIAL_CARD_HEIGHT);
     let blur_sigma = match material {
+        Material::Solid => 0.0,
         Material::Clear => 2.5,
         Material::Frost | Material::Smoke | Material::Opal => 5.0,
     };
-    let blurred = imageops::fast_blur(&bg, blur_sigma);
+    let blurred = if blur_sigma > 0.0 {
+        imageops::fast_blur(&bg, blur_sigma)
+    } else {
+        bg.clone()
+    };
     let mut canvas = bg;
 
     // Match the overlay's actual material tinting so Clear vividly reveals the wallpaper.
@@ -126,6 +132,15 @@ fn render_material_card(wallpaper_index: usize, material: Material) -> RgbaImage
             [30., 25., 68.],
             [124., 104., 222.],
         ),
+        Material::Solid => (
+            [26., 28., 32.],
+            [19., 21., 24.],
+            1.0,
+            [130., 138., 152.],
+            0.24,
+            [235., 238., 242.],
+            [106., 179., 214.],
+        ),
     };
 
     let (x0, y0, x1, y1, radius) = (10., 8., 170., 48., 9.);
@@ -158,7 +173,7 @@ fn render_material_card(wallpaper_index: usize, material: Material) -> RgbaImage
             blend_pixel(dst, tint, cover * fill_alpha);
 
             // Subtle top specular sheen and inner glass rim.
-            if top_spec > 0.01 {
+            if top_spec > 0.01 && material != Material::Solid {
                 blend_pixel(dst, rim_color, cover * top_spec * 0.08);
             }
             let border = (1.2 + d).clamp(0., 1.) * cover;

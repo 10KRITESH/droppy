@@ -33,6 +33,8 @@ pub struct Screenshot {
     pub jpeg_b64: String,
     pub window_label: Option<String>,
     pub thumb: Box<[u8]>, // THUMB_W * THUMB_H * 4 premultiplied RGBA
+    pub dims: (u32, u32),
+    pub jpeg_bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +49,8 @@ impl Drop for Screenshot {
         self.jpeg_b64.zeroize();
         self.thumb.zeroize();
         self.window_label.zeroize();
+        self.dims = (0, 0);
+        self.jpeg_bytes = 0;
     }
 }
 
@@ -81,6 +85,19 @@ pub fn capture_sync(
 ) -> CaptureOutcome {
     if cancel.load(Ordering::Relaxed) {
         return CaptureOutcome::Cancelled;
+    }
+    if config.capture_delay_ms > 0 {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(config.capture_delay_ms));
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return CaptureOutcome::Cancelled;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(deadline.duration_since(now).min(Duration::from_millis(20)));
+        }
     }
     let started = Instant::now();
     // A manually selected region is an explicit opt-in, without window metadata.

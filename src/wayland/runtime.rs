@@ -107,7 +107,8 @@ impl State {
         }
         self.app.check_models();
         // Warm once per conversation. An idle failure is retried only on submission.
-        if view_present
+        if self.app.config.prewarm_session
+            && view_present
             && self.app.stopping.is_none()
             && !self.app.warmed
             && !self.app.ui.closing()
@@ -311,13 +312,22 @@ impl State {
         self.app.ui.style = configured_style(&cfg);
         self.app.config.appearance = cfg.appearance;
         self.app.config.start_expanded = cfg.start_expanded;
+        self.app.config.new_chat_on_open = cfg.new_chat_on_open;
+        self.app.config.confirm_quit_active = cfg.confirm_quit_active;
+        self.app.config.prewarm_session = cfg.prewarm_session;
+        self.app.config.auto_scroll = cfg.auto_scroll;
+        self.app.config.show_tool_activity = cfg.show_tool_activity;
         self.app.config.notify_on_finish = cfg.notify_on_finish;
         self.app.config.notify_on_permission = cfg.notify_on_permission;
         self.app.config.camera_mode = cfg.camera_mode;
+        self.app.config.capture_delay_ms = cfg.capture_delay_ms;
+        self.app.config.warn_region_capture = cfg.warn_region_capture;
+        self.app.config.show_attachment_size = cfg.show_attachment_size;
         self.app.config.jpeg_quality = cfg.jpeg_quality;
         self.app.config.escape_mode = cfg.escape_mode;
         self.app.config.permission_timeout_mins = cfg.permission_timeout_mins;
         self.app.apply_permission_timeout();
+        self.app.apply_ui_prefs();
         self.app.dirty = true;
     }
 
@@ -335,6 +345,16 @@ impl State {
                 self.apply_live_settings(cfg);
                 ipc::Reply::Ok
             }
+            ipc::Command::RevokeGrants => {
+                self.app.revoke_grants();
+                ipc::Reply::Ok
+            }
+            ipc::Command::CancelTask => {
+                if self.app.ui.chat.waiting {
+                    self.app.cancel_turn();
+                }
+                ipc::Reply::Ok
+            }
             ipc::Command::Quit => {
                 self.done = true;
                 ipc::Reply::Ok
@@ -344,6 +364,7 @@ impl State {
                 waiting: self.app.ui.chat.waiting,
                 model: self.app.ui.picker.active.id.clone(),
                 auto_approve: self.app.ui.auto_approve,
+                active_grants: self.app.active_grant_count(),
             },
             ipc::Command::Toggle | ipc::Command::ToggleWithScreen | ipc::Command::ToggleRegion => {
                 if capturing || self.pending_capture.is_some() {
@@ -354,10 +375,23 @@ impl State {
                     return ipc::Reply::Busy;
                 }
                 if self.app.ui.closing() || incoming != ipc::Command::Toggle {
+                    let reopening_from_hidden = !view_present || self.app.ui.closing();
                     let (cfg, reason) = crate::config::Config::load_with_reason();
                     let config_ok = cfg.is_some();
                     self.app.reload_config_with_reason(cfg, reason);
                     self.app.ui.style = configured_style(&self.app.config);
+                    if reopening_from_hidden
+                        && self.app.config.new_chat_on_open
+                        && !self.app.ui.chat.waiting
+                    {
+                        self.app.reset_chat(configured_style(&self.app.config));
+                        self.layout = Layout::default();
+                        self.pressed_link = None;
+                        self.repeat = None;
+                        if let Some(reason) = reason {
+                            self.app.ui.notify(reason);
+                        }
+                    }
                     if self.app.config.start_expanded {
                         self.app.ui.set_expanded(Instant::now(), true);
                     }

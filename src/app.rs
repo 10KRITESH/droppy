@@ -119,6 +119,28 @@ impl App {
         }
         self.config = config.unwrap_or_default();
         self.apply_permission_timeout();
+        self.apply_ui_prefs();
+    }
+
+    pub fn apply_ui_prefs(&mut self) {
+        self.ui.show_tool_activity = self.config.show_tool_activity;
+        self.ui.auto_scroll = self.config.auto_scroll;
+        self.ui.show_attachment_size = self.config.show_attachment_size;
+    }
+
+    pub fn active_grant_count(&self) -> usize {
+        self.job
+            .as_ref()
+            .map_or(0, crate::agy::Job::always_allow_count)
+    }
+
+    pub fn revoke_grants(&mut self) {
+        self.had_always_allow = false;
+        if let Some(job) = self.job.as_mut() {
+            job.revoke_always_allow();
+        }
+        self.ui.notify("Session grants revoked");
+        self.dirty = true;
     }
 
     pub fn apply_permission_timeout(&mut self) {
@@ -600,6 +622,8 @@ mod tests {
             jpeg_b64: "synthetic".into(),
             window_label: None,
             thumb: Box::new([1; 4]),
+            dims: (0, 0),
+            jpeg_bytes: 0,
         });
         app.ui.picker.active.id = "--invalid".into();
         app.submit(now);

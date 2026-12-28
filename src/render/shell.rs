@@ -18,6 +18,7 @@ struct ShellKey {
     opacity: u8,
     corner_radius: u32,
     shadow: u32,
+    border_opacity: u32,
 }
 
 pub struct ShellCache {
@@ -48,10 +49,15 @@ pub fn draw(
         blue: s.blue,
         contrast: s.contrast,
         material: s.material,
-        // Never let another window show through an approval decision.
-        opacity: if b.approval_h > 0. { 100 } else { s.opacity },
+        // Never let another window show through an approval decision or Solid material.
+        opacity: if b.approval_h > 0. || s.material == Some(Material::Solid) {
+            100
+        } else {
+            s.opacity
+        },
         corner_radius: (s.corner_radius * 10.).round() as u32,
         shadow: (s.shadow * 1000.).round() as u32,
+        border_opacity: (s.border_opacity.clamp(0., 1.) * 1000.).round() as u32,
     };
     let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
     if let Some(c) = cache.as_ref()
@@ -81,6 +87,7 @@ pub fn draw(
             Some(Material::Opal) => mix([202, 248, 252], s.surface, t),
             Some(Material::Frost) => mix([249, 252, 255], s.surface, t),
             Some(Material::Clear) => mix([255, 255, 255], s.surface, 0.90 + 0.08 * t),
+            Some(Material::Solid) => s.surface,
             _ => mix(s.surface, s.ink, 0.052 * (1. - t).powi(2)),
         };
         let rim = mix(
@@ -94,6 +101,8 @@ pub fn draw(
                 0.6
             } else if matches!(s.material, Some(Material::Clear)) {
                 0.18 + 0.24 * (1. - t).powi(5)
+            } else if matches!(s.material, Some(Material::Solid)) {
+                0.12
             } else if s.material.is_some() {
                 0.23 + 0.25 * (1. - t).powi(5)
             } else {
@@ -102,11 +111,12 @@ pub fn draw(
         );
         let dy = ((v - b.h / 2.).abs() - hy).max(0.);
         let sy = ((v - b.h / 2. - 4.).abs() - hy).max(0.);
+        let border_scale = s.border_opacity.clamp(0., 1.);
         let pixel = |dx: f32| {
             let d = (dx * dx + dy * dy).sqrt() - r;
             let cover = (0.5 - d).clamp(0., 1.);
             let shade = (1. - ((dx * dx + sy * sy).sqrt() - r) / 14.).clamp(0., 1.);
-            let border = (1.5 + d).clamp(0., 1.);
+            let border = (1.5 + d).clamp(0., 1.) * border_scale;
             let fill = cover * (alpha_scale + (1. - alpha_scale) * border);
             let opacity =
                 (a * (fill + (1. - cover) * 0.39 * s.shadow * shade * shade)).clamp(0., 1.);
@@ -215,5 +225,51 @@ mod tests {
             c.green().abs_diff(c.red()) <= 6,
             "color cast in clear fill: {c:?}"
         );
+    }
+
+    #[test]
+    fn solid_material_is_opaque_and_border_opacity_controls_rim() {
+        let bounds = Bounds::new(1., 1.);
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut cache = None;
+
+        let mut solid = Style::load().with_appearance(&crate::config::Appearance {
+            material: Material::Solid,
+            opacity: 30,
+            border_opacity: 100,
+            ..Default::default()
+        });
+        assert_eq!(solid.opacity, 100);
+        // Force low opacity to confirm shell::draw also enforces opacity for Material::Solid.
+        solid.opacity = 30;
+        draw(&mut canvas, bounds, &solid, 1., 1., &mut cache);
+        let center = canvas.pixel(WIDTH / 2, TOP as u32 + 32).unwrap();
+        assert_eq!(center.alpha(), 255);
+        assert_eq!([center.red(), center.green(), center.blue()], solid.surface);
+        let top_edge_with = canvas.pixel(WIDTH / 2, TOP as u32).unwrap();
+        assert_ne!(
+            [
+                top_edge_with.red(),
+                top_edge_with.green(),
+                top_edge_with.blue()
+            ],
+            solid.surface
+        );
+        let with_key = cache.as_ref().unwrap().key;
+
+        solid.border_opacity = 0.;
+        draw(&mut canvas, bounds, &solid, 1., 1., &mut cache);
+        let top_edge_none = canvas.pixel(WIDTH / 2, TOP as u32).unwrap();
+        assert_eq!(
+            [
+                top_edge_none.red(),
+                top_edge_none.green(),
+                top_edge_none.blue()
+            ],
+            solid.surface
+        );
+        let none_key = cache.as_ref().unwrap().key;
+        assert_ne!(with_key, none_key);
+        assert_eq!(none_key.border_opacity, 0);
     }
 }

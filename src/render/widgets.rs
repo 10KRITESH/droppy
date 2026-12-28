@@ -197,15 +197,19 @@ pub fn header(
     let s = &ui.style;
     let cy = TOP + 30.;
     let right = b.x + b.w;
-    let t = a * ((e - 0.44) / 0.56).clamp(0., 1.) * ((b.w - 430.) / 70.).clamp(0., 1.);
+    let target_w = s.panel_width.clamp(420., 580.);
+    let w_start = 374. + (target_w - 374.) * 0.38;
+    let w_span = ((target_w - 374.) * 0.48).max(1.);
+    let t = a * ((e - 0.44) / 0.56).clamp(0., 1.) * ((b.w - w_start) / w_span).clamp(0., 1.);
     if t > 0. {
         let m = &ui.picker.active;
         let x = b.x + 56.;
+        let notice_w = (b.w - 286.).max(80.);
         if let Some((message, _)) = ui.notice {
-            let (text, _) = fitted(f, message, 13., 234.);
+            let (text, _) = fitted(f, message, 13., notice_w);
             label(p, f, &text, x, cy + 4., 13., &paint(s.blue, t));
         } else if let Some(url) = &ui.hovered_url {
-            let (text, _) = fitted(f, url, 12.5, 234.);
+            let (text, _) = fitted(f, url, 12.5, notice_w);
             label(p, f, &text, x, cy + 4., 12.5, &paint(s.blue, t * 0.9));
         } else {
             let hc = match cache.as_mut() {
@@ -797,6 +801,22 @@ pub fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
     }
 }
 
+fn format_attachment_size(dims: (u32, u32), jpeg_bytes: usize) -> String {
+    if jpeg_bytes == 0 {
+        format!("{}×{}", dims.0, dims.1)
+    } else if jpeg_bytes >= 1024 * 1024 {
+        format!(
+            "{}×{} · {:.1} MB",
+            dims.0,
+            dims.1,
+            jpeg_bytes as f64 / (1024. * 1024.)
+        )
+    } else {
+        let kb = ((jpeg_bytes as u64) + 512) / 1024;
+        format!("{}×{} · {} KB", dims.0, dims.1, kb.max(1))
+    }
+}
+
 pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
     use crate::capture::{THUMB_H, THUMB_W};
     use crate::ui::{Attachment, HEIGHT, WIDTH};
@@ -810,19 +830,44 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
     let chip_h = 26.;
     // Keep a clear 10px gap above the composer input well (and approval bar).
     let chip_y = TOP + b.h - 12. - b.field_h - b.approval_h - 10. - chip_h;
-    let (chip_w, text, show_thumb) = match &ui.attachment {
+    let max_chip_w = (b.w - 28.).clamp(112., 360.);
+    let (chip_w, text, meta, show_thumb) = match &ui.attachment {
         Attachment::None => return,
-        Attachment::Ready(shot) => (
-            if shot.window_label.is_some() {
-                232.
+        Attachment::Ready(shot) => {
+            let base = shot.window_label.as_deref().unwrap_or("Screen");
+            if ui.show_attachment_size && shot.dims.0 > 0 {
+                let meta = format!(" · {}", format_attachment_size(shot.dims, shot.jpeg_bytes));
+                let needed = THUMB_W as f32
+                    + 12.
+                    + text_width(f, base, 12.5)
+                    + text_width(f, &meta, 12.)
+                    + 24.;
+                let min_w: f32 = if shot.window_label.is_some() {
+                    232.
+                } else {
+                    112.
+                };
+                (
+                    needed.clamp(min_w.min(max_chip_w), max_chip_w),
+                    base,
+                    Some(meta),
+                    true,
+                )
             } else {
-                112.
-            },
-            shot.window_label.as_deref().unwrap_or("Screen"),
-            true,
-        ),
-        Attachment::SkippedPrivate => (176., "Skipped · private window", false),
-        Attachment::Failed => (148., "Capture unavailable", false),
+                (
+                    if shot.window_label.is_some() {
+                        232.
+                    } else {
+                        112.
+                    },
+                    base,
+                    None,
+                    true,
+                )
+            }
+        }
+        Attachment::SkippedPrivate => (176., "Skipped · private window", None, false),
+        Attachment::Failed => (148., "Capture unavailable", None, false),
     };
     let pill = round(chip_x, chip_y, chip_w, chip_h, 8.);
     let s = &ui.style;
@@ -876,16 +921,45 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
         text_x = chip_x + THUMB_W as f32 + 12.;
     }
     let max_text_w = (chip_x + chip_w - 24. - text_x).max(20.);
-    let (short, _) = fitted(f, text, 12.5, max_text_w);
-    label(
-        p,
-        f,
-        &short,
-        text_x,
-        chip_y + 18.,
-        12.5,
-        &paint(s.ink, a * 0.86),
-    );
+    if let Some(meta) = meta {
+        let meta_w = text_width(f, &meta, 12.);
+        let base_budget = (max_text_w - meta_w).max(24.);
+        let (short, short_w) = fitted(f, text, 12.5, base_budget);
+        label(
+            p,
+            f,
+            &short,
+            text_x,
+            chip_y + 18.,
+            12.5,
+            &paint(s.ink, a * 0.86),
+        );
+        let meta_x = text_x + short_w;
+        let meta_budget = (max_text_w - short_w).max(0.);
+        if meta_budget > 8. {
+            let (short_meta, _) = fitted(f, &meta, 12., meta_budget);
+            label(
+                p,
+                f,
+                &short_meta,
+                meta_x,
+                chip_y + 18.,
+                12.,
+                &paint(s.ink, a * 0.56),
+            );
+        }
+    } else {
+        let (short, _) = fitted(f, text, 12.5, max_text_w);
+        label(
+            p,
+            f,
+            &short,
+            text_x,
+            chip_y + 18.,
+            12.5,
+            &paint(s.ink, a * 0.86),
+        );
+    }
     let xx = chip_x + chip_w - 13.;
     let xy = chip_y + chip_h / 2.;
     let x_ink = paint(
@@ -985,6 +1059,20 @@ mod tests {
         assert!(
             joined.contains(payload),
             "attacker suffix must not be erased: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn formats_attachment_size_compactly() {
+        assert_eq!(format_attachment_size((1280, 720), 0), "1280×720");
+        assert_eq!(format_attachment_size((1280, 720), 100), "1280×720 · 1 KB");
+        assert_eq!(
+            format_attachment_size((1280, 720), 84 * 1024),
+            "1280×720 · 84 KB"
+        );
+        assert_eq!(
+            format_attachment_size((1920, 1080), 2 * 1024 * 1024),
+            "1920×1080 · 2.0 MB"
         );
     }
 }

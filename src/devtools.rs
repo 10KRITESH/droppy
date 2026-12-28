@@ -115,6 +115,8 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
         jpeg_b64: String::new(),
         window_label: Some("kitty — ~/personal_apps/dropy".into()),
         thumb: thumb.into_boxed_slice(),
+        dims: (1280, 720),
+        jpeg_bytes: 86_016,
     });
     p.fill(tiny_skia::Color::TRANSPARENT);
     layout = render::Layout::default();

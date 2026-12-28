@@ -159,11 +159,14 @@ pub(super) fn encode_jpeg_with_thumb(
             jpeg_encoder::ColorType::Rgb,
         )
         .context("Encode screenshot JPEG")?;
+    let jpeg_bytes = writer.0.len();
     let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(writer.0.as_slice());
     Ok(Screenshot {
         jpeg_b64,
         window_label,
         thumb,
+        dims: (dw, dh),
+        jpeg_bytes,
     })
 }
 
@@ -228,6 +231,8 @@ mod tests {
             .decode(&shot.jpeg_b64)
             .unwrap();
         assert_eq!(&decoded[..2], &[0xFF, 0xD8]);
+        assert_eq!(shot.dims, (320, 180));
+        assert_eq!(shot.jpeg_bytes, decoded.len());
 
         let textured: Vec<u8> = (0..(128 * 128 * 3))
             .map(|i| ((i * 37) ^ (i >> 3)) as u8)

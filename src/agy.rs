@@ -434,6 +434,12 @@ impl Job {
     pub fn has_always_allow(&self) -> bool {
         self.protocol.has_always_allow()
     }
+    pub fn always_allow_count(&self) -> usize {
+        self.protocol.always_allow_count()
+    }
+    pub fn revoke_always_allow(&mut self) {
+        self.protocol.revoke_always_allow();
+    }
     pub fn set_permission_timeout(&mut self, timeout: Duration) {
         self.protocol.set_permission_timeout(timeout);
     }

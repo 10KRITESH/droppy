@@ -13,6 +13,22 @@ pub(super) struct View {
     pub buffers: [(wl_buffer::WlBuffer, Arc<AtomicBool>); 2],
     pub pixels: memmap2::MmapMut,
 }
+fn layer_anchor(anchor: crate::config::Anchor) -> layer::Anchor {
+    match anchor {
+        crate::config::Anchor::Top => layer::Anchor::Top,
+        crate::config::Anchor::Center => layer::Anchor::empty(),
+        crate::config::Anchor::Bottom => layer::Anchor::Bottom,
+    }
+}
+
+fn placement_margins(margin: i32, anchor: crate::config::Anchor) -> (i32, i32) {
+    match anchor {
+        crate::config::Anchor::Top => (margin, 0),
+        crate::config::Anchor::Center => (0, 0),
+        crate::config::Anchor::Bottom => (0, margin),
+    }
+}
+
 impl View {
     pub fn new(
         shm: &wl_shm::WlShm,
@@ -20,6 +36,7 @@ impl View {
         manager: &shell::ZwlrLayerShellV1,
         q: &QueueHandle<State>,
         margin_top: i32,
+        anchor: crate::config::Anchor,
     ) -> Result<Self> {
         let fd = memfd_create(
             "dropy-pixels",
@@ -50,11 +67,12 @@ impl View {
         let surface = comp.create_surface(q, ());
         let panel =
             manager.get_layer_surface(&surface, None, shell::Layer::Overlay, "dropy".into(), q, ());
-        panel.set_anchor(layer::Anchor::Top);
+        let (top, bottom) = placement_margins(margin_top, anchor);
+        panel.set_anchor(layer_anchor(anchor));
         panel.set_exclusive_zone(-1);
         panel.set_keyboard_interactivity(layer::KeyboardInteractivity::Exclusive);
         panel.set_size(WIDTH, HEIGHT);
-        panel.set_margin(margin_top, 0, 0, 0);
+        panel.set_margin(top, 0, bottom, 0);
         surface.commit();
         Ok(Self {
             surface,
@@ -63,8 +81,10 @@ impl View {
             pixels,
         })
     }
-    pub fn set_margin_top(&self, margin_top: i32) {
-        self.panel.set_margin(margin_top, 0, 0, 0);
+    pub fn set_placement(&self, margin_top: i32, anchor: crate::config::Anchor) {
+        let (top, bottom) = placement_margins(margin_top, anchor);
+        self.panel.set_anchor(layer_anchor(anchor));
+        self.panel.set_margin(top, 0, bottom, 0);
         self.surface.commit();
     }
 }

@@ -68,6 +68,7 @@ struct State {
     caret_timer: Instant,
     capture_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pending_capture: Option<crate::capture::CaptureRequest>,
+    confirm_quit_until: Option<Instant>,
     #[cfg(test)]
     last_permission_decision: Option<crate::agy::PermissionDecision>,
     keyboard: Option<xkb::State>,
@@ -111,12 +112,20 @@ fn configured_top_margin(config: &crate::config::Config) -> i32 {
         .map_or(0, |a| i32::from(a.top_margin.min(80).saturating_sub(16)))
 }
 
+fn configured_anchor(config: &crate::config::Config) -> crate::config::Anchor {
+    config
+        .appearance
+        .as_ref()
+        .map_or(crate::config::Anchor::Top, |a| a.anchor)
+}
+
 fn apply_initial_config(
     app: &mut crate::app::App,
     config: crate::config::Config,
     reason: Option<&'static str>,
 ) {
     app.config = config;
+    app.apply_ui_prefs();
     app.set_approval(app.config.auto_approve_default);
     if app.config.start_expanded {
         app.ui.set_expanded(Instant::now(), true);
@@ -126,14 +135,17 @@ fn apply_initial_config(
     }
 }
 
-fn recreate_view<F: Fn(i32) -> Result<View>>(
+fn recreate_view<F: Fn(i32, crate::config::Anchor) -> Result<View>>(
     create_view: &F,
     st: &mut State,
     view: &mut Option<View>,
     now: Instant,
     context: &str,
 ) -> bool {
-    match create_view(configured_top_margin(&st.app.config)) {
+    match create_view(
+        configured_top_margin(&st.app.config),
+        configured_anchor(&st.app.config),
+    ) {
         Ok(recreated) => {
             *view = Some(recreated);
             st.app.dirty = true;
@@ -179,18 +191,22 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let grab_manager: Option<GrabManager> = globals.bind(&q, 1..=1, ()).ok();
     let mut focus: Option<grab::HyprlandFocusGrabV1> = None;
 
-    let create_view = |margin_top: i32| View::new(&shm, &comp, &manager, &q, margin_top);
+    let create_view = |margin_top: i32, anchor: crate::config::Anchor| {
+        View::new(&shm, &comp, &manager, &q, margin_top, anchor)
+    };
     let (loaded_config, config_reason) = crate::config::Config::load_with_reason();
     let initial_config_ok = loaded_config.is_some();
     let initial_config = loaded_config.unwrap_or_default();
     let initial_top_margin = configured_top_margin(&initial_config);
+    let initial_anchor = configured_anchor(&initial_config);
     let initial_capture_req = capture_request(cmd, &initial_config, initial_config_ok);
     let mut starting = initial_capture_req.is_some();
     let mut capture: Option<crate::worker::Worker<crate::capture::CaptureOutcome>> = None;
     let mut was_hidden = false;
+    let mut capture_is_region = false;
     let mut view = initial_capture_req
         .is_none()
-        .then(|| create_view(initial_top_margin))
+        .then(|| create_view(initial_top_margin, initial_anchor))
         .transpose()?;
     queue.flush()?;
     let data = font::load()?;
@@ -220,6 +236,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             if let Some(req) = st.pending_capture.take() {
                 st.capture_cancel = Default::default();
                 was_hidden = view.is_none();
+                capture_is_region = matches!(req, crate::capture::CaptureRequest::Region);
                 st.reset_view_interaction(&mut focus);
                 let hidden = view.take().map(|old| {
                     drop(old);
@@ -245,6 +262,8 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     crate::capture::CaptureOutcome::Failed("Capture worker failed".into())
                 });
                 let initial = std::mem::take(&mut starting);
+                let is_region = std::mem::take(&mut capture_is_region);
+                let outcome_ready = matches!(outcome, crate::capture::CaptureOutcome::Ready(_));
                 if st.capture_cancel.load(std::sync::atomic::Ordering::Relaxed)
                     || (matches!(outcome, crate::capture::CaptureOutcome::Cancelled) && was_hidden)
                 {
@@ -257,6 +276,9 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     st.app.ui.attachment = attachment_from_capture(outcome);
                     if st.app.ui.attachment.visible() {
                         st.app.ui.set_expanded(Instant::now(), true);
+                    }
+                    if is_region && outcome_ready && st.app.config.warn_region_capture {
+                        st.app.ui.notify("Region capture skips ignore rules");
                     }
                 }
                 if st.app.job.is_none() {
@@ -392,14 +414,20 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             if !fds[1].revents().is_empty() || ipc_server.pending() {
                 let view_present = view.is_some();
                 let capturing = capture.is_some();
-                let prev_margin = configured_top_margin(&st.app.config);
+                let prev_placement = (
+                    configured_top_margin(&st.app.config),
+                    configured_anchor(&st.app.config),
+                );
                 ipc_server
                     .poll_commands(|incoming| st.handle_ipc(incoming, view_present, capturing));
-                let next_margin = configured_top_margin(&st.app.config);
-                if next_margin != prev_margin
+                let next_placement = (
+                    configured_top_margin(&st.app.config),
+                    configured_anchor(&st.app.config),
+                );
+                if next_placement != prev_placement
                     && let Some(ref v) = view
                 {
-                    v.set_margin_top(next_margin);
+                    v.set_placement(next_placement.0, next_placement.1);
                 }
             }
             if view.is_none()
@@ -503,6 +531,22 @@ impl State {
         }
     }
 
+    pub(super) fn request_quit(&mut self, now: Instant) {
+        if self.app.config.confirm_quit_active && self.app.ui.chat.waiting {
+            if self.confirm_quit_until.is_some_and(|until| now < until) {
+                self.confirm_quit_until = None;
+                self.done = true;
+            } else {
+                self.confirm_quit_until = Some(now + Duration::from_secs(4));
+                self.app.ui.notify("Task running — press again to quit");
+                self.app.dirty = true;
+            }
+        } else {
+            self.confirm_quit_until = None;
+            self.done = true;
+        }
+    }
+
     fn dismiss(&mut self, now: Instant) {
         self.pending_capture = None;
         self.capture_cancel
@@ -529,6 +573,7 @@ impl State {
             caret_timer: Instant::now(),
             capture_cancel: Default::default(),
             pending_capture: None,
+            confirm_quit_until: None,
             #[cfg(test)]
             last_permission_decision: None,
             keyboard: None,

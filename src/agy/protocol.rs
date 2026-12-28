@@ -496,6 +496,12 @@ impl Protocol {
     pub fn has_always_allow(&self) -> bool {
         !self.always_allow.is_empty()
     }
+    pub fn always_allow_count(&self) -> usize {
+        self.always_allow.len()
+    }
+    pub fn revoke_always_allow(&mut self) {
+        self.always_allow.clear();
+    }
     pub fn set_permission_timeout(&mut self, timeout: Duration) {
         let clamped = timeout.clamp(MIN_PERMISSION_TIMEOUT, MAX_PERMISSION_TIMEOUT);
         self.permission_timeout = clamped;
