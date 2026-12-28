@@ -73,7 +73,7 @@ impl Config {
     }
 
     // Never serialize the six mandatory exclusions as custom entries.
-    fn editable(&self) -> Self {
+    pub(crate) fn editable(&self) -> Self {
         let mut cfg = self.clone();
         cfg.ignore_windows.retain(|s| !is_protected(s));
         cfg
@@ -130,6 +130,10 @@ mod tests {
         cfg.save_to(&Config::default(), &path).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         cfg.ignore_windows.extend(Config::default().ignore_windows);
+        assert_eq!(
+            Config::parse(&toml::to_string_pretty(&cfg.editable()).unwrap()).unwrap(),
+            cfg
+        );
         assert_eq!(Config::load_from(&path).unwrap(), cfg);
         let mut next = cfg.clone();
         next.notify_on_permission = true;

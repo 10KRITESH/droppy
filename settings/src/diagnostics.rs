@@ -1,6 +1,6 @@
 use super::*;
 use crate::pages::{divider, row_item};
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use rustix::fs::OFlags;
 use std::{
     fs::{self, File},
@@ -16,7 +16,7 @@ const MAX_USER_LUA_BYTES: usize = 256 * 1024;
 const MAX_LOG_TAIL_BYTES: usize = 4 * 1024;
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(1);
 
-const DEPS: [&str; 8] = [
+const DEPS: [&str; 10] = [
     "agy",
     "hyprctl",
     "grim",
@@ -25,6 +25,8 @@ const DEPS: [&str; 8] = [
     "wl-paste",
     "notify-send",
     "xdg-open",
+    "curl",
+    "secret-tool",
 ];
 
 pub(crate) const HYPR_BLUR_RULE: &str = r#"hl.layer_rule({ name = "dropy-blur", match = { namespace = "^dropy$" }, blur = true, ignore_alpha = 0.05 })"#;
@@ -64,13 +66,17 @@ fn is_executable_file(path: &Path) -> bool {
     meta.is_file() && (meta.mode() & 0o111 != 0)
 }
 
-fn resolve_executable(name: &str) -> Option<PathBuf> {
-    if name == "agy"
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        let local = PathBuf::from(home).join(".local/bin/agy");
-        if is_executable_file(&local) {
-            return Some(local);
+pub(crate) fn resolve_executable(name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return None;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = Path::new(&home);
+        for rel in [".local/bin", ".npm-global/bin"] {
+            let candidate = home.join(rel).join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     let path_var = std::env::var_os("PATH")?;
@@ -282,10 +288,15 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
-                // wl-copy serves the selection on Wayland; do not hang the worker.
-                return Ok(());
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("wl-copy timed out");
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
+            }
         }
     }
 }
@@ -296,13 +307,16 @@ fn open_config_folder() -> Result<()> {
     let meta = fs::symlink_metadata(dir).context("Config folder does not exist yet")?;
     ensure!(meta.is_dir(), "Config path parent is not a directory");
     let xdg_open = resolve_executable("xdg-open").context("xdg-open not found in PATH")?;
-    Command::new(xdg_open)
+    let mut child = Command::new(xdg_open)
         .arg(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .context("Failed to launch xdg-open")?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
@@ -391,20 +405,30 @@ impl Settings {
             deps_group = deps_group.child(row_item(
                 cx,
                 "Checking system tools…",
-                Some("Inspecting PATH and ~/.local/bin/agy without running a shell."),
+                Some(
+                    "Inspecting PATH, ~/.local/bin, and ~/.npm-global/bin without running a shell.",
+                ),
                 div(),
             ));
         } else {
+            let agy_active = self.draft.provider.active == config::ProviderKind::Agy;
             for (i, dep) in self.diag.deps.iter().enumerate() {
                 if i > 0 {
                     deps_group = deps_group.child(divider(cx));
                 }
+                let is_optional_agy = dep.name == "agy" && !agy_active;
                 let badge = if dep.path.is_some() {
                     Tag::success().outline().small().child("Found")
+                } else if is_optional_agy {
+                    Tag::secondary().outline().small().child("Optional")
                 } else {
                     Tag::warning().outline().small().child("Missing")
                 };
-                let path_text = dep.path.as_deref().unwrap_or("Not found").to_owned();
+                let path_text = match (dep.path.as_deref(), is_optional_agy) {
+                    (Some(p), _) => p.to_owned(),
+                    (None, true) => "Not found (optional for active provider)".to_owned(),
+                    (None, false) => "Not found".to_owned(),
+                };
                 deps_group = deps_group.child(
                     h_flex()
                         .min_h_10()
@@ -544,9 +568,8 @@ impl Settings {
                         .on_click(cx.listener(|s, _, window, cx| {
                             s.reset_confirm = false;
                             s.push_undo();
-                            s.draft = Config::default();
                             s.message = "Defaults staged — click Apply to save".into();
-                            s.sync_controls(window, cx);
+                            s.replace_draft(Config::default(), window, cx);
                             cx.notify();
                         })),
                 )
@@ -564,7 +587,7 @@ impl Settings {
             )
         };
 
-        let draft_toml = toml::to_string_pretty(&self.draft).ok();
+        let draft_toml = toml::to_string_pretty(&self.draft.editable()).ok();
         let maintenance = surface_group(cx)
             .child(row_item(
                 cx,
@@ -594,7 +617,7 @@ impl Settings {
                     .label("Copy")
                     .disabled(draft_toml.is_none())
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        if let Ok(text) = toml::to_string_pretty(&s.draft) {
+                        if let Ok(text) = toml::to_string_pretty(&s.draft.editable()) {
                             s.run_diag_action(cx, move || {
                                 copy_to_clipboard(&text)?;
                                 Ok("Copied config TOML".into())
@@ -626,7 +649,7 @@ impl Settings {
             .child(row_item(
                 cx,
                 "Clear saved model",
-                Some("Remove ~/.local/state/dropy/model.json so Dropy uses the default model."),
+                Some("Remove ~/.local/state/dropy/model.json (AGY’s saved model picker state) so AGY uses its default model."),
                 Button::new("clear-model")
                     .outline()
                     .small()

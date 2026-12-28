@@ -37,7 +37,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use preview::{OverlayStatus, Request, texture};
+use preview::{IpcOutcome, OverlayState, OverlayStatus, Request, texture};
 use std::{sync::Arc, time::Duration};
 
 const MAX_UNDO: usize = 20;
@@ -420,14 +420,33 @@ impl Settings {
         self.history.push(self.draft.clone());
     }
 
+    pub(crate) fn replace_draft(
+        &mut self,
+        next: Config,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_provider = self.draft.provider.clone();
+        self.draft = next;
+        if self.draft.provider != prev_provider {
+            self.providers.test_result = None;
+        }
+        if self.draft.provider.active != prev_provider.active
+            || self.draft.provider.effective_endpoint() != prev_provider.effective_endpoint()
+        {
+            self.providers.ollama_models.clear();
+            self.providers.models_error = None;
+        }
+        self.sync_controls(window, cx);
+    }
+
     pub(crate) fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prev) = self.history.pop() else {
             return;
         };
         self.last_slider_undo = None;
-        self.draft = prev;
         self.message.clear();
-        self.sync_controls(window, cx);
+        self.replace_draft(prev, window, cx);
         cx.notify();
     }
 
@@ -527,26 +546,30 @@ impl Settings {
                 .background_executor()
                 .spawn(async move {
                     next.save(&previous)?;
-                    let reloaded = preview::overlay()
-                        .and_then(|mut cmd| Ok(cmd.arg("--reload").status()?.success()))
-                        .unwrap_or(false);
+                    let reloaded = preview::reload_overlay();
                     Ok::<_, anyhow::Error>((next, reloaded))
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 s.saving = false;
                 s.message = match result {
-                    Ok((next, true)) => {
+                    Ok((next, Ok(IpcOutcome::Applied))) => {
                         s.saved = next;
                         s.last_slider_undo = None;
                         s.providers.last_field_undo = None;
                         "Saved and applied".into()
                     }
-                    Ok((next, false)) => {
+                    Ok((next, Ok(IpcOutcome::NotRunning))) => {
                         s.saved = next;
                         s.last_slider_undo = None;
                         s.providers.last_field_undo = None;
-                        "Saved — restart Dropy to apply".into()
+                        "Saved (overlay not running)".into()
+                    }
+                    Ok((next, Err(e))) => {
+                        s.saved = next;
+                        s.last_slider_undo = None;
+                        s.providers.last_field_undo = None;
+                        format!("Saved — restart Dropy to apply ({e})")
                     }
                     Err(e) => format!("Couldn’t save · {e}"),
                 };
@@ -621,7 +644,7 @@ impl Settings {
                         }
                         if page == Page::Providers
                             && s.draft.provider.active.supports_key()
-                            && s.providers.key_configured.is_none()
+                            && s.providers.key_state.is_none()
                             && !s.providers.checking_key
                         {
                             s.check_key_status(cx);
@@ -648,14 +671,15 @@ impl Settings {
             );
         }
 
-        let overlay_running = self.overlay_status.as_ref().map(|s| s.running);
-        let (status_color, status_label) = match overlay_running {
-            Some(true) => (theme.success, "Running"),
-            Some(false) => (theme.muted_foreground, "Stopped"),
+        let overlay_state = self.overlay_status.as_ref().map(|s| s.state);
+        let (status_color, status_label) = match overlay_state {
+            Some(OverlayState::Running) => (theme.success, "Running"),
+            Some(OverlayState::Stopped) => (theme.muted_foreground, "Stopped"),
+            Some(OverlayState::Unknown) => (theme.warning, "Status unavailable"),
             None => (theme.muted_foreground, "Checking…"),
         };
 
-        let status_action = if overlay_running == Some(false) {
+        let status_action = if overlay_state == Some(OverlayState::Stopped) {
             Button::new("open-overlay")
                 .ghost()
                 .xsmall()
@@ -875,9 +899,9 @@ impl Render for Settings {
                         .disabled(self.saving)
                         .on_click(cx.listener(|s, _, window, cx| {
                             s.push_undo();
-                            s.draft = s.saved.clone();
+                            let saved = s.saved.clone();
                             s.message.clear();
-                            s.sync_controls(window, cx);
+                            s.replace_draft(saved, window, cx);
                         })),
                 )
             })

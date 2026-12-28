@@ -4,12 +4,8 @@ use crate::{
         ProviderConfig, ProviderKind, validate_endpoint_url, validate_key_name,
         validate_provider_model,
     },
+    diagnostics::resolve_executable,
     pages::{divider, row_item},
-};
-use std::{
-    fs,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,7 +20,7 @@ pub(crate) struct ProvidersState {
     pub model: Entity<InputState>,
     pub key_name: Entity<InputState>,
     pub api_key: Entity<InputState>,
-    pub key_configured: Option<bool>,
+    pub key_state: Option<preview::KeyState>,
     pub key_status_for: Option<String>,
     pub checking_key: bool,
     pub key_busy: bool,
@@ -58,35 +54,6 @@ fn capability_tag(kind: ProviderKind) -> &'static str {
     } else {
         "API"
     }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    meta.is_file() && (meta.mode() & 0o111 != 0)
-}
-
-fn resolve_executable(name: &str) -> Option<PathBuf> {
-    if name == "agy"
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        let local = PathBuf::from(home).join(".local/bin/agy");
-        if is_executable_file(&local) {
-            return Some(local);
-        }
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        if !dir.is_absolute() {
-            continue;
-        }
-        let candidate = dir.join(name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 fn scan_binaries() -> Vec<(&'static str, Option<String>)> {
@@ -195,6 +162,7 @@ impl ProvidersState {
                             }
                             this.draft.provider.endpoint = next;
                             this.providers.test_result = None;
+                            this.providers.ollama_models.clear();
                             this.providers.models_error = None;
                         }
                         cx.notify();
@@ -251,7 +219,7 @@ impl ProvidersState {
                                 this.providers.last_field_undo = Some(ProviderField::KeyName);
                             }
                             this.draft.provider.key_name = next;
-                            this.providers.key_configured = None;
+                            this.providers.key_state = None;
                             this.providers.key_status_for = None;
                             this.providers.key_message = None;
                             this.providers.test_result = None;
@@ -286,7 +254,7 @@ impl ProvidersState {
             model,
             key_name,
             api_key,
-            key_configured: None,
+            key_state: None,
             key_status_for: None,
             checking_key: false,
             key_busy: false,
@@ -344,7 +312,7 @@ impl Settings {
         self.providers.syncing_inputs = false;
 
         if self.providers.key_status_for.as_deref() != self.draft.provider.effective_key_name() {
-            self.providers.key_configured = None;
+            self.providers.key_state = None;
             self.providers.key_status_for = None;
             self.providers.key_message = None;
         }
@@ -365,7 +333,7 @@ impl Settings {
         self.providers.test_result = None;
         self.providers.ollama_models.clear();
         self.providers.models_error = None;
-        self.providers.key_configured = None;
+        self.providers.key_state = None;
         self.providers.key_status_for = None;
         self.providers.key_message = None;
         self.sync_provider_inputs(window, cx);
@@ -383,7 +351,7 @@ impl Settings {
             return;
         };
         if validate_key_name(&name).is_err() {
-            self.providers.key_configured = None;
+            self.providers.key_state = None;
             self.providers.key_status_for = None;
             return;
         }
@@ -402,14 +370,20 @@ impl Settings {
                     return;
                 }
                 match result {
-                    Ok(configured) => {
-                        s.providers.key_configured = Some(configured);
+                    Ok(state) => {
+                        s.providers.key_state = Some(state);
                         s.providers.key_status_for = Some(name);
                     }
                     Err(err) => {
-                        s.providers.key_configured = None;
-                        s.providers.key_status_for = None;
-                        s.providers.key_message = Some((false, err.to_string()));
+                        let msg = err.to_string();
+                        s.providers.key_state =
+                            Some(if msg.to_ascii_lowercase().contains("timed out") {
+                                preview::KeyState::Timeout
+                            } else {
+                                preview::KeyState::Unavailable
+                            });
+                        s.providers.key_status_for = Some(name);
+                        s.providers.key_message = Some((false, msg));
                     }
                 }
                 cx.notify();
@@ -469,7 +443,7 @@ impl Settings {
                             .api_key
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         if s.draft.provider.effective_key_name() == Some(key_name.as_str()) {
-                            s.providers.key_configured = Some(true);
+                            s.providers.key_state = Some(preview::KeyState::Configured);
                             s.providers.key_status_for = Some(key_name);
                         }
                         s.providers.key_message = Some((
@@ -527,7 +501,7 @@ impl Settings {
                 match result {
                     Ok((true, msg)) => {
                         if s.draft.provider.effective_key_name() == Some(key_name.as_str()) {
-                            s.providers.key_configured = Some(false);
+                            s.providers.key_state = Some(preview::KeyState::Absent);
                             s.providers.key_status_for = Some(key_name);
                         }
                         s.providers.key_message = Some((
@@ -748,7 +722,9 @@ impl Settings {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("Install {bin} and make sure it is on PATH."))
+                    .child(format!(
+                        "Install {bin} in PATH, ~/.local/bin, or ~/.npm-global/bin."
+                    ))
             };
             conn = conn.child(
                 h_flex()
@@ -827,10 +803,11 @@ impl Settings {
 
         conn = conn.child(divider(cx));
         if active == ProviderKind::Agy {
-            let active_model = self
-                .overlay_status
-                .as_ref()
-                .and_then(|s| s.model.as_deref());
+            let active_model = self.overlay_status.as_ref().and_then(|s| match s.provider {
+                Some(ProviderKind::Agy) => s.model.as_deref(),
+                Some(_) => None,
+                None => s.model.as_deref().filter(|m| *m != "default"),
+            });
             let desc = if active_model.is_some() {
                 "Change models inside Dropy with Ctrl+M."
             } else {
@@ -963,9 +940,19 @@ impl Settings {
                 let key_status_tag = if self.providers.checking_key {
                     Tag::secondary().outline().small().child("Checking…")
                 } else {
-                    match self.providers.key_configured {
-                        Some(true) => Tag::success().outline().small().child("Configured"),
-                        Some(false) => Tag::secondary().outline().small().child("Not set"),
+                    match self.providers.key_state {
+                        Some(preview::KeyState::Configured) => {
+                            Tag::success().outline().small().child("Configured")
+                        }
+                        Some(preview::KeyState::Absent) => {
+                            Tag::secondary().outline().small().child("Not set")
+                        }
+                        Some(preview::KeyState::Unavailable) => {
+                            Tag::warning().outline().small().child("Keyring unavailable")
+                        }
+                        Some(preview::KeyState::Timeout) => {
+                            Tag::warning().outline().small().child("Keyring timed out")
+                        }
                         None => Tag::secondary().outline().small().child("Unknown"),
                     }
                 };
@@ -973,7 +960,7 @@ impl Settings {
                 let can_save = has_secret_input && effective_key_error.is_none() && !key_busy;
                 let can_clear = effective_key_error.is_none()
                     && !key_busy
-                    && self.providers.key_configured != Some(false);
+                    && self.providers.key_state != Some(preview::KeyState::Absent);
 
                 card = card
                     .child(
@@ -1157,6 +1144,11 @@ impl Settings {
 
         // 4. Test connection bar
         let invalid_config = cfg.valid().is_err();
+        let check_label = if active.binary_name().is_some() {
+            "Check installation"
+        } else {
+            "Test connection"
+        };
         let test_card = surface_group(cx).child(
             v_flex()
                 .px_4()
@@ -1176,7 +1168,7 @@ impl Settings {
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.foreground)
-                                        .child("Test connection"),
+                                        .child(check_label),
                                 )
                                 .child(
                                     div()
@@ -1190,9 +1182,13 @@ impl Settings {
                                 .outline()
                                 .small()
                                 .label(if self.providers.testing {
-                                    "Testing…"
+                                    if active.binary_name().is_some() {
+                                        "Checking…"
+                                    } else {
+                                        "Testing…"
+                                    }
                                 } else {
-                                    "Test connection"
+                                    check_label
                                 })
                                 .disabled(self.providers.testing || invalid_config)
                                 .on_click(cx.listener(|s, _, _, cx| {
@@ -1205,7 +1201,7 @@ impl Settings {
                         h_flex()
                             .gap_2()
                             .child(if *ok {
-                                Tag::success().outline().small().child("Connected")
+                                Tag::success().outline().small().child("Check passed")
                             } else {
                                 Tag::danger().outline().small().child("Failed")
                             })

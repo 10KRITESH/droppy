@@ -30,12 +30,12 @@ pub fn overlay() -> Result<Command> {
     Ok(Command::new(path))
 }
 
-pub(crate) fn run_overlay(
+pub(crate) fn run_overlay_raw(
     args: &[&str],
     stdin_data: Option<&[u8]>,
     max_bytes: usize,
     timeout: Duration,
-) -> Result<Vec<u8>> {
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut cmd = overlay()?;
     cmd.args(args)
         .stdin(if stdin_data.is_some() {
@@ -88,6 +88,16 @@ pub(crate) fn run_overlay(
         .join()
         .map_err(|_| anyhow::anyhow!("Overlay reader panicked"))??;
     ensure!(bytes.len() <= max_bytes, "Overlay response too large");
+    Ok((status, bytes))
+}
+
+pub(crate) fn run_overlay(
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let (status, bytes) = run_overlay_raw(args, stdin_data, max_bytes, timeout)?;
     ensure!(
         status.success(),
         "Update the local Dropy launcher to enable this action"
@@ -95,31 +105,51 @@ pub(crate) fn run_overlay(
     Ok(bytes)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlayState {
+    Running,
+    Stopped,
+    #[default]
+    Unknown,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverlayStatus {
+    pub state: OverlayState,
     pub running: bool,
     pub auto_approve: bool,
     pub waiting: bool,
     pub active_grants: usize,
+    pub provider: Option<crate::config::ProviderKind>,
     pub model: Option<String>,
 }
 
-pub fn overlay_status() -> OverlayStatus {
-    let Ok(bytes) = run_overlay(&["--status"], None, MAX_STATUS_BYTES, STATUS_TIMEOUT) else {
+fn parse_overlay_status(bytes: &[u8]) -> OverlayStatus {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return OverlayStatus::default();
     };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return OverlayStatus::default();
-    };
-    if v.get("status").and_then(serde_json::Value::as_str) != Some("running") {
-        return OverlayStatus::default();
+    match v.get("status").and_then(serde_json::Value::as_str) {
+        Some("not_running") => {
+            return OverlayStatus {
+                state: OverlayState::Stopped,
+                running: false,
+                ..OverlayStatus::default()
+            };
+        }
+        Some("running") => {}
+        _ => return OverlayStatus::default(),
     }
+    let provider = v
+        .get("provider")
+        .cloned()
+        .and_then(|p| serde_json::from_value::<crate::config::ProviderKind>(p).ok());
     let model = v
         .get("model")
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     OverlayStatus {
+        state: OverlayState::Running,
         running: true,
         auto_approve: v
             .get("auto_approve")
@@ -134,28 +164,83 @@ pub fn overlay_status() -> OverlayStatus {
             .and_then(serde_json::Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(0),
+        provider,
         model,
     }
 }
 
-pub fn revoke_grants() -> Result<()> {
-    run_overlay(&["--revoke-grants"], None, MAX_STATUS_BYTES, STATUS_TIMEOUT)?;
-    Ok(())
+pub fn overlay_status() -> OverlayStatus {
+    let Ok(bytes) = run_overlay(&["--status"], None, MAX_STATUS_BYTES, STATUS_TIMEOUT) else {
+        return OverlayStatus::default();
+    };
+    parse_overlay_status(&bytes)
 }
 
-pub fn cancel_task() -> Result<()> {
-    run_overlay(&["--cancel-task"], None, MAX_STATUS_BYTES, STATUS_TIMEOUT)?;
-    Ok(())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpcOutcome {
+    Applied,
+    NotRunning,
+}
+
+fn parse_ipc_outcome(bytes: &[u8]) -> Result<IpcOutcome> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(IpcOutcome::Applied);
+    }
+    let v = serde_json::from_slice::<serde_json::Value>(bytes)
+        .context("Invalid response from toggle")?;
+    match v.get("status").and_then(serde_json::Value::as_str) {
+        Some("ok") => Ok(IpcOutcome::Applied),
+        Some("not_running") => Ok(IpcOutcome::NotRunning),
+        Some("busy") => bail!("Dropy is busy"),
+        Some(other) => bail!("Unexpected response status from toggle: {other}"),
+        None => bail!("Missing status in response from toggle"),
+    }
+}
+
+fn run_ipc_command(arg: &str) -> Result<IpcOutcome> {
+    let (status, bytes) = run_overlay_raw(&[arg], None, MAX_STATUS_BYTES, STATUS_TIMEOUT)?;
+    if !status.success() {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && v.get("status").and_then(serde_json::Value::as_str) == Some("busy")
+        {
+            bail!("Dropy is busy");
+        }
+        bail!("Update the local Dropy launcher to enable this action");
+    }
+    parse_ipc_outcome(&bytes)
+}
+
+pub fn reload_overlay() -> Result<IpcOutcome> {
+    run_ipc_command("--reload")
+}
+
+pub fn revoke_grants() -> Result<IpcOutcome> {
+    run_ipc_command("--revoke-grants")
+}
+
+pub fn cancel_task() -> Result<IpcOutcome> {
+    run_ipc_command("--cancel-task")
 }
 
 pub fn open_overlay() -> Result<()> {
-    overlay()?
+    let mut child = overlay()?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .context("Install toggle beside dropy-settings")?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyState {
+    Configured,
+    Absent,
+    Unavailable,
+    Timeout,
 }
 
 #[derive(serde::Deserialize)]
@@ -167,7 +252,10 @@ struct ActionResult {
 
 #[derive(serde::Deserialize)]
 struct KeyStatusResult {
+    #[serde(default)]
     configured: bool,
+    #[serde(default)]
+    status: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -234,7 +322,26 @@ pub fn test_provider(provider: &ProviderConfig) -> Result<(bool, String)> {
     Ok((res.ok, res.message))
 }
 
-pub fn key_status(key_name: &str) -> Result<bool> {
+fn parse_key_status(bytes: &[u8]) -> Result<KeyState> {
+    let res = serde_json::from_slice::<KeyStatusResult>(bytes)
+        .context("Invalid key status response from toggle")?;
+    Ok(match res.status.as_deref() {
+        Some("configured") => KeyState::Configured,
+        Some("absent") => KeyState::Absent,
+        Some("unavailable") => KeyState::Unavailable,
+        Some("timeout") => KeyState::Timeout,
+        Some(_) => KeyState::Unavailable,
+        None => {
+            if res.configured {
+                KeyState::Configured
+            } else {
+                KeyState::Absent
+            }
+        }
+    })
+}
+
+pub fn key_status(key_name: &str) -> Result<KeyState> {
     let input = serde_json::to_vec(&KeyNameReq { key_name })?;
     let bytes = run_overlay(
         &["--key-status"],
@@ -242,9 +349,7 @@ pub fn key_status(key_name: &str) -> Result<bool> {
         MAX_STATUS_BYTES,
         KEYRING_TIMEOUT,
     )?;
-    let res = serde_json::from_slice::<KeyStatusResult>(&bytes)
-        .context("Invalid key status response from toggle")?;
-    Ok(res.configured)
+    parse_key_status(&bytes)
 }
 
 pub fn key_store(key_name: &str, secret: &str) -> Result<(bool, String)> {
@@ -339,6 +444,87 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("offline"));
+    }
+
+    #[test]
+    fn parses_overlay_status_provider_and_model() {
+        let ollama = parse_overlay_status(
+            br#"{"status":"running","provider":"ollama","model":"qwen3","waiting":false,"auto_approve":false,"active_grants":0}"#,
+        );
+        assert_eq!(ollama.state, OverlayState::Running);
+        assert!(ollama.running);
+        assert_eq!(ollama.provider, Some(crate::config::ProviderKind::Ollama));
+        assert_eq!(ollama.model.as_deref(), Some("qwen3"));
+
+        let legacy = parse_overlay_status(
+            br#"{"status":"running","model":"gemini-helium-low","waiting":true,"auto_approve":false,"active_grants":1}"#,
+        );
+        assert_eq!(legacy.state, OverlayState::Running);
+        assert!(legacy.running);
+        assert_eq!(legacy.provider, None);
+        assert_eq!(legacy.model.as_deref(), Some("gemini-helium-low"));
+
+        let stopped = parse_overlay_status(br#"{"status":"not_running"}"#);
+        assert_eq!(stopped.state, OverlayState::Stopped);
+        assert!(!stopped.running);
+
+        let invalid = parse_overlay_status(b"not-json");
+        assert_eq!(invalid.state, OverlayState::Unknown);
+        assert!(!invalid.running);
+
+        let unknown = parse_overlay_status(br#"{"status":"unexpected"}"#);
+        assert_eq!(unknown.state, OverlayState::Unknown);
+        assert!(!unknown.running);
+    }
+
+    #[test]
+    fn parses_ipc_outcomes() {
+        assert_eq!(
+            parse_ipc_outcome(br#"{"status":"ok"}"#).unwrap(),
+            IpcOutcome::Applied
+        );
+        assert_eq!(
+            parse_ipc_outcome(br#"{"status":"not_running"}"#).unwrap(),
+            IpcOutcome::NotRunning
+        );
+        assert!(
+            parse_ipc_outcome(br#"{"status":"busy"}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("busy")
+        );
+        assert_eq!(parse_ipc_outcome(b"").unwrap(), IpcOutcome::Applied);
+        assert_eq!(parse_ipc_outcome(b"  \n").unwrap(), IpcOutcome::Applied);
+        assert!(parse_ipc_outcome(b"{bad").is_err());
+    }
+
+    #[test]
+    fn parses_key_status_states() {
+        assert_eq!(
+            parse_key_status(br#"{"configured":true,"status":"configured"}"#).unwrap(),
+            KeyState::Configured
+        );
+        assert_eq!(
+            parse_key_status(br#"{"configured":false,"status":"absent"}"#).unwrap(),
+            KeyState::Absent
+        );
+        assert_eq!(
+            parse_key_status(br#"{"configured":false,"status":"unavailable"}"#).unwrap(),
+            KeyState::Unavailable
+        );
+        assert_eq!(
+            parse_key_status(br#"{"configured":false,"status":"timeout"}"#).unwrap(),
+            KeyState::Timeout
+        );
+        assert_eq!(
+            parse_key_status(br#"{"configured":true}"#).unwrap(),
+            KeyState::Configured
+        );
+        assert_eq!(
+            parse_key_status(br#"{"configured":false}"#).unwrap(),
+            KeyState::Absent
+        );
+        assert!(parse_key_status(b"invalid").is_err());
     }
 
     #[test]

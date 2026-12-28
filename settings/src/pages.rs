@@ -95,7 +95,7 @@ impl Settings {
                 .on_change(cx.listener(move |s, v: &bool, _, cx| {
                     s.push_undo();
                     change(s, *v);
-                    if s.page == Page::Accessibility {
+                    if matches!(s.page, Page::Accessibility | Page::Appearance) {
                         s.refresh(cx);
                     }
                     cx.notify();
@@ -248,7 +248,7 @@ impl Settings {
                                 .child(divider(cx))
                                 .child(self.toggle_row(
                                     "prewarm-session",
-                                    "Prewarm AGY session",
+                                    "Prewarm session",
                                     "Keeps the assistant ready in the background for faster first replies.",
                                     cfg.prewarm_session,
                                     |s, v| s.draft.prewarm_session = v,
@@ -353,10 +353,9 @@ impl Settings {
                                         s.load_error = error;
                                         if let Some(cfg) = cfg {
                                             s.saved = cfg.clone();
-                                            s.draft = cfg;
                                             s.history.clear();
                                             s.message = "Reloaded from disk".into();
-                                            s.sync_controls(window, cx);
+                                            s.replace_draft(cfg, window, cx);
                                         }
                                         cx.notify();
                                     })),
@@ -541,7 +540,7 @@ impl Settings {
                         )
                         .child(hint(
                             cx,
-                            "On-open mode takes effect next launch. Images are kept in memory only and sent to AGY on submit.",
+                            "On-open mode takes effect next launch. Images are kept in memory only and sent to the selected provider on submit.",
                         )),
                 ),
             Page::Prompts => self.prompts_page(cx),
@@ -557,7 +556,7 @@ impl Settings {
                     ("Toggle overlay", "Super + I"),
                     ("Open settings", "Ctrl + ,"),
                     ("New chat", "Ctrl + N"),
-                    ("Choose model", "Ctrl + M"),
+                    ("Choose model (AGY only)", "Ctrl + M"),
                     ("Quick prompts", "Ctrl + P"),
                     ("Capture monitor", "Ctrl + Shift + S"),
                     ("Select region", "Ctrl + Shift + R"),
@@ -743,27 +742,36 @@ impl Settings {
         let cfg = &self.draft;
         let theme = cx.theme();
         let status = self.overlay_status.as_ref();
-        let running = status.is_some_and(|s| s.running);
+        let state = status.map(|s| s.state);
+        let running = state == Some(OverlayState::Running);
         let active_grants = status.map_or(0, |s| s.active_grants);
         let waiting = status.is_some_and(|s| s.waiting);
 
-        let grants_tag = if !running {
-            Tag::secondary().outline().small().child("Stopped")
-        } else if active_grants > 0 {
-            Tag::warning()
+        let grants_tag = match state {
+            None => Tag::secondary().outline().small().child("Checking…"),
+            Some(OverlayState::Unknown) => {
+                Tag::warning().outline().small().child("Status unavailable")
+            }
+            Some(OverlayState::Stopped) => Tag::secondary().outline().small().child("Stopped"),
+            Some(OverlayState::Running) if active_grants > 0 => Tag::warning()
                 .outline()
                 .small()
-                .child(format!("Active grants: {active_grants}"))
-        } else {
-            Tag::success().outline().small().child("Active grants: 0")
+                .child(format!("Active grants: {active_grants}")),
+            Some(OverlayState::Running) => {
+                Tag::success().outline().small().child("Active grants: 0")
+            }
         };
 
-        let task_tag = if !running {
-            Tag::secondary().outline().small().child("Stopped")
-        } else if waiting {
-            Tag::warning().outline().small().child("Task: Running")
-        } else {
-            Tag::success().outline().small().child("Task: Idle")
+        let task_tag = match state {
+            None => Tag::secondary().outline().small().child("Checking…"),
+            Some(OverlayState::Unknown) => {
+                Tag::warning().outline().small().child("Status unavailable")
+            }
+            Some(OverlayState::Stopped) => Tag::secondary().outline().small().child("Stopped"),
+            Some(OverlayState::Running) if waiting => {
+                Tag::warning().outline().small().child("Task: Running")
+            }
+            Some(OverlayState::Running) => Tag::success().outline().small().child("Task: Idle"),
         };
 
         let session_group =
@@ -812,7 +820,12 @@ impl Settings {
                                             .await;
                                         let _ = this.update(cx, |s, cx| {
                                             s.message = match res {
-                                                Ok(()) => "Revoked active grants".into(),
+                                                Ok(IpcOutcome::Applied) => {
+                                                    "Revoked active grants".into()
+                                                }
+                                                Ok(IpcOutcome::NotRunning) => {
+                                                    "Overlay is not running".into()
+                                                }
                                                 Err(err) => {
                                                     format!("Couldn’t revoke grants · {err}")
                                                 }
@@ -868,7 +881,12 @@ impl Settings {
                                             .await;
                                         let _ = this.update(cx, |s, cx| {
                                             s.message = match res {
-                                                Ok(()) => "Cancelled active task".into(),
+                                                Ok(IpcOutcome::Applied) => {
+                                                    "Cancelled active task".into()
+                                                }
+                                                Ok(IpcOutcome::NotRunning) => {
+                                                    "Overlay is not running".into()
+                                                }
                                                 Err(err) => {
                                                     format!("Couldn’t cancel task · {err}")
                                                 }
@@ -960,7 +978,7 @@ impl Settings {
             .child(self.toggle_row(
                 "auto-approve-default",
                 "Auto-approve on startup",
-                "Safe mode prompts before commands. Changes apply on restart.",
+                "AGY only. Safe mode prompts before commands. Changes apply on restart.",
                 cfg.auto_approve_default,
                 |s, v| s.draft.auto_approve_default = v,
                 cx,

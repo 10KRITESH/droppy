@@ -275,10 +275,12 @@ impl Settings {
             );
         }
 
-        let readable_badge = if a.high_contrast || a.opacity >= 35 {
-            Tag::success().outline().small().child("Good")
+        let opacity_badge = if a.high_contrast || a.material == Material::Solid || a.opacity >= 70 {
+            Tag::secondary().outline().small().child("High opacity")
+        } else if a.opacity >= 35 {
+            Tag::secondary().outline().small().child("Standard")
         } else {
-            Tag::warning().outline().small().child("Low")
+            Tag::warning().outline().small().child("Low opacity")
         };
 
         let mut starter_row = h_flex().gap_2().flex_wrap().px_3p5().py_2p5();
@@ -434,11 +436,13 @@ impl Settings {
                             .xsmall()
                             .label("Remove")
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                if let Some(pos) =
-                                    s.draft.presets.iter().position(|p| p.name == name_owned)
+                                if s.draft
+                                    .presets
+                                    .get(idx)
+                                    .is_some_and(|p| p.name == name_owned)
                                 {
                                     s.push_undo();
-                                    s.draft.presets.remove(pos);
+                                    s.draft.presets.remove(idx);
                                     cx.notify();
                                 }
                             })),
@@ -454,18 +458,24 @@ impl Settings {
             None
         };
 
+        let opacity_disabled = a.high_contrast || a.material == Material::Solid;
+        let opacity_desc = if a.high_contrast {
+            Some("Overridden to 100% by High contrast.")
+        } else if a.material == Material::Solid {
+            Some("Overridden to 100% by Solid material.")
+        } else {
+            Some("Readability depends on the background behind blur.")
+        };
+
         let glass = surface_group(cx)
-            .child(
-                self.slider_row_opts(
-                    SliderId::Opacity,
-                    "Opacity",
-                    a.high_contrast
-                        .then_some("Overridden to 100% by High contrast."),
-                    Some(readable_badge),
-                    a.high_contrast,
-                    cx,
-                ),
-            )
+            .child(self.slider_row_opts(
+                SliderId::Opacity,
+                "Opacity",
+                opacity_desc,
+                Some(opacity_badge),
+                opacity_disabled,
+                cx,
+            ))
             .child(pages::divider(cx))
             .child(self.slider_row_opts(
                 SliderId::Blur,
@@ -534,17 +544,18 @@ impl Settings {
                 cx,
             ))
             .child(pages::divider(cx))
-            .child(
-                self.slider_row_opts(
-                    SliderId::AnimationSpeed,
-                    "Animation speed",
-                    a.reduce_motion
-                        .then_some("Overridden to 0% by Reduce motion."),
-                    None,
-                    a.reduce_motion,
-                    cx,
-                ),
-            );
+            .child(self.slider_row_opts(
+                SliderId::AnimationSpeed,
+                "Animation duration",
+                Some(if a.reduce_motion {
+                    "Overridden to 0% by Reduce motion."
+                } else {
+                    "Duration multiplier — lower is faster; 0% disables transitions."
+                }),
+                None,
+                a.reduce_motion,
+                cx,
+            ));
 
         let accent_group = surface_group(cx)
             .child(self.toggle_row(

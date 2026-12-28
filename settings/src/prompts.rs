@@ -210,14 +210,13 @@ impl Settings {
                                 .xsmall()
                                 .label("Remove")
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    if let Some(pos) = s
-                                        .draft
+                                    if s.draft
                                         .quick_prompts
-                                        .iter()
-                                        .position(|p| p.name == name_owned)
+                                        .get(idx)
+                                        .is_some_and(|p| p.name == name_owned)
                                     {
                                         s.push_undo();
-                                        s.draft.quick_prompts.remove(pos);
+                                        s.draft.quick_prompts.remove(idx);
                                         cx.notify();
                                     }
                                 })),
