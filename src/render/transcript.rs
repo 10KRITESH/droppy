@@ -83,6 +83,7 @@ pub struct DrawContext<'a> {
     pub total: f32,
     pub latest: f32,
     pub revision: u64,
+    pub scroll: isize,
     pub seconds: u64,
     pub phase: f32,
     pub cache: &'a mut Option<TranscriptCache>,
@@ -137,7 +138,7 @@ pub fn draw_grouped(
     let cache_key = TranscriptKey {
         revision: ctx.revision,
         turn: ui.turn,
-        scroll: ui.chat.scroll,
+        scroll: ctx.scroll,
         bx: b.x as u32,
         bw: b.w as u32,
         bh: b.h as u32,
@@ -186,7 +187,7 @@ pub fn draw_grouped(
     }
 
     let overflow = (ctx.total - view).max(0.);
-    let offset = (ctx.latest.min(overflow) + ui.chat.scroll as f32 * 21.).clamp(0., overflow);
+    let offset = (ctx.latest.min(overflow) + ctx.scroll as f32 * 21.).clamp(0., overflow);
     let left = b.x + 23.;
     let right = b.x + b.w - 22.;
     let code_bg = paint(mix(s.surface, s.ink, 0.09), a);

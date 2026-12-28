@@ -34,6 +34,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 size,
                 format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
             } => {
+                st.repeat = None;
                 st.keyboard = read_keymap(File::from(fd), size);
             }
             Modifiers {
@@ -43,6 +44,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 group,
                 ..
             } => {
+                st.repeat = None;
                 if let Some(k) = &mut st.keyboard {
                     k.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 }
@@ -57,19 +59,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 ..
             } => {
                 st.press(key);
-                if key != 1
-                    && key != 28
-                    && key != 96
-                    && st.period.is_some()
-                    && let Some(raw_code) = key.checked_add(8)
-                    && st.keyboard.as_ref().is_some_and(|s| {
-                        !s.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE)
-                            && !s.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE)
-                            && s.get_keymap().key_repeats(xkb::Keycode::new(raw_code))
-                    })
-                {
-                    st.repeat = Some((key, Instant::now() + st.repeat_delay));
-                }
+                st.repeat = (st.period.is_some() && st.can_repeat(key))
+                    .then(|| (key, Instant::now() + st.repeat_delay));
             }
             Key { key, .. } if st.repeat.is_some_and(|v| v.0 == key) => st.repeat = None,
             Leave { .. } => st.repeat = None,
@@ -105,6 +96,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             Leave { .. } => {
                 st.devices.serial = None;
                 st.scroll_accum = 0.;
+                st.pressed_send = None;
                 st.pressed_link = None;
                 st.pressed_approval = None;
                 st.app.ui.pressed = Hit::None;
@@ -166,6 +158,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 pointer.release();
                 d.serial = None;
                 st.scroll_accum = 0.;
+                st.pressed_send = None;
                 st.pressed_link = None;
                 st.pressed_approval = None;
                 st.app.ui.pressed = Hit::None;

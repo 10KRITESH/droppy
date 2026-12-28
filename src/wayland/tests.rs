@@ -670,6 +670,7 @@ fn ipc_revoke_grants_and_cancel_task() {
         ipc::Reply::Running {
             visible: true,
             waiting: false,
+            provider: crate::config::ProviderKind::Agy,
             model: st.app.ui.picker.active.id.clone(),
             auto_approve: false,
             active_grants: 0,
@@ -797,4 +798,109 @@ fn quick_prompts_picker_inserts_without_autosubmit_and_queues_capture() {
     assert!(!st.app.ui.quick_picker_open);
     assert_eq!(st.app.ui.quick_picker_idx, 0);
     assert!(st.app.ui.quick_prompts.is_empty());
+}
+
+#[test]
+fn live_reload_updates_capture_and_activates_latest_provider_on_reset() {
+    use crate::config::{Config, ProviderKind};
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(Style::load(), now));
+    st.app.ui.insert(now, "initial");
+    st.app.ui.submitted(now);
+    let mut cfg =
+        Config::parse("ignore_windows=['mock-editor']\nmax_image_width=640\njpeg_quality=85")
+            .unwrap();
+    cfg.provider.active = ProviderKind::Claude;
+    st.apply_live_settings(cfg.clone());
+    cfg.provider.active = ProviderKind::Ollama;
+    cfg.provider.model = Some("team/mock".into());
+    st.apply_live_settings(cfg);
+    assert_eq!(st.app.config.max_image_width, 640);
+    assert_eq!(st.app.config.jpeg_quality, 85);
+    assert!(st.app.config.is_ignored_window("mock-editor", ""));
+    assert_eq!(st.app.config.provider.active, ProviderKind::Agy);
+    st.app.reset_chat(Style::load());
+    assert!(
+        matches!(st.handle_ipc(ipc::Command::Status,true,false),ipc::Reply::Running{provider:ProviderKind::Ollama,model,..} if model=="team/mock")
+    );
+}
+
+#[test]
+fn stop_release_after_completion_keeps_draft_and_reset_clears_canvas() {
+    let data = font::load().unwrap();
+    let mut f = font::Font::new(&data).unwrap();
+    let t = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut reset_style = Style::load();
+    reset_style.speed = 0.;
+    let mut st = State::new(Ui::new(style, t));
+    let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    st.app.ui.insert(t, "first");
+    st.app.ui.submitted(t);
+    st.app.ui.insert(t, "unfinished");
+    let msg = "long response example\n".repeat(24);
+    st.app.ui.chat.answer = msg.clone();
+    st.app.ui.revision += 1;
+    let now = t + Duration::from_secs(2);
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
+    let x = st.bounds.x + st.bounds.w - 34.;
+    let y = TOP + st.bounds.h - 34.;
+    st.motion(x as f64, y as f64);
+    assert_eq!(st.hit_at(x, y), Hit::Send);
+    st.click(true);
+    st.app.ui.answered(msg, false);
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
+    assert_eq!(st.hit_at(x, y), Hit::Send);
+    st.click(false);
+    assert_eq!(st.app.ui.turn, 1);
+    assert_eq!(st.app.ui.draft.text, "unfinished");
+    st.app.reset_chat(reset_style);
+    Layout::default().draw(&mut p, &mut f, &st.app.ui, now);
+    let mut fresh = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    Layout::default().draw(&mut fresh, &mut f, &st.app.ui, now);
+    assert!(p.data() == fresh.data());
+}
+
+#[test]
+fn screenshot_button_rejects_provider_without_image_support() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.app.config.provider.active = crate::config::ProviderKind::OpenCode;
+    st.app.ui.set_expanded(now, true);
+    st.bounds = Bounds::new(1., 1.);
+    st.bounds.h = 200.;
+    let x = st.bounds.x + 32.;
+    let y = TOP + st.bounds.h - 12. - st.bounds.field_h + 22.;
+    st.motion(x as f64, y as f64);
+    st.click(true);
+    st.click(false);
+    assert!(st.pending_capture.is_none());
+    assert_eq!(
+        st.app.ui.notice.map(|(msg, _)| msg),
+        Some("OpenCode does not support image attachments")
+    );
+}
+
+#[test]
+fn repeat_stops_when_shortcut_modifiers_are_active() {
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, Instant::now()));
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+    st.keyboard = Some(xkb::State::new(&map));
+    assert!(st.can_repeat(30));
+    assert!(!st.can_repeat(28));
+    assert!(!st.can_repeat(1));
+    // Ctrl (4), Alt (8), Logo (64) in XKB PC105 effective mod masks.
+    for mask in [4u32, 8u32, 64u32] {
+        st.keyboard
+            .as_mut()
+            .unwrap()
+            .update_mask(mask, 0, 0, 0, 0, 0);
+        assert!(!st.can_repeat(30), "mask {mask} must disable repeat");
+    }
 }

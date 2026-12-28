@@ -59,6 +59,21 @@ impl State {
         }
     }
 
+    pub(super) fn can_repeat(&self, key: u32) -> bool {
+        if matches!(key, 1 | 28 | 96) {
+            return false;
+        }
+        let Some(raw_code) = key.checked_add(8) else {
+            return false;
+        };
+        self.keyboard.as_ref().is_some_and(|s| {
+            !s.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE)
+                && !s.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE)
+                && !s.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE)
+                && s.get_keymap().key_repeats(xkb::Keycode::new(raw_code))
+        })
+    }
+
     pub(super) fn tick_background(&mut self, view_present: bool, now: Instant) {
         if !view_present || self.app.ui.closing() {
             self.app.paste = None;
@@ -66,8 +81,11 @@ impl State {
             match outcome {
                 PasteOutcome::Text(text) => self.app.ui.insert(now, &text),
                 PasteOutcome::Oversize => self.app.ui.notify("Paste exceeds 8192-byte limit"),
+                PasteOutcome::TooLarge => self.app.ui.notify("Clipboard exceeds 64 KiB limit"),
                 PasteOutcome::Empty => self.app.ui.notify("Clipboard has no text"),
-                PasteOutcome::Failed => self.app.ui.notify("Paste failed"),
+                PasteOutcome::HelperMissing => self.app.ui.notify("wl-paste is not installed"),
+                PasteOutcome::Timeout => self.app.ui.notify("Clipboard paste timed out"),
+                PasteOutcome::Failed => self.app.ui.notify("Clipboard paste failed"),
                 PasteOutcome::Changed => self.app.ui.notify("Draft changed; paste discarded"),
             }
             self.app.dirty = true;
@@ -126,8 +144,12 @@ impl State {
         if let Some((key, when)) = self.repeat
             && now >= when
         {
-            self.press(key);
-            self.repeat = self.period.map(|delay| (key, now + delay));
+            if self.can_repeat(key) {
+                self.press(key);
+                self.repeat = self.period.map(|delay| (key, now + delay));
+            } else {
+                self.repeat = None;
+            }
         }
     }
 
@@ -192,6 +214,12 @@ impl State {
         };
         self.app.flush_stream();
         let mut b = self.layout.draw(canvas, face, &self.app.ui, now);
+        if self.app.ui.auto_scroll
+            && !self.app.ui.chat.manual_scroll
+            && (self.app.ui.chat.waiting || self.app.ui.chat.follow_tail)
+        {
+            self.app.ui.chat.scroll = self.layout.max_scroll;
+        }
         if !self.app.ui.provider_kind.supports_approvals() {
             b.badge_visible = false;
         }
@@ -317,26 +345,12 @@ impl State {
         .and_then(|duration| Timespec::try_from(duration).ok())
     }
 
-    pub(super) fn apply_live_settings(&mut self, cfg: crate::config::Config) {
+    pub(super) fn apply_live_settings(&mut self, mut cfg: crate::config::Config) {
         // Startup approval policy and auto-capture mode do not change a running session.
         self.app.ui.style = configured_style(&cfg);
-        self.app.config.appearance = cfg.appearance;
-        self.app.config.start_expanded = cfg.start_expanded;
-        self.app.config.new_chat_on_open = cfg.new_chat_on_open;
-        self.app.config.confirm_quit_active = cfg.confirm_quit_active;
-        self.app.config.prewarm_session = cfg.prewarm_session;
-        self.app.config.auto_scroll = cfg.auto_scroll;
-        self.app.config.show_tool_activity = cfg.show_tool_activity;
-        self.app.config.notify_on_finish = cfg.notify_on_finish;
-        self.app.config.notify_on_permission = cfg.notify_on_permission;
-        self.app.config.camera_mode = cfg.camera_mode;
-        self.app.config.capture_delay_ms = cfg.capture_delay_ms;
-        self.app.config.warn_region_capture = cfg.warn_region_capture;
-        self.app.config.show_attachment_size = cfg.show_attachment_size;
-        self.app.config.jpeg_quality = cfg.jpeg_quality;
-        self.app.config.escape_mode = cfg.escape_mode;
-        self.app.config.permission_timeout_mins = cfg.permission_timeout_mins;
-        self.app.config.quick_prompts = cfg.quick_prompts;
+        cfg.auto_approve_default = self.app.config.auto_approve_default;
+        cfg.screen_capture = self.app.config.screen_capture;
+        self.app.reload_config_with_reason(Some(cfg), None);
         self.app.ui.quick_prompts = self.app.config.quick_prompts.clone();
         if self.app.ui.quick_prompts.is_empty() {
             self.app.ui.quick_picker_open = false;
@@ -348,16 +362,6 @@ impl State {
                 .quick_picker_idx
                 .min(self.app.ui.quick_prompts.len() - 1);
         }
-        if cfg.provider != self.app.config.provider {
-            if self.app.ui.chat.waiting {
-                self.app.ui.notify("Provider change applies on next chat");
-            } else {
-                self.app.config.provider = cfg.provider;
-                self.app.reset_provider_session();
-            }
-        }
-        self.app.apply_permission_timeout();
-        self.app.apply_ui_prefs();
         self.app.dirty = true;
     }
 
@@ -392,7 +396,20 @@ impl State {
             ipc::Command::Status => ipc::Reply::Running {
                 visible: view_present && !self.app.ui.closing(),
                 waiting: self.app.ui.chat.waiting,
-                model: self.app.ui.picker.active.id.clone(),
+                provider: self.app.config.provider.active,
+                model: if self.app.config.provider.active == crate::config::ProviderKind::Agy {
+                    self.app.ui.picker.active.id.clone()
+                } else {
+                    self.app
+                        .config
+                        .provider
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or("default")
+                        .to_owned()
+                },
                 auto_approve: self.app.ui.auto_approve,
                 active_grants: self.app.active_grant_count(),
             },
@@ -427,6 +444,7 @@ impl State {
                     {
                         self.app.reset_chat(configured_style(&self.app.config));
                         self.layout = Layout::default();
+                        self.pressed_send = None;
                         self.pressed_link = None;
                         self.repeat = None;
                         if let Some(reason) = reason {

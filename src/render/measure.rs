@@ -1,18 +1,28 @@
 use super::*;
 impl Layout {
     pub(super) fn measure(&mut self, f: &mut Font, ui: &Ui, now: Instant) {
-        if self.revision == ui.revision {
+        let panel_w = ui.style.panel_width.clamp(420., 580.);
+        let panel_w_key = panel_w.round() as u16;
+        if self.revision == ui.revision && self.measured_panel_width == panel_w_key {
             return;
         }
         let c = &ui.chat;
         if c.waiting
             && c.answer.len() > 2048
+            && self.measured_panel_width == panel_w_key
             && self.history_revision == Some(ui.turn)
             && self
                 .last_stream_format
                 .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(50))
         {
             return;
+        }
+        let (prose_w, code_w, question_w) = blocks::wrap_widths(panel_w);
+        if self.measured_panel_width != panel_w_key {
+            self.measured_panel_width = panel_w_key;
+            self.history_revision = None;
+            self.history_seqs.clear();
+            self.history_blocks.clear();
         }
         self.revision = ui.revision;
         self.last_stream_format = Some(now);
@@ -53,11 +63,18 @@ impl Layout {
                     if !new_groups.is_empty() {
                         total += 14.;
                     }
-                    let q = build_plain_block(f, Kind::Question, &past.question, total);
+                    let q = build_plain_block_with_width(
+                        f,
+                        Kind::Question,
+                        &past.question,
+                        total,
+                        question_w,
+                    );
                     total += q.height();
                     group.push(q);
                     total += 14.;
-                    let (ans_blocks, next_top) = build_doc_blocks(f, &past.answer, total);
+                    let (ans_blocks, next_top) =
+                        build_doc_blocks_with_width(f, &past.answer, total, prose_w, code_w);
                     total = next_top;
                     group.extend(ans_blocks);
                     new_groups.push(group);
@@ -98,7 +115,13 @@ impl Layout {
             if !self.history_blocks.is_empty() {
                 self.total += 14.;
             }
-            let q = build_plain_block(f, Kind::Question, &c.question, self.total);
+            let q = build_plain_block_with_width(
+                f,
+                Kind::Question,
+                &c.question,
+                self.total,
+                question_w,
+            );
             self.total += q.height();
             self.blocks.push(q);
             self.history_revision = Some(ui.turn);
@@ -108,28 +131,37 @@ impl Layout {
         self.total = self.blocks[0].top + self.blocks[0].height();
         if c.waiting && c.answer.is_empty() {
             self.total += 14.;
-            let blk = build_plain_block(
+            let blk = build_plain_block_with_width(
                 f,
                 Kind::Waiting,
                 if ui.tool { "Using tools" } else { "Thinking" },
                 self.total,
+                prose_w,
             );
             self.total += blk.height();
             self.blocks.push(blk);
         } else if c.error {
             self.total += 14.;
-            let err_blk = build_plain_block(f, Kind::Error, explanation(&c.answer), self.total);
+            let err_blk = build_plain_block_with_width(
+                f,
+                Kind::Error,
+                explanation(&c.answer),
+                self.total,
+                prose_w,
+            );
             self.total += err_blk.height();
             self.blocks.push(err_blk);
             if ui.details {
                 self.total += 14.;
-                let det = build_plain_block(f, Kind::Details, &c.answer, self.total);
+                let det =
+                    build_plain_block_with_width(f, Kind::Details, &c.answer, self.total, prose_w);
                 self.total += det.height();
                 self.blocks.push(det);
             }
         } else {
             self.total += 14.;
-            let (ans_blocks, next_top) = build_doc_blocks(f, &c.answer, self.total);
+            let (ans_blocks, next_top) =
+                build_doc_blocks_with_width(f, &c.answer, self.total, prose_w, code_w);
             self.total = next_top;
             self.blocks.extend(ans_blocks);
         }

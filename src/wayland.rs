@@ -62,6 +62,7 @@ struct State {
     layout: Layout,
     bounds: Bounds,
     pointer: (f32, f32),
+    pressed_send: Option<(bool, u64, String)>,
     pressed_link: Option<(std::sync::Arc<str>, u64)>,
     pressed_approval: Option<(u64, Hit)>,
     scroll_accum: f64,
@@ -170,13 +171,26 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             if cmd == ipc::Command::Reload && reply == ipc::Reply::Busy {
                 anyhow::bail!("Dropy could not reload settings");
             }
-            if matches!(cmd, ipc::Command::Status) || matches!(reply, ipc::Reply::Busy) {
+            if matches!(
+                cmd,
+                ipc::Command::Status
+                    | ipc::Command::Reload
+                    | ipc::Command::CancelTask
+                    | ipc::Command::RevokeGrants
+            ) || matches!(reply, ipc::Reply::Busy)
+            {
                 println!("{}", serde_json::to_string(&reply)?);
             }
             return Ok(());
         }
         ipc::OpenOutcome::NotRunning => {
-            if matches!(cmd, ipc::Command::Status) {
+            if matches!(
+                cmd,
+                ipc::Command::Status
+                    | ipc::Command::Reload
+                    | ipc::Command::CancelTask
+                    | ipc::Command::RevokeGrants
+            ) {
                 println!("{{\"status\":\"not_running\"}}");
             }
             return Ok(());
@@ -490,6 +504,7 @@ impl State {
         self.scroll_accum = 0.;
         self.devices.serial = None;
         self.pointer = (-1., -1.);
+        self.pressed_send = None;
         self.pressed_link = None;
         self.pressed_approval = None;
         self.app.ui.pressed = Hit::None;
@@ -562,6 +577,7 @@ impl State {
             layout: Layout::default(),
             bounds: Bounds::new(0., 0.),
             pointer: (-1., -1.),
+            pressed_send: None,
             pressed_link: None,
             pressed_approval: None,
             scroll_accum: 0.,

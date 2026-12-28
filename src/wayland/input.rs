@@ -29,11 +29,24 @@ impl State {
             return;
         }
         let c = &mut self.app.ui.chat;
-        let next = c
-            .scroll
+        let base = if self.app.ui.auto_scroll && !c.manual_scroll && (c.waiting || c.follow_tail) {
+            self.layout.max_scroll
+        } else {
+            c.scroll
+        };
+        let next = base
             .saturating_add(delta)
             .clamp(self.layout.min_scroll, self.layout.max_scroll);
-        if c.scroll != next {
+        let prev_manual = c.manual_scroll;
+        let prev_follow = c.follow_tail;
+        if delta < 0 && next < self.layout.max_scroll {
+            c.manual_scroll = true;
+            c.follow_tail = false;
+        } else if next == self.layout.max_scroll {
+            c.manual_scroll = false;
+            c.follow_tail = self.app.ui.auto_scroll;
+        }
+        if c.scroll != next || c.manual_scroll != prev_manual || c.follow_tail != prev_follow {
             self.pressed_link = None;
             self.app.ui.hovered_url = None;
             c.scroll = next;
@@ -71,6 +84,8 @@ impl State {
         if ctrl && matches!(sym, k::KEY_n | k::KEY_N) {
             self.app.reset_chat(configured_style(&self.app.config));
             self.layout = Layout::default();
+            self.buffer_damage = [crate::render::Damage::FULL; 2];
+            self.pressed_send = None;
             self.pressed_link = None;
             self.repeat = None;
             return;
@@ -387,6 +402,13 @@ impl State {
                 }
                 _ => None,
             };
+            self.pressed_send = (hit == Hit::Send).then(|| {
+                (
+                    self.app.ui.chat.waiting,
+                    self.app.ui.turn,
+                    self.app.ui.draft.text.clone(),
+                )
+            });
             self.app.ui.pressed = hit;
             if hit == Hit::Draft {
                 if !self.app.ui.expanded() {
@@ -398,7 +420,15 @@ impl State {
                 self.app.ui.draft.move_to(pos, false)
             }
         } else {
-            if hit == self.app.ui.pressed {
+            let same_action = self
+                .pressed_send
+                .take()
+                .is_some_and(|(waiting, turn, draft)| {
+                    waiting == self.app.ui.chat.waiting
+                        && turn == self.app.ui.turn
+                        && draft == self.app.ui.draft.text
+                });
+            if hit == self.app.ui.pressed && (hit != Hit::Send || same_action) {
                 match hit {
                     Hit::Expand => {
                         self.app.ui.picker.open = false;
@@ -431,15 +461,24 @@ impl State {
                         self.app.dirty = true;
                     }
                     Hit::Capture => {
-                        self.pending_capture = Some(match self.app.config.camera_mode {
-                            crate::config::CameraMode::Full => crate::capture::CaptureRequest::Full,
-                            crate::config::CameraMode::Window => {
-                                crate::capture::CaptureRequest::Window
-                            }
-                            crate::config::CameraMode::Region => {
-                                crate::capture::CaptureRequest::Region
-                            }
-                        });
+                        if !self.app.config.provider.active.supports_images() {
+                            self.app.ui.notify(crate::app::unsupported_image_notice(
+                                self.app.config.provider.active,
+                                false,
+                            ));
+                        } else {
+                            self.pending_capture = Some(match self.app.config.camera_mode {
+                                crate::config::CameraMode::Full => {
+                                    crate::capture::CaptureRequest::Full
+                                }
+                                crate::config::CameraMode::Window => {
+                                    crate::capture::CaptureRequest::Window
+                                }
+                                crate::config::CameraMode::Region => {
+                                    crate::capture::CaptureRequest::Region
+                                }
+                            });
+                        }
                     }
                     Hit::ClearAttachment => {
                         self.app.ui.attachment = Attachment::None;

@@ -13,7 +13,7 @@ use crate::{
 use std::time::{Duration, Instant};
 use tiny_skia::*;
 
-use blocks::{Block, Kind, build_doc_blocks, build_plain_block};
+use blocks::{Block, Kind, build_doc_blocks_with_width, build_plain_block_with_width};
 use transcript::TranscriptCache;
 pub use transcript::{CopyTarget, LinkTarget};
 
@@ -382,15 +382,15 @@ fn explanation(text: &str) -> &'static str {
     if msg.contains("model selection") || msg.contains("unsupported model") {
         "Selected model is unavailable"
     } else if msg.contains("quota") || msg.contains("rate limit") {
-        "AGY’s usage limit was reached"
+        "Provider usage limit reached"
     } else if msg.contains("login") || msg.contains("unauthenticated") {
-        "Sign in to AGY to continue"
+        "Sign in to the provider to continue"
     } else if msg.contains("timeout") || msg.contains("timed out") {
         "The request timed out"
     } else if msg.contains("connect") || msg.contains("offline") {
-        "Couldn’t connect to AGY"
+        "Couldn’t connect to the provider"
     } else {
-        "AGY couldn’t finish the request"
+        "The provider couldn’t finish the request"
     }
 }
 
@@ -410,6 +410,7 @@ pub struct Layout {
     history_seqs: Vec<u64>,
     history_blocks: Vec<Vec<Block>>,
     revision: u64,
+    measured_panel_width: u16,
     history_revision: Option<u64>,
     blocks: Vec<Block>,
     total: f32,
@@ -432,7 +433,7 @@ impl Default for Layout {
             last_damage: Damage::FULL,
             copy_targets: Vec::new(),
             link_targets: Vec::new(),
-            prev_damage: Damage::EMPTY,
+            prev_damage: Damage::FULL,
             shell_cache: None,
             pip: Pixmap::decode_png(include_bytes!("../../assets/dropy-44.png"))
                 .expect("valid embedded Dropy icon"),
@@ -443,6 +444,7 @@ impl Default for Layout {
             history_seqs: Vec::new(),
             history_blocks: Vec::new(),
             revision: 0,
+            measured_panel_width: 0,
             history_revision: None,
             blocks: Vec::new(),
             total: 0.,
@@ -489,6 +491,7 @@ impl Layout {
     }
     pub fn needs_measure(&self, ui: &Ui) -> bool {
         self.revision != ui.revision
+            || self.measured_panel_width != ui.style.panel_width.clamp(420., 580.).round() as u16
     }
     pub fn draw(&mut self, p: &mut Pixmap, f: &mut Font, ui: &Ui, now: Instant) -> Bounds {
         self.copy_targets.clear();
@@ -521,7 +524,8 @@ impl Layout {
                 .and_then(|r| r.first())
                 .map(|p| p.text.as_str());
             if current != Some(want) {
-                *blk = build_plain_block(f, Kind::Waiting, want, blk.top);
+                let (prose_w, _, _) = blocks::wrap_widths(ui.style.panel_width);
+                *blk = build_plain_block_with_width(f, Kind::Waiting, want, blk.top, prose_w);
             }
         }
         let rows = self.prepare(f, &ui.draft);
@@ -596,6 +600,13 @@ impl Layout {
         let overflow = (self.total - view).max(0.);
         self.min_scroll = -(self.latest.min(overflow) / 21.).ceil() as isize;
         self.max_scroll = ((overflow - self.latest).max(0.) / 21.).ceil() as isize;
+        let effective_scroll =
+            if ui.auto_scroll && !ui.chat.manual_scroll && (ui.chat.waiting || ui.chat.follow_tail)
+            {
+                self.max_scroll
+            } else {
+                ui.chat.scroll
+            };
         let curr_damage = if show == 0. {
             Damage::EMPTY
         } else {
@@ -673,6 +684,7 @@ impl Layout {
                     total: self.total,
                     latest: self.latest,
                     revision: self.revision,
+                    scroll: effective_scroll,
                     seconds: self.seconds,
                     phase: self.phase,
                     cache: &mut self.transcript_cache,
@@ -972,5 +984,31 @@ mod tests {
                 .flat_map(Block::row_texts)
                 .any(|s| s == "Using tools")
         );
+    }
+    #[test]
+    fn auto_scroll_follows_streaming_tail_unless_manually_scrolled() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "stream");
+        ui.submitted(now);
+        ui.chat.answer = "Line of streaming text.\n".repeat(30);
+        ui.revision += 1;
+        layout.draw(&mut p, &mut f, &ui, now);
+        assert!(layout.max_scroll > 0);
+        let mut tail_px = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        layout.draw(&mut tail_px, &mut f, &ui, now);
+
+        ui.chat.manual_scroll = true;
+        ui.chat.follow_tail = false;
+        ui.chat.scroll = 0;
+        let mut top_px = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        layout.draw(&mut top_px, &mut f, &ui, now);
+        assert_ne!(tail_px.data(), top_px.data());
     }
 }

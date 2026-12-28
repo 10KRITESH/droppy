@@ -607,6 +607,8 @@ pub struct Chat {
     pub had_tool: bool,
     pub uncertain: bool,
     pub scroll: isize,
+    pub manual_scroll: bool,
+    pub follow_tail: bool,
     pub approval: Option<Approval>,
 }
 #[derive(Default)]
@@ -817,6 +819,7 @@ impl Ui {
             seq: self.turn,
             waiting: true,
             question: std::mem::take(&mut self.draft).text,
+            follow_tail: self.auto_scroll,
             ..Default::default()
         };
         self.approval_expanded = false;
@@ -825,6 +828,7 @@ impl Ui {
         self.set_expanded(now, true);
     }
     pub fn answered(&mut self, message: String, error: bool) {
+        let was_waiting = self.chat.waiting;
         self.revision += 1;
         self.chat.waiting = false;
         self.started = None;
@@ -832,8 +836,17 @@ impl Ui {
         self.chat.uncertain = false;
         self.chat.approval = None;
         self.approval_expanded = false;
-        if self.auto_scroll {
-            self.chat.scroll = 0;
+        if self.chat.manual_scroll {
+            self.chat.follow_tail = false;
+        } else if self.auto_scroll {
+            if was_waiting {
+                self.chat.follow_tail = true;
+            } else {
+                self.chat.scroll = 0;
+                self.chat.follow_tail = false;
+            }
+        } else {
+            self.chat.follow_tail = false;
         }
         self.chat.answer.clear();
         sanitize_into(&mut self.chat.answer, &message, MAX_ANSWER_CHARS);
@@ -850,6 +863,8 @@ impl Ui {
         self.hovered_url = None;
         self.revision += 1;
         self.chat.scroll = 0;
+        self.chat.manual_scroll = false;
+        self.chat.follow_tail = false;
     }
     pub fn moving(&self, now: Instant) -> bool {
         self.show.active(now) || self.expand.active(now)
@@ -1051,5 +1066,26 @@ mod tests {
         assert!(ui.approval_available());
         ui.provider_kind = crate::config::ProviderKind::Ollama;
         assert!(!ui.approval_available());
+    }
+    #[test]
+    fn answered_preserves_manual_scroll_and_keeps_tail_follow_after_waiting() {
+        let now = Instant::now();
+        let mut ui = Ui::new(Style::load(), now);
+        ui.insert(now, "q");
+        ui.submitted(now);
+        assert!(ui.chat.follow_tail && !ui.chat.manual_scroll);
+        ui.chat.scroll = 5;
+        ui.answered("reply".into(), false);
+        assert!(ui.chat.follow_tail);
+        assert_eq!(ui.chat.scroll, 5);
+
+        ui.insert(now, "q2");
+        ui.submitted(now);
+        ui.chat.scroll = 2;
+        ui.chat.manual_scroll = true;
+        ui.chat.follow_tail = false;
+        ui.answered("reply2".into(), false);
+        assert_eq!(ui.chat.scroll, 2);
+        assert!(!ui.chat.follow_tail);
     }
 }

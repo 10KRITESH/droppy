@@ -38,6 +38,8 @@ pub enum Reply {
     Running {
         visible: bool,
         waiting: bool,
+        #[serde(default)]
+        provider: crate::config::ProviderKind,
         model: String,
         auto_approve: bool,
         #[serde(default)]
@@ -308,6 +310,7 @@ mod tests {
                 Reply::Running {
                     visible: true,
                     waiting: false,
+                    provider: crate::config::ProviderKind::Agy,
                     model: "gemini-helium-low".into(),
                     auto_approve: false,
                     active_grants: 0,

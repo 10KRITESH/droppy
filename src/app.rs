@@ -5,6 +5,28 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use std::time::Instant;
+pub(crate) fn unsupported_image_notice(
+    provider: crate::config::ProviderKind,
+    remove_hint: bool,
+) -> &'static str {
+    match (provider, remove_hint) {
+        (crate::config::ProviderKind::OpenCode, true) => {
+            "OpenCode lacks image support; remove it first"
+        }
+        (crate::config::ProviderKind::Codex, true) => "Codex lacks image support; remove it first",
+        (crate::config::ProviderKind::Claude, true) => {
+            "Claude lacks image support; remove it first"
+        }
+        (_, true) => "Provider lacks image support; remove it first",
+        (crate::config::ProviderKind::OpenCode, false) => {
+            "OpenCode does not support image attachments"
+        }
+        (crate::config::ProviderKind::Codex, false) => "Codex does not support image attachments",
+        (crate::config::ProviderKind::Claude, false) => "Claude does not support image attachments",
+        (_, false) => "Provider does not support image attachments",
+    }
+}
+
 pub struct App {
     pub config: crate::config::Config,
     pub discovery: Option<crate::models::Discovery>,
@@ -15,6 +37,7 @@ pub struct App {
     pub stream_dirty: bool,
     pub job: Option<crate::backend::Session>,
     pub stopping: Option<crate::worker::Worker<()>>,
+    pending_provider: Option<crate::config::ProviderConfig>,
     deferred: Option<Option<crate::capture::Screenshot>>,
     had_auto_approve: bool,
     had_always_allow: bool,
@@ -33,6 +56,7 @@ impl App {
             config: crate::config::Config::default(),
             job: None,
             stopping: None,
+            pending_provider: None,
             deferred: None,
             had_auto_approve: false,
             had_always_allow: false,
@@ -99,8 +123,6 @@ impl App {
         config: Option<crate::config::Config>,
         reason: Option<&'static str>,
     ) {
-        let next_config = config.clone().unwrap_or_default();
-        let provider_changed = next_config.provider != self.config.provider;
         if config.is_none() {
             let had_deferred = self.deferred.is_some();
             if self.ui.auto_approve || had_deferred {
@@ -119,20 +141,30 @@ impl App {
             }
             self.dirty = true;
         }
-        let prev_provider = std::mem::replace(&mut self.config, next_config).provider;
-        if provider_changed {
-            if self.ui.chat.waiting {
-                self.config.provider = prev_provider;
-                if reason.is_none() {
-                    self.ui.notify("Provider change applies on next chat");
-                }
-                self.dirty = true;
-            } else {
-                self.reset_provider_session();
-            }
-        }
+        let mut next = config.unwrap_or_default();
+        let provider = std::mem::replace(&mut next.provider, self.config.provider.clone());
+        self.config = next;
+        self.update_provider(provider, reason.is_none());
         self.apply_permission_timeout();
         self.apply_ui_prefs();
+    }
+
+    fn update_provider(&mut self, provider: crate::config::ProviderConfig, notify: bool) {
+        self.pending_provider = (provider != self.config.provider).then_some(provider);
+        if self.ui.chat.waiting && self.pending_provider.is_some() && notify {
+            self.ui.notify("Provider will switch after this reply");
+            self.dirty = true;
+        }
+        self.activate_pending();
+    }
+    fn activate_pending(&mut self) {
+        if !self.ui.chat.waiting
+            && let Some(provider) = self.pending_provider.take()
+        {
+            self.reset_provider_session();
+            self.config.provider = provider;
+            self.apply_ui_prefs();
+        }
     }
 
     pub fn reset_provider_session(&mut self) {
@@ -210,6 +242,7 @@ impl App {
     }
 
     pub fn ensure_session(&mut self) -> Result<()> {
+        self.activate_pending();
         if self.job.is_none() {
             let mut job = crate::backend::Session::start(
                 &self.config.provider,
@@ -240,6 +273,7 @@ impl App {
         self.stop_job_async();
         self.conversation = None;
         self.context = Default::default();
+        self.ui.carried = false;
         self.stream_dirty = false;
         self.stream_changed = false;
         self.warmed = false;
@@ -248,6 +282,7 @@ impl App {
 
     pub fn reset_chat(&mut self, style: Style) {
         self.ui.reset_chat(style);
+        self.activate_pending();
         self.paste = None;
         self.had_auto_approve = false;
         self.had_always_allow = false;
@@ -270,9 +305,11 @@ impl App {
             "Stopped locally. The next message starts a new session.".into(),
             false,
         );
+        self.activate_pending();
     }
 
     pub fn submit(&mut self, now: Instant) {
+        self.activate_pending();
         if self.ui.chat.waiting || self.ui.closing() {
             return;
         }
@@ -289,6 +326,14 @@ impl App {
             return;
         }
         if self.ui.draft.text.trim().is_empty() {
+            return;
+        }
+        if matches!(self.ui.attachment, Attachment::Ready(_))
+            && !self.config.provider.active.supports_images()
+        {
+            self.ui
+                .notify(unsupported_image_notice(self.config.provider.active, true));
+            self.dirty = true;
             return;
         }
         // Never send a hidden attachment silently when collapsed.
@@ -349,6 +394,7 @@ impl App {
         }
     }
     pub fn check_job(&mut self) {
+        self.activate_pending();
         if self
             .stopping
             .as_ref()
@@ -479,12 +525,23 @@ impl App {
                 }
                 Event::Failed(reason) | Event::End(reason) => {
                     crate::log::line("agy: session ended with an error");
-                    self.stream.clear();
+                    let partial = std::mem::take(&mut self.stream);
                     self.stream_dirty = false;
                     if self.ui.chat.waiting {
                         let had_tool = self.ui.chat.had_tool;
                         self.abandon_session();
-                        if had_tool {
+                        if !partial.trim().is_empty() {
+                            let msg = if had_tool {
+                                format!(
+                                    "{partial}\n\n[Interrupted after tool activity; actions may already have run. Next message starts a new session.\n{reason}]"
+                                )
+                            } else {
+                                format!(
+                                    "{partial}\n\n[Interrupted — response incomplete: {reason}]"
+                                )
+                            };
+                            self.ui.answered_uncertain(msg);
+                        } else if had_tool {
                             self.ui.answered_uncertain(format!(
                                 "Interrupted after tool activity; actions may already have run. Next message starts a new session.\n{reason}"
                             ));
@@ -500,6 +557,7 @@ impl App {
                 _ => {}
             }
         }
+        self.activate_pending();
     }
     pub fn open_picker(&mut self) {
         if self.ui.chat.waiting {
@@ -507,6 +565,18 @@ impl App {
         }
         if self.config.provider.active != crate::config::ProviderKind::Agy {
             self.ui.notify("Model is set in Settings → Providers");
+            self.dirty = true;
+            return;
+        }
+        let panel_w = self
+            .config
+            .appearance
+            .as_ref()
+            .map_or(self.ui.style.panel_width, |a| f32::from(a.panel_width))
+            .min(self.ui.style.panel_width);
+        if panel_w < 500. {
+            self.ui
+                .notify("Widen the panel to at least 500 px to choose a model");
             self.dirty = true;
             return;
         }
@@ -735,8 +805,25 @@ mod tests {
         assert_eq!(app.conversation.as_deref(), Some("ollama-turn"));
         assert_eq!(
             app.ui.notice.map(|(msg, _)| msg),
-            Some("Provider change applies on next chat")
+            Some("Provider will switch after this reply")
         );
+        app.apply_events(vec![Event::Delta("reply".into()), Event::Done]);
+        assert_eq!(app.config.provider.active, crate::config::ProviderKind::Agy);
+        assert!(app.conversation.is_none());
+        assert!(!app.ui.carried);
+
+        // Invalid reload while waiting keeps the invalid-config notice instead of overwriting it.
+        app.ui.insert(now, "hello");
+        app.ui.submitted(now);
+        app.config.provider.active = crate::config::ProviderKind::Ollama;
+        app.reload_config_with_reason(None, Some("Invalid config.toml; safe mode enabled"));
+        assert_eq!(
+            app.ui.notice.map(|(msg, _)| msg),
+            Some("Invalid config.toml; safe mode enabled")
+        );
+        app.apply_events(vec![Event::Delta("done".into()), Event::Done]);
+        assert_eq!(app.config.provider.active, crate::config::ProviderKind::Agy);
+        assert!(!app.ui.carried);
     }
     #[test]
     fn non_agy_provider_ignores_set_approval_true() {
@@ -753,6 +840,81 @@ mod tests {
         assert_eq!(
             app.ui.notice.map(|(msg, _)| msg),
             Some("Model is set in Settings → Providers")
+        );
+    }
+    #[test]
+    fn unsupported_image_submit_preserves_session_draft_and_attachment() {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::load(), now));
+        app.config.provider.active = crate::config::ProviderKind::OpenCode;
+        app.conversation = Some("keep-me".into());
+        app.ui.insert(now, "describe this");
+        app.ui.attachment = Attachment::Ready(crate::capture::Screenshot {
+            jpeg_b64: "synthetic".into(),
+            window_label: None,
+            thumb: Box::new([1; 4]),
+            dims: (1, 1),
+            jpeg_bytes: 1,
+        });
+        app.submit(now);
+        assert_eq!(app.ui.turn, 0);
+        assert_eq!(app.ui.draft.text, "describe this");
+        assert!(matches!(app.ui.attachment, Attachment::Ready(_)));
+        assert_eq!(app.conversation.as_deref(), Some("keep-me"));
+        assert!(!app.ui.chat.waiting);
+        assert_eq!(
+            app.ui.notice.map(|(msg, _)| msg),
+            Some("OpenCode lacks image support; remove it first")
+        );
+    }
+    #[test]
+    fn transport_failure_preserves_partial_stream_without_context() {
+        let mut app = pending();
+        app.apply_events(vec![
+            Event::Delta("partial output".into()),
+            Event::Failed("connection reset".into()),
+        ]);
+        assert!(!app.ui.chat.waiting);
+        assert!(!app.ui.chat.error);
+        assert!(app.ui.chat.uncertain);
+        assert!(app.conversation.is_none());
+        assert!(!app.context.fresh());
+        assert_eq!(
+            app.ui.chat.answer,
+            "partial output\n\n[Interrupted — response incomplete: connection reset]"
+        );
+
+        let mut with_tool = pending();
+        with_tool.ui.chat.had_tool = true;
+        with_tool.apply_events(vec![
+            Event::Delta("step 1".into()),
+            Event::End("EOF".into()),
+        ]);
+        assert!(!with_tool.ui.chat.waiting);
+        assert!(with_tool.ui.chat.uncertain);
+        assert_eq!(
+            with_tool.ui.chat.answer,
+            "step 1\n\n[Interrupted after tool activity; actions may already have run. Next message starts a new session.\nEOF]"
+        );
+
+        let mut empty = pending();
+        empty.apply_events(vec![Event::Failed("boom".into())]);
+        assert!(empty.ui.chat.error);
+        assert_eq!(empty.ui.chat.answer, "boom");
+    }
+    #[test]
+    fn open_picker_refuses_narrow_panel() {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::load(), now));
+        app.config.appearance = Some(crate::config::Appearance {
+            panel_width: 420,
+            ..Default::default()
+        });
+        app.open_picker();
+        assert!(!app.ui.picker.open);
+        assert_eq!(
+            app.ui.notice.map(|(msg, _)| msg),
+            Some("Widen the panel to at least 500 px to choose a model")
         );
     }
 }

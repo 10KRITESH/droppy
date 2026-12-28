@@ -300,14 +300,33 @@ pub fn block_cost(block: &Block) -> usize {
     block.rows.iter().map(|row| row.len().max(1)).sum::<usize>() + block.code_lines.len()
 }
 
-pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, f32) {
+pub fn wrap_widths(panel_width: f32) -> (f32, f32, f32) {
+    let panel_w = panel_width.clamp(420., 580.);
+    let prose = (panel_w - 64.).clamp(240., 456.);
+    let code = (panel_w - 86.).clamp(220., 434.);
+    let question = (panel_w - 160.).clamp(200., 360.);
+    (prose, code, question)
+}
+
+#[allow(dead_code)]
+pub fn build_doc_blocks(f: &mut Font, text: &str, top: f32) -> (Vec<Block>, f32) {
+    build_doc_blocks_with_width(f, text, top, 456., 434.)
+}
+
+pub fn build_doc_blocks_with_width(
+    f: &mut Font,
+    text: &str,
+    mut top: f32,
+    prose_w: f32,
+    code_w: f32,
+) -> (Vec<Block>, f32) {
     let mut out = Vec::new();
     let prefix = display_prefix(text);
     let mut truncated = prefix.len() != text.len();
     let mut budget = 4096usize;
     // A partial fence must never acquire a full-block Copy button.
     let docs = if truncated {
-        let preview = build_plain_block(f, Kind::Answer, prefix, top);
+        let preview = build_plain_block_with_width(f, Kind::Answer, prefix, top, prose_w);
         top += preview.height();
         out.push(preview);
         Vec::new()
@@ -324,7 +343,7 @@ pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, 
         }
         let (block, cost, cut) = match doc {
             DocBlock::Prose(spans) => {
-                let (rows, width, cost, cut) = styled_rows(f, &spans, 456., budget);
+                let (rows, width, cost, cut) = styled_rows(f, &spans, prose_w, budget);
                 (
                     Block {
                         kind: Kind::Answer,
@@ -339,7 +358,7 @@ pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, 
                 )
             }
             DocBlock::CodeBlock { code } => {
-                let (lines, cut) = code_rows(f, &code, 434., budget);
+                let (lines, cut) = code_rows(f, &code, code_w, budget);
                 let cost = lines.len();
                 (
                     Block {
@@ -347,7 +366,7 @@ pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, 
                         rows: Vec::new(),
                         code_lines: lines,
                         raw_code: Some(code),
-                        width: 434.,
+                        width: code_w,
                         top,
                     },
                     cost,
@@ -365,17 +384,18 @@ pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, 
     }
     if truncated {
         top += 10.;
-        let note = build_plain_block(
+        let note = build_plain_block_with_width(
             f,
             Kind::Details,
             "Preview limited. Copy the latest reply for the full text.",
             top,
+            prose_w,
         );
         top += note.height();
         out.push(note);
     }
     if out.is_empty() {
-        let (rows, width, _) = plain_rows(f, "", 456., 1);
+        let (rows, width, _) = plain_rows(f, "", prose_w, 1);
         let b = Block {
             kind: Kind::Answer,
             rows,
@@ -390,8 +410,19 @@ pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, 
     (out, top)
 }
 
+#[allow(dead_code)]
 pub fn build_plain_block(f: &mut Font, kind: Kind, text: &str, top: f32) -> Block {
     let max_w = if kind == Kind::Question { 360. } else { 456. };
+    build_plain_block_with_width(f, kind, text, top, max_w)
+}
+
+pub fn build_plain_block_with_width(
+    f: &mut Font,
+    kind: Kind,
+    text: &str,
+    top: f32,
+    max_w: f32,
+) -> Block {
     let prefix = display_prefix(text);
     let prefix_truncated = prefix.len() != text.len();
     let (mut rows, mut width, layout_truncated) = plain_rows(f, prefix, max_w, 2048);
@@ -482,5 +513,26 @@ mod tests {
         let (single_nl, _) = code_rows(&mut f, "\n", 434., 10);
         assert_eq!(single_nl.len(), 1);
         assert_eq!(&"\n"[single_nl[0].clone()], "");
+    }
+    #[test]
+    fn wrap_widths_scale_for_narrow_panel() {
+        assert_eq!(wrap_widths(520.), (456., 434., 360.));
+        let (prose, code, question) = wrap_widths(420.);
+        assert_eq!((prose, code, question), (356., 334., 260.));
+
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let long_prose = "word ".repeat(80);
+        let (blocks, _) = build_doc_blocks_with_width(&mut f, &long_prose, 0., prose, code);
+        assert!(blocks[0].width <= prose + 1.);
+        assert!(blocks[0].rows.len() > 1);
+
+        let long_code = format!("```\n{}\n```", "x".repeat(120));
+        let (code_blocks, _) = build_doc_blocks_with_width(&mut f, &long_code, 0., prose, code);
+        assert_eq!(code_blocks[0].width, code);
+        assert!(code_blocks[0].code_lines.len() > 1);
+
+        let q = build_plain_block_with_width(&mut f, Kind::Question, &long_prose, 0., question);
+        assert!(q.width <= question + 1.);
     }
 }

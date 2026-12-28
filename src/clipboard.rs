@@ -165,12 +165,15 @@ pub enum PasteOutcome {
     Text(String),
     Changed,
     Oversize,
+    TooLarge,
     Empty,
+    HelperMissing,
+    Timeout,
     Failed,
 }
 
 pub struct PasteJob {
-    worker: Option<Worker<Option<String>>>,
+    worker: Option<Worker<PasteOutcome>>,
     cancel: Arc<AtomicBool>,
     draft: String,
     range: std::ops::Range<usize>,
@@ -207,16 +210,20 @@ impl PasteJob {
             return Some(PasteOutcome::Changed);
         }
         let worker = job.worker.take()?;
-        let text = match worker.join() {
-            Ok(Some(text)) => text,
-            Ok(None) => return Some(PasteOutcome::Empty),
+        let outcome = match worker.join() {
+            Ok(outcome) => outcome,
             Err(_) => return Some(PasteOutcome::Failed),
         };
-        if !draft.fits(&text) {
-            crate::log::line("clipboard: paste exceeds draft capacity");
-            return Some(PasteOutcome::Oversize);
+        match outcome {
+            PasteOutcome::Text(text) => {
+                if !draft.fits(&text) {
+                    crate::log::line("clipboard: paste exceeds draft capacity");
+                    return Some(PasteOutcome::Oversize);
+                }
+                Some(PasteOutcome::Text(text))
+            }
+            other => Some(other),
         }
-        Some(PasteOutcome::Text(text))
     }
 }
 
@@ -226,20 +233,57 @@ impl Drop for PasteJob {
     }
 }
 
-fn paste_text(cancel: &AtomicBool) -> Option<String> {
-    let mut cmd = Command::new("wl-paste");
-    cmd.args(["--no-newline", "--type", "text"]);
+fn classify_collect_error(err: &anyhow::Error) -> PasteOutcome {
+    if err
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return PasteOutcome::HelperMissing;
+    }
+    let msg = err.to_string();
+    if msg.contains("timed out") || msg.contains("exit before deadline") {
+        PasteOutcome::Timeout
+    } else if msg.contains("exceeded limit") {
+        PasteOutcome::TooLarge
+    } else {
+        PasteOutcome::Failed
+    }
+}
+
+fn paste_with(cmd: Command, cancel: &AtomicBool) -> PasteOutcome {
     let (data, status) =
-        crate::agy::collect_stdout(cmd, MAX_PASTE_BYTES, PASTE_TIMEOUT, Some(cancel)).ok()?;
-    if !status.success() || cancel.load(Ordering::Relaxed) {
-        return None;
+        match crate::agy::collect_stdout(cmd, MAX_PASTE_BYTES, PASTE_TIMEOUT, Some(cancel)) {
+            Ok(res) => res,
+            Err(err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return PasteOutcome::Changed;
+                }
+                return classify_collect_error(&err);
+            }
+        };
+    if cancel.load(Ordering::Relaxed) {
+        return PasteOutcome::Changed;
+    }
+    if !status.success() {
+        crate::log::line(&format!("clipboard: wl-paste exited with {status}"));
+        return PasteOutcome::Failed;
     }
     let raw = String::from_utf8_lossy(&data);
     let cleaned: String = raw
         .chars()
         .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
         .collect();
-    (!cleaned.is_empty()).then_some(cleaned)
+    if cleaned.is_empty() {
+        PasteOutcome::Empty
+    } else {
+        PasteOutcome::Text(cleaned)
+    }
+}
+
+fn paste_text(cancel: &AtomicBool) -> PasteOutcome {
+    let mut cmd = Command::new("wl-paste");
+    cmd.args(["--no-newline", "--type", "text"]);
+    paste_with(cmd, cancel)
 }
 
 pub fn is_safe_url(url: &str) -> bool {
@@ -342,7 +386,7 @@ mod tests {
     fn delayed_paste_requires_unchanged_draft() {
         let mut draft = crate::ui::Draft::default();
         let mut job = Some(PasteJob {
-            worker: Some(Worker::spawn("test", || Some("old".into())).unwrap()),
+            worker: Some(Worker::spawn("test", || PasteOutcome::Text("old".into())).unwrap()),
             cancel: Arc::new(AtomicBool::new(false)),
             draft: String::new(),
             range: 0..0,
@@ -368,5 +412,31 @@ mod tests {
         assert!(!is_safe_url("https://example.com/\tfoo"));
         assert!(!is_safe_url("https://example.com/\u{202E}gpj.exe"));
         assert!(!is_safe_url("https://example.com/\u{2066}foo\u{2069}"));
+    }
+    #[test]
+    fn paste_distinguishes_error_outcomes() {
+        let cancel = AtomicBool::new(false);
+        let missing = Command::new("/nonexistent/dropy-wl-paste-binary");
+        assert_eq!(paste_with(missing, &cancel), PasteOutcome::HelperMissing);
+
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "exec sleep 2"]);
+        assert_eq!(paste_with(slow, &cancel), PasteOutcome::Timeout);
+
+        let mut huge = Command::new("sh");
+        huge.args(["-c", "head -c 70000 /dev/zero"]);
+        assert_eq!(paste_with(huge, &cancel), PasteOutcome::TooLarge);
+
+        let mut fail = Command::new("sh");
+        fail.args(["-c", "exit 1"]);
+        assert_eq!(paste_with(fail, &cancel), PasteOutcome::Failed);
+
+        let mut empty = Command::new("sh");
+        empty.args(["-c", "printf ''"]);
+        assert_eq!(paste_with(empty, &cancel), PasteOutcome::Empty);
+
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "printf 'hello'"]);
+        assert_eq!(paste_with(ok, &cancel), PasteOutcome::Text("hello".into()));
     }
 }
