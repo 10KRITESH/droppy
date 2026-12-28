@@ -273,6 +273,7 @@ struct Settings {
     saved: Config,
     history: Vec<Config>,
     last_slider_undo: Option<SliderId>,
+    syncing: bool,
     load_error: Option<&'static str>,
     message: String,
     search: Entity<InputState>,
@@ -336,6 +337,9 @@ impl Settings {
             let slider = &sliders[id as usize];
             let sub = cx.subscribe(slider, move |this, _, event: &SliderEvent, cx| {
                 if let SliderEvent::Change(value) = event {
+                    if this.syncing {
+                        return;
+                    }
                     let n = value.start().round();
                     if (id.read_from(&this.draft) - n).abs() < 0.5 {
                         return;
@@ -369,6 +373,7 @@ impl Settings {
             saved,
             history: Vec::new(),
             last_slider_undo: None,
+            syncing: false,
             load_error,
             message: String::new(),
             search,
@@ -411,6 +416,7 @@ impl Settings {
 
     pub(crate) fn push_undo(&mut self) {
         self.last_slider_undo = None;
+        self.providers.last_field_undo = None;
         if self.history.last() == Some(&self.draft) {
             return;
         }
@@ -445,6 +451,7 @@ impl Settings {
             return;
         };
         self.last_slider_undo = None;
+        self.providers.last_field_undo = None;
         self.message.clear();
         self.replace_draft(prev, window, cx);
         cx.notify();
@@ -470,11 +477,13 @@ impl Settings {
     }
 
     fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.syncing = true;
         for id in ALL_SLIDERS {
             let value = id.read_from(&self.draft);
             self.sliders[id as usize].update(cx, |s, cx| s.set_value(value, window, cx));
         }
         self.sync_provider_inputs(window, cx);
+        self.syncing = false;
         self.refresh(cx);
     }
 
@@ -555,18 +564,21 @@ impl Settings {
                 s.message = match result {
                     Ok((next, Ok(IpcOutcome::Applied))) => {
                         s.saved = next;
+                        s.history.clear();
                         s.last_slider_undo = None;
                         s.providers.last_field_undo = None;
                         "Saved and applied".into()
                     }
                     Ok((next, Ok(IpcOutcome::NotRunning))) => {
                         s.saved = next;
+                        s.history.clear();
                         s.last_slider_undo = None;
                         s.providers.last_field_undo = None;
                         "Saved (overlay not running)".into()
                     }
                     Ok((next, Err(e))) => {
                         s.saved = next;
+                        s.history.clear();
                         s.last_slider_undo = None;
                         s.providers.last_field_undo = None;
                         format!("Saved — restart Dropy to apply ({e})")

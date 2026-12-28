@@ -1,5 +1,5 @@
 use super::*;
-use crate::wallpaper::{material_card, wallpaper_thumb};
+use crate::wallpaper::material_card;
 
 const MATERIALS: [(Material, &str); 5] = [
     (Material::Frost, "Frost"),
@@ -64,8 +64,6 @@ fn material_label(material: Material) -> &'static str {
         .map_or("Clear", |(_, name)| *name)
 }
 
-const WALLPAPERS: [(usize, &str); 3] = [(0, "Silk"), (1, "Sunrise"), (2, "Graphite")];
-
 // Audited swatch data: literal colors depict the selectable accent presets.
 const ACCENTS: [(&str, &str, u32); 6] = [
     ("Cyan", "#6ab3d6", 0x6ab3d6),
@@ -100,65 +98,6 @@ impl Settings {
             preview_stage = preview_stage.child(hint(cx, format!("Preview unavailable · {err}")));
         } else {
             preview_stage = preview_stage.child(hint(cx, "Rendering…"));
-        }
-
-        let mut wallpaper_row = h_flex().gap_1p5();
-        for (idx, name) in WALLPAPERS {
-            let active = self.wallpaper == idx;
-            wallpaper_row = wallpaper_row.child(
-                h_flex()
-                    .id(("wallpaper", idx))
-                    .tab_index(0)
-                    .gap_2()
-                    .h_7()
-                    .px_2()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .text_xs()
-                    .when(active, |d| {
-                        d.bg(theme.accent)
-                            .border_color(theme.foreground.opacity(0.35))
-                            .text_color(theme.foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!active, |d| {
-                        d.bg(theme.group_box)
-                            .border_color(theme.border)
-                            .text_color(theme.muted_foreground)
-                            .hover(|d| d.bg(theme.muted).text_color(theme.foreground))
-                    })
-                    .focus_visible(move |s| s.border_color(ring))
-                    .child(
-                        div()
-                            .w(px(24.))
-                            .h(px(15.))
-                            .rounded_sm()
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
-                                img(wallpaper_thumb(idx))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            ),
-                    )
-                    .child(name)
-                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
-                        if is_activate_key(event) {
-                            cx.stop_propagation();
-                            if s.wallpaper != idx {
-                                s.wallpaper = idx;
-                                s.refresh(cx);
-                            }
-                        }
-                    }))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.wallpaper != idx {
-                            s.wallpaper = idx;
-                            s.refresh(cx);
-                        }
-                    })),
-            );
         }
 
         let mode_row = self.segmented(
@@ -319,7 +258,20 @@ impl Settings {
             Tag::warning().outline().small().child("Low opacity")
         };
 
-        let mut starter_row = h_flex().gap_2().flex_wrap().px_3p5().py_2p5();
+        let starter_row = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .px_3p5()
+            .py_2p5()
+            .items_center()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .flex_none()
+                    .child("Quick start"),
+            );
+        let mut starter_row = starter_row;
         for (idx, (name, meta, look)) in starter_looks().into_iter().enumerate() {
             let active = self.draft.appearance.as_ref() == Some(&look);
             let look_key = look.clone();
@@ -514,7 +466,32 @@ impl Settings {
             Some("Readability depends on the background behind blur.")
         };
 
-        let glass = surface_group(cx)
+        let preview_controls = surface_group(cx)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_3()
+                    .px_3p5()
+                    .py_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("Preview size"),
+                    )
+                    .child(mode_row),
+            )
+            .child(pages::divider(cx))
+            .child(self.slider_row_opts(
+                SliderId::Blur,
+                "Sample blur",
+                Some("Preview only — Hyprland controls real overlay blur."),
+                None,
+                false,
+                cx,
+            ));
+
+        let bar_controls = surface_group(cx)
             .child(self.slider_row_opts(
                 SliderId::Opacity,
                 "Opacity",
@@ -524,18 +501,7 @@ impl Settings {
                 cx,
             ))
             .child(pages::divider(cx))
-            .child(self.slider_row_opts(
-                SliderId::Blur,
-                "Sample blur",
-                Some("Blurs the synthetic preview only — Hyprland controls real overlay blur."),
-                None,
-                false,
-                cx,
-            ))
-            .child(pages::divider(cx))
             .child(self.slider_row(SliderId::CornerRadius, "Corner radius", cx))
-            .child(pages::divider(cx))
-            .child(self.slider_row(SliderId::Shadow, "Shadow", cx))
             .child(pages::divider(cx))
             .child(self.slider_row_opts(
                 SliderId::BorderOpacity,
@@ -546,7 +512,7 @@ impl Settings {
                 cx,
             ))
             .child(pages::divider(cx))
-            .child(self.slider_row(SliderId::PanelWidth, "Panel width", cx));
+            .child(self.slider_row(SliderId::Shadow, "Shadow", cx));
 
         let (margin_label, margin_desc, margin_disabled) = match a.anchor {
             Anchor::Top => ("Top margin", "Distance below the top screen edge.", false),
@@ -559,6 +525,8 @@ impl Settings {
         };
 
         let motion = surface_group(cx)
+            .child(self.slider_row(SliderId::PanelWidth, "Panel width", cx))
+            .child(pages::divider(cx))
             .child(pages::row_item(
                 cx,
                 "Anchor",
@@ -632,12 +600,12 @@ impl Settings {
 
         v_flex()
             .gap_4()
-            .child(preview_stage)
             .child(
-                h_flex()
-                    .justify_between()
-                    .child(wallpaper_row)
-                    .child(mode_row),
+                v_flex()
+                    .gap_2()
+                    .child(section_title(cx, "Preview"))
+                    .child(preview_stage)
+                    .child(preview_controls),
             )
             .child(
                 v_flex()
@@ -645,7 +613,7 @@ impl Settings {
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(section_title(cx, "Material"))
+                            .child(section_title(cx, "Bar"))
                             .when(self.draft.appearance.is_some(), |d| {
                                 d.child(
                                     Button::new("reset-appearance")
@@ -660,13 +628,20 @@ impl Settings {
                                 )
                             }),
                     )
-                    .child(material_row),
+                    .child(material_row)
+                    .child(bar_controls),
             )
             .child(
                 v_flex()
                     .gap_2()
-                    .child(section_title(cx, "Surface"))
-                    .child(glass),
+                    .child(section_title(cx, "Layout and motion"))
+                    .child(motion),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section_title(cx, "Colors"))
+                    .child(accent_group),
             )
             .child(
                 v_flex()
@@ -674,7 +649,7 @@ impl Settings {
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(section_title(cx, "Presets"))
+                            .child(section_title(cx, "Saved looks"))
                             .child(hint(
                                 cx,
                                 format!("{} / {} saved", self.draft.presets.len(), MAX_PRESETS),
@@ -682,18 +657,6 @@ impl Settings {
                     )
                     .child(presets_group)
                     .when_some(preset_note, |d, msg| d.child(hint(cx, msg))),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(section_title(cx, "Placement and motion"))
-                    .child(motion),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(section_title(cx, "Accent"))
-                    .child(accent_group),
             )
     }
 }

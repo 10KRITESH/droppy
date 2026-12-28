@@ -7,8 +7,6 @@ use std::sync::{Arc, OnceLock};
 
 pub const PREVIEW_WIDTH: u32 = 760;
 pub const PREVIEW_HEIGHT: u32 = 232;
-pub const THUMB_WIDTH: u32 = 32;
-pub const THUMB_HEIGHT: u32 = 20;
 pub const MATERIAL_CARD_WIDTH: u32 = 180;
 pub const MATERIAL_CARD_HEIGHT: u32 = 56;
 
@@ -37,15 +35,6 @@ pub fn preview_bg(index: usize) -> &'static RgbaImage {
         [const { OnceLock::new() }; WALLPAPER_COUNT];
     let idx = index.min(WALLPAPER_COUNT - 1);
     BACKGROUNDS[idx].get_or_init(|| wallpaper(idx, PREVIEW_WIDTH, PREVIEW_HEIGHT))
-}
-
-pub fn wallpaper_thumb(index: usize) -> Arc<RenderImage> {
-    static THUMBS: [OnceLock<Arc<RenderImage>>; WALLPAPER_COUNT] =
-        [const { OnceLock::new() }; WALLPAPER_COUNT];
-    let idx = index.min(WALLPAPER_COUNT - 1);
-    THUMBS[idx]
-        .get_or_init(|| preview::texture(wallpaper(idx, THUMB_WIDTH, THUMB_HEIGHT)))
-        .clone()
 }
 
 pub fn material_card(wallpaper_index: usize, material: Material) -> Arc<RenderImage> {
