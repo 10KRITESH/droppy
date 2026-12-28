@@ -3,7 +3,7 @@ use crate::worker::Worker;
 // Uses explicit argv (never shell interpolation). Copy/paste enforce bounded timeouts;
 // URL openers are tracked in a bounded nonblocking reaper without killing detached browsers.
 use std::{
-    io::Write,
+    io::{Read, Write},
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{
@@ -14,6 +14,7 @@ use std::{
 };
 
 const MAX_PASTE_BYTES: usize = 64 * 1024;
+const MAX_PASTE_STDERR_BYTES: usize = 1024;
 const PASTE_TIMEOUT: Duration = Duration::from_millis(500);
 const COPY_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_OPENERS: usize = 16;
@@ -233,38 +234,148 @@ impl Drop for PasteJob {
     }
 }
 
-fn classify_collect_error(err: &anyhow::Error) -> PasteOutcome {
-    if err
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+fn is_empty_clipboard_exit(status: std::process::ExitStatus, stderr: &[u8]) -> bool {
+    if status.code() != Some(1) {
+        return false;
+    }
+    let msg = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.contains("compositor")
+        || trimmed.contains("failed to connect")
+        || trimmed.contains("wayland_display")
     {
-        return PasteOutcome::HelperMissing;
+        return false;
     }
-    let msg = err.to_string();
-    if msg.contains("timed out") || msg.contains("exit before deadline") {
-        PasteOutcome::Timeout
-    } else if msg.contains("exceeded limit") {
-        PasteOutcome::TooLarge
-    } else {
-        PasteOutcome::Failed
-    }
+    trimmed.contains("nothing is copied")
+        || trimmed.contains("no selection")
+        || trimmed.contains("clipboard is empty")
+        || trimmed
+            .find("selection")
+            .is_some_and(|idx| trimmed[idx..].contains("is empty"))
 }
 
-fn paste_with(cmd: Command, cancel: &AtomicBool) -> PasteOutcome {
-    let (data, status) =
-        match crate::agy::collect_stdout(cmd, MAX_PASTE_BYTES, PASTE_TIMEOUT, Some(cancel)) {
-            Ok(res) => res,
-            Err(err) => {
-                if cancel.load(Ordering::Relaxed) {
-                    return PasteOutcome::Changed;
+fn paste_with(mut cmd: Command, cancel: &AtomicBool) -> PasteOutcome {
+    if cancel.load(Ordering::Relaxed) {
+        return PasteOutcome::Changed;
+    }
+    let mut child = match cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PasteOutcome::HelperMissing,
+        Err(_) => return PasteOutcome::Failed,
+    };
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let Some(ref out_fd) = stdout else {
+        crate::agy::terminate_group(child, false);
+        return PasteOutcome::Failed;
+    };
+    if rustix::fs::fcntl_setfl(out_fd, rustix::fs::OFlags::NONBLOCK).is_err() {
+        crate::agy::terminate_group(child, false);
+        return PasteOutcome::Failed;
+    }
+    if let Some(ref err_fd) = stderr
+        && rustix::fs::fcntl_setfl(err_fd, rustix::fs::OFlags::NONBLOCK).is_err()
+    {
+        crate::agy::terminate_group(child, false);
+        return PasteOutcome::Failed;
+    }
+
+    let mut data = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut buf = [0u8; 8192];
+    let deadline = Instant::now() + PASTE_TIMEOUT;
+
+    let status = loop {
+        let now = Instant::now();
+        if now >= deadline || cancel.load(Ordering::Relaxed) {
+            let is_cancelled = cancel.load(Ordering::Relaxed);
+            crate::agy::terminate_group(child, is_cancelled);
+            return if is_cancelled {
+                PasteOutcome::Changed
+            } else {
+                PasteOutcome::Timeout
+            };
+        }
+        if stdout.is_none() && stderr.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    std::thread::sleep(Duration::from_millis(3));
+                    continue;
                 }
-                return classify_collect_error(&err);
+                Err(_) => {
+                    crate::agy::terminate_group(child, false);
+                    return PasteOutcome::Failed;
+                }
             }
-        };
+        }
+        let rem = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(40));
+        let ts = rustix::event::Timespec::try_from(rem).ok();
+        let mut fds = Vec::with_capacity(2);
+        if let Some(ref out) = stdout {
+            fds.push(rustix::event::PollFd::new(
+                out,
+                rustix::event::PollFlags::IN,
+            ));
+        }
+        if let Some(ref err) = stderr {
+            fds.push(rustix::event::PollFd::new(
+                err,
+                rustix::event::PollFlags::IN,
+            ));
+        }
+        match rustix::event::poll(&mut fds, ts.as_ref()) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => {
+                crate::agy::terminate_group(child, false);
+                return PasteOutcome::Failed;
+            }
+            Ok(0) => continue,
+            Ok(_) => {}
+        }
+        crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_PASTE_STDERR_BYTES, false);
+        if let Some(ref mut out) = stdout {
+            loop {
+                match out.read(&mut buf) {
+                    Ok(0) => {
+                        stdout = None;
+                        break;
+                    }
+                    Ok(n) => {
+                        if data.len().saturating_add(n) > MAX_PASTE_BYTES {
+                            crate::agy::terminate_group(child, false);
+                            return PasteOutcome::TooLarge;
+                        }
+                        data.extend_from_slice(&buf[..n]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        crate::agy::terminate_group(child, false);
+                        return PasteOutcome::Failed;
+                    }
+                }
+            }
+        }
+    };
+
     if cancel.load(Ordering::Relaxed) {
         return PasteOutcome::Changed;
     }
     if !status.success() {
+        if is_empty_clipboard_exit(status, &err_buf) {
+            return PasteOutcome::Empty;
+        }
         crate::log::line(&format!("clipboard: wl-paste exited with {status}"));
         return PasteOutcome::Failed;
     }
@@ -428,8 +539,20 @@ mod tests {
         assert_eq!(paste_with(huge, &cancel), PasteOutcome::TooLarge);
 
         let mut fail = Command::new("sh");
-        fail.args(["-c", "exit 1"]);
+        fail.args(["-c", "echo 'Failed to connect to a compositor' >&2; exit 1"]);
         assert_eq!(paste_with(fail, &cancel), PasteOutcome::Failed);
+
+        let mut fail2 = Command::new("sh");
+        fail2.args(["-c", "exit 2"]);
+        assert_eq!(paste_with(fail2, &cancel), PasteOutcome::Failed);
+
+        let mut empty_exit1 = Command::new("sh");
+        empty_exit1.args(["-c", "echo 'Nothing is copied' >&2; exit 1"]);
+        assert_eq!(paste_with(empty_exit1, &cancel), PasteOutcome::Empty);
+
+        let mut empty_silent1 = Command::new("sh");
+        empty_silent1.args(["-c", "exit 1"]);
+        assert_eq!(paste_with(empty_silent1, &cancel), PasteOutcome::Empty);
 
         let mut empty = Command::new("sh");
         empty.args(["-c", "printf ''"]);
@@ -438,5 +561,38 @@ mod tests {
         let mut ok = Command::new("sh");
         ok.args(["-c", "printf 'hello'"]);
         assert_eq!(paste_with(ok, &cancel), PasteOutcome::Text("hello".into()));
+    }
+    #[test]
+    fn empty_clipboard_exit_classification() {
+        use std::os::unix::process::ExitStatusExt;
+        let code = |c| std::process::ExitStatus::from_raw(c << 8);
+
+        assert!(is_empty_clipboard_exit(code(1), b""));
+        assert!(is_empty_clipboard_exit(code(1), b"   \n"));
+        assert!(is_empty_clipboard_exit(code(1), b"Nothing is copied\n"));
+        assert!(is_empty_clipboard_exit(code(1), b"no selection available"));
+        assert!(is_empty_clipboard_exit(code(1), b"Selection is empty"));
+        assert!(is_empty_clipboard_exit(
+            code(1),
+            b"Selection \"CLIPBOARD\" is empty"
+        ));
+        assert!(is_empty_clipboard_exit(code(1), b"Clipboard is empty"));
+
+        assert!(!is_empty_clipboard_exit(
+            code(1),
+            b"Failed to connect to a compositor"
+        ));
+        assert!(!is_empty_clipboard_exit(
+            code(1),
+            b"WAYLAND_DISPLAY not set in environment"
+        ));
+        assert!(!is_empty_clipboard_exit(
+            code(1),
+            b"compositor does not support data control"
+        ));
+        assert!(!is_empty_clipboard_exit(code(1), b"permission denied"));
+        assert!(!is_empty_clipboard_exit(code(2), b"Nothing is copied"));
+        assert!(!is_empty_clipboard_exit(code(2), b""));
+        assert!(!is_empty_clipboard_exit(code(0), b""));
     }
 }
