@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 use tempfile::NamedTempFile;
-use toml_edit::{DocumentMut, TableLike};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 impl Config {
     pub fn save(&self, previous: &Config) -> Result<()> {
@@ -100,6 +100,23 @@ fn apply_changes(doc: &mut dyn TableLike, before: &dyn TableLike, after: &dyn Ta
                 apply_changes(dst, src, next);
                 continue;
             }
+            if let (Some(dst), Some(src), Some(next)) = (
+                dest.as_array_of_tables_mut(),
+                old.and_then(Item::as_array_of_tables),
+                value.as_array_of_tables(),
+            ) {
+                apply_table_array_changes(dst, src, next);
+                continue;
+            }
+            if let (Some(dst), Some(src), Some(next)) = (
+                dest.as_value_mut().and_then(Value::as_array_mut),
+                old.and_then(item_tables),
+                item_tables(value),
+            ) && dst.iter().all(Value::is_inline_table)
+            {
+                apply_inline_table_array_changes(dst, &src, &next);
+                continue;
+            }
             if let (Some(dst), Some(src)) = (dest.as_value_mut(), value.as_value()) {
                 let decor = dst.decor().clone();
                 *dst = src.clone();
@@ -111,10 +128,202 @@ fn apply_changes(doc: &mut dyn TableLike, before: &dyn TableLike, after: &dyn Ta
     }
 }
 
+fn item_tables(item: &Item) -> Option<Vec<&dyn TableLike>> {
+    if let Some(arr) = item.as_array_of_tables() {
+        return Some(arr.iter().map(|t| t as &dyn TableLike).collect());
+    }
+    if let Some(arr) = item.as_value().and_then(Value::as_array)
+        && arr.iter().all(Value::is_inline_table)
+    {
+        return Some(
+            arr.iter()
+                .filter_map(Value::as_inline_table)
+                .map(|t| t as &dyn TableLike)
+                .collect(),
+        );
+    }
+    None
+}
+
+fn table_name(table: &dyn TableLike) -> Option<&str> {
+    table.get("name")?.as_str()
+}
+
+fn table_snapshot(table: &dyn TableLike) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = table
+        .iter()
+        .map(|(k, v)| (k.to_owned(), v.to_string()))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+}
+
+fn match_tables(src: &[&dyn TableLike], next: &[&dyn TableLike]) -> Vec<Option<usize>> {
+    let old_count = src.len();
+    let new_count = next.len();
+    let src_snaps: Vec<_> = src.iter().map(|t| table_snapshot(*t)).collect();
+    let next_snaps: Vec<_> = next.iter().map(|t| table_snapshot(*t)).collect();
+    let mut matches = vec![None; new_count];
+    let mut used = vec![false; old_count];
+
+    // 1. Match by exact `name` (preferring an unchanged entry when duplicates exist).
+    for new_idx in 0..new_count {
+        let Some(name) = table_name(next[new_idx]) else {
+            continue;
+        };
+        let found = (0..old_count)
+            .find(|&old_idx| {
+                !used[old_idx]
+                    && table_name(src[old_idx]) == Some(name)
+                    && src_snaps[old_idx] == next_snaps[new_idx]
+            })
+            .or_else(|| {
+                (0..old_count)
+                    .find(|&old_idx| !used[old_idx] && table_name(src[old_idx]) == Some(name))
+            });
+        if let Some(old_idx) = found {
+            matches[new_idx] = Some(old_idx);
+            used[old_idx] = true;
+        }
+    }
+
+    // 2. Fall back to index equality when lengths match.
+    if old_count == new_count {
+        for idx in 0..new_count {
+            if matches[idx].is_none() && !used[idx] {
+                matches[idx] = Some(idx);
+                used[idx] = true;
+            }
+        }
+    }
+
+    // 3. Fall back to unchanged value equality.
+    for new_idx in 0..new_count {
+        if matches[new_idx].is_some() {
+            continue;
+        }
+        if let Some(old_idx) =
+            (0..old_count).find(|&i| !used[i] && src_snaps[i] == next_snaps[new_idx])
+        {
+            matches[new_idx] = Some(old_idx);
+            used[old_idx] = true;
+        }
+    }
+
+    matches
+}
+
+fn clear_positions(table: &mut Table) {
+    table.set_position(None);
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(sub) => clear_positions(sub),
+            Item::ArrayOfTables(arr) => {
+                for sub in arr.iter_mut() {
+                    clear_positions(sub);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn apply_table_array_changes(dst: &mut ArrayOfTables, src: &ArrayOfTables, next: &ArrayOfTables) {
+    let src_tables: Vec<&dyn TableLike> = src.iter().map(|t| t as &dyn TableLike).collect();
+    let next_tables: Vec<&dyn TableLike> = next.iter().map(|t| t as &dyn TableLike).collect();
+    let matches = match_tables(&src_tables, &next_tables);
+
+    // Record original document positions so reordered entries keep valid
+    // ordering relative to unrelated tables and keep their own subtables attached.
+    let orig_positions: Vec<Option<isize>> = dst.iter().map(Table::position).collect();
+    let mut existing: Vec<Option<Table>> = Vec::with_capacity(dst.len());
+    while !dst.is_empty() {
+        existing.push(Some(dst.remove(0)));
+    }
+
+    let reordered = matches
+        .iter()
+        .enumerate()
+        .any(|(new_idx, old)| old.is_some_and(|old_idx| old_idx != new_idx));
+
+    for (new_idx, next_table) in next.iter().enumerate() {
+        let mut table = match matches[new_idx].and_then(|old_idx| {
+            existing
+                .get_mut(old_idx)
+                .and_then(Option::take)
+                .map(|t| (old_idx, t))
+        }) {
+            Some((old_idx, mut old_table)) => {
+                let src_table = src.get(old_idx).unwrap();
+                if table_snapshot(src_table) != table_snapshot(next_table) {
+                    apply_changes(&mut old_table, src_table, next_table);
+                }
+                old_table
+            }
+            None => {
+                let mut added = next_table.clone();
+                clear_positions(&mut added);
+                added
+            }
+        };
+
+        if reordered {
+            let slot_pos = orig_positions.get(new_idx).copied().flatten();
+            clear_positions(&mut table);
+            table.set_position(slot_pos);
+        }
+        dst.push(table);
+    }
+}
+
+fn table_like_to_inline_table(table: &dyn TableLike) -> InlineTable {
+    let mut out = InlineTable::new();
+    for (k, v) in table.iter() {
+        if let Ok(val) = v.clone().into_value() {
+            out.insert(k, val);
+        }
+    }
+    out.fmt();
+    out
+}
+
+fn apply_inline_table_array_changes(
+    dst: &mut Array,
+    src: &[&dyn TableLike],
+    next: &[&dyn TableLike],
+) {
+    let matches = match_tables(src, next);
+    let mut existing: Vec<Option<Value>> = Vec::with_capacity(dst.len());
+    while !dst.is_empty() {
+        existing.push(Some(dst.remove(0)));
+    }
+
+    for (new_idx, next_table) in next.iter().enumerate() {
+        match matches[new_idx].and_then(|old_idx| {
+            existing
+                .get_mut(old_idx)
+                .and_then(Option::take)
+                .map(|v| (old_idx, v))
+        }) {
+            Some((old_idx, mut val)) => {
+                if let Some(dst_table) = val.as_inline_table_mut()
+                    && table_snapshot(src[old_idx]) != table_snapshot(*next_table)
+                {
+                    apply_changes(dst_table, src[old_idx], *next_table);
+                }
+                dst.push_formatted(val);
+            }
+            None => {
+                dst.push(table_like_to_inline_table(*next_table));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Appearance, Material};
+    use crate::config::{Appearance, AppearancePreset, Material, PromptAttach, QuickPrompt};
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
@@ -210,5 +419,138 @@ mod tests {
         });
         assert!(next.save_to(&before, &path).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn editing_preset_preserves_sibling_comment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let text = "\
+# first preset
+[[presets]]
+name = \"Focus\"
+[presets.appearance]
+material = 'clear' # focus material
+blur = 16
+
+# second preset
+[[presets]]
+name = \"Night\"
+[presets.appearance]
+material = 'smoke' # night material
+";
+        fs::write(&path, text).unwrap();
+        let before = Config::load_from(&path).unwrap();
+        let mut after = before.clone();
+        after.presets[0].appearance.blur = 24;
+        after.save_to(&before, &path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# first preset"));
+        assert!(saved.contains("# focus material"));
+        assert!(saved.contains("blur = 24"));
+        assert!(saved.contains("# second preset"));
+        assert!(saved.contains("# night material"));
+        assert_eq!(Config::load_from(&path).unwrap(), after);
+    }
+
+    #[test]
+    fn appending_quick_prompt_preserves_existing_comments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let text = "\
+# explain shortcut
+[[quick_prompts]]
+name = \"Explain\"
+prompt = \"Explain this\" # body comment
+";
+        fs::write(&path, text).unwrap();
+        let before = Config::load_from(&path).unwrap();
+        let mut after = before.clone();
+        after.quick_prompts.push(QuickPrompt {
+            name: "Fix".into(),
+            prompt: "Fix this bug".into(),
+            attach: PromptAttach::None,
+        });
+        after.save_to(&before, &path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# explain shortcut"));
+        assert!(saved.contains("# body comment"));
+        assert!(saved.contains("Fix this bug"));
+        assert_eq!(Config::load_from(&path).unwrap(), after);
+    }
+
+    #[test]
+    fn deleting_first_preset_preserves_remaining_comment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let text = "\
+# first preset
+[[presets]]
+name = \"Focus\"
+[presets.appearance]
+material = 'clear'
+
+# second preset
+[[presets]]
+name = \"Night\"
+[presets.appearance]
+material = 'smoke' # keep night
+";
+        fs::write(&path, text).unwrap();
+        let before = Config::load_from(&path).unwrap();
+        let mut after = before.clone();
+        after.presets.remove(0);
+        after.save_to(&before, &path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("Focus"));
+        assert!(saved.contains("# second preset"));
+        assert!(saved.contains("# keep night"));
+        assert_eq!(Config::load_from(&path).unwrap(), after);
+    }
+
+    #[test]
+    fn reordering_presets_preserves_comments_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        let text = "\
+# alpha header
+[[presets]]
+name = \"Alpha\"
+[presets.appearance]
+material = 'clear' # alpha note
+
+# beta header
+[[presets]]
+name = \"Beta\"
+[presets.appearance]
+material = 'smoke' # beta note
+";
+        fs::write(&path, text).unwrap();
+        let before = Config::load_from(&path).unwrap();
+        let mut after = before.clone();
+        after.presets = vec![
+            AppearancePreset {
+                name: "Beta".into(),
+                appearance: Appearance {
+                    material: Material::Smoke,
+                    ..Appearance::default()
+                },
+            },
+            AppearancePreset {
+                name: "Alpha".into(),
+                appearance: Appearance {
+                    material: Material::Clear,
+                    ..Appearance::default()
+                },
+            },
+        ];
+        after.save_to(&before, &path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        let beta_pos = saved.find("# beta header").unwrap();
+        let alpha_pos = saved.find("# alpha header").unwrap();
+        assert!(beta_pos < alpha_pos);
+        assert!(saved.contains("# beta note"));
+        assert!(saved.contains("# alpha note"));
+        assert_eq!(Config::load_from(&path).unwrap(), after);
     }
 }
