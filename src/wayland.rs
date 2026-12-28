@@ -137,30 +137,190 @@ fn apply_initial_config(
     }
 }
 
-fn recreate_view<F: Fn(i32, crate::config::Anchor) -> Result<View>>(
-    create_view: &F,
-    st: &mut State,
-    view: &mut Option<View>,
-    now: Instant,
-    context: &str,
-) -> bool {
-    match create_view(
-        configured_top_margin(&st.app.config),
-        configured_anchor(&st.app.config),
-    ) {
-        Ok(recreated) => {
-            *view = Some(recreated);
-            st.app.dirty = true;
-            true
-        }
-        Err(err) => {
-            crate::log::line(&format!(
-                "wayland: failed to recreate layer surface ({context}): {err}"
-            ));
-            st.app.ui.close(now);
-            false
+const RECONNECT_BACKOFF: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+struct CompositorSession {
+    conn: Connection,
+    queue: wayland_client::EventQueue<State>,
+    q: QueueHandle<State>,
+    comp: wl_compositor::WlCompositor,
+    manager: shell::ZwlrLayerShellV1,
+    shm: wl_shm::WlShm,
+    _seat: wl_seat::WlSeat,
+    grab_manager: Option<GrabManager>,
+    focus: Option<grab::HyprlandFocusGrabV1>,
+    view: Option<View>,
+}
+
+impl CompositorSession {
+    fn connect() -> Result<(Self, Option<cm::WpCursorShapeManagerV1>)> {
+        let conn = Connection::connect_to_env().context("Connect to Wayland")?;
+        let (globals, queue) = registry_queue_init::<State>(&conn)?;
+        let q = queue.handle();
+        let comp: wl_compositor::WlCompositor = globals.bind(&q, 4..=6, ())?;
+        let manager: shell::ZwlrLayerShellV1 = globals.bind(&q, 1..=5, ())?;
+        let shm: wl_shm::WlShm = globals.bind(&q, 1..=2, ())?;
+        let _seat: wl_seat::WlSeat = globals.bind(&q, 5..=9, ())?;
+        let grab_manager: Option<GrabManager> = globals.bind(&q, 1..=1, ()).ok();
+        let cursor_manager: Option<cm::WpCursorShapeManagerV1> = globals.bind(&q, 1..=1, ()).ok();
+        Ok((
+            Self {
+                conn,
+                queue,
+                q,
+                comp,
+                manager,
+                shm,
+                _seat,
+                grab_manager,
+                focus: None,
+                view: None,
+            },
+            cursor_manager,
+        ))
+    }
+
+    fn create_view(&self, margin_top: i32, anchor: crate::config::Anchor) -> Result<View> {
+        View::new(
+            &self.shm,
+            &self.comp,
+            &self.manager,
+            &self.q,
+            margin_top,
+            anchor,
+        )
+    }
+
+    fn recreate_view(&mut self, st: &mut State, now: Instant, context: &str) -> bool {
+        match self.create_view(
+            configured_top_margin(&st.app.config),
+            configured_anchor(&st.app.config),
+        ) {
+            Ok(recreated) => {
+                self.view = Some(recreated);
+                st.app.dirty = true;
+                true
+            }
+            Err(err) => {
+                crate::log::line(&format!(
+                    "wayland: failed to recreate layer surface ({context}): {err}"
+                ));
+                st.app.ui.close(now);
+                false
+            }
         }
     }
+}
+
+fn is_wayland_io_error(err: &wayland_client::backend::WaylandError) -> bool {
+    matches!(err, wayland_client::backend::WaylandError::Io(_))
+}
+
+fn is_wayland_dispatch_io_error(err: &wayland_client::DispatchError) -> bool {
+    matches!(
+        err,
+        wayland_client::DispatchError::Backend(wayland_client::backend::WaylandError::Io(_))
+    )
+}
+
+fn reconnect(
+    session: &mut Option<CompositorSession>,
+    st: &mut State,
+    capture: &mut Option<crate::worker::Worker<crate::capture::CaptureOutcome>>,
+    ipc_server: &mut ipc::Server,
+) -> Result<()> {
+    let should_recreate_view =
+        session.as_ref().is_some_and(|s| s.view.is_some()) && !st.app.ui.closing();
+    if let Some(mut old) = session.take() {
+        st.reset_view_interaction(&mut old.focus);
+        drop(old);
+    }
+    st.keyboard = None;
+    st.devices = Devices::default();
+    st.grab_cleared = false;
+    st.view_closed = false;
+    st.unconfigured_closes = 0;
+    if capture.is_some() {
+        st.capture_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        st.pending_capture = None;
+    }
+
+    let mut last_err = None;
+    for (attempt, delay) in RECONNECT_BACKOFF.iter().enumerate() {
+        let deadline = Instant::now() + *delay;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let mut fds = [PollFd::new(&ipc_server.listener, PollFlags::IN)];
+            let timeout = Timespec::try_from(remaining).ok();
+            match poll(&mut fds, timeout.as_ref()) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Ok(0) => break,
+                Ok(_) => {
+                    let capturing = capture.is_some();
+                    ipc_server.poll_commands(|incoming| st.handle_ipc(incoming, false, capturing));
+                    if st.done {
+                        return Ok(());
+                    }
+                }
+                Err(_) => {
+                    std::thread::sleep(remaining);
+                    break;
+                }
+            }
+        }
+        if st.done {
+            return Ok(());
+        }
+        match CompositorSession::connect() {
+            Ok((mut next, cursor_manager)) => {
+                st.devices.manager = cursor_manager;
+                if should_recreate_view && !st.done {
+                    let now = Instant::now();
+                    if next.recreate_view(st, now, "after compositor reconnect") {
+                        st.app.dirty = true;
+                    }
+                }
+                if let Err(err) = next.queue.flush() {
+                    crate::log::line(&format!(
+                        "wayland: reconnect attempt {} flush failed: {err}",
+                        attempt + 1
+                    ));
+                    last_err = Some(err.into());
+                    continue;
+                }
+                crate::log::line(&format!(
+                    "wayland: reconnected to compositor on attempt {}",
+                    attempt + 1
+                ));
+                *session = Some(next);
+                return Ok(());
+            }
+            Err(err) => {
+                crate::log::line(&format!(
+                    "wayland: reconnect attempt {} failed: {err}",
+                    attempt + 1
+                ));
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Failed to reconnect to Wayland")))
+}
+
+enum LoopStep {
+    Continue,
+    Break,
+    Reconnect(anyhow::Error),
 }
 
 pub fn run(cmd: ipc::Command) -> Result<()> {
@@ -196,19 +356,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             return Ok(());
         }
     };
-    let conn = Connection::connect_to_env().context("Connect to Wayland")?;
-    let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
-    let q = queue.handle();
-    let comp: wl_compositor::WlCompositor = globals.bind(&q, 4..=6, ())?;
-    let manager: shell::ZwlrLayerShellV1 = globals.bind(&q, 1..=5, ())?;
-    let shm: wl_shm::WlShm = globals.bind(&q, 1..=2, ())?;
-    let _seat: wl_seat::WlSeat = globals.bind(&q, 5..=9, ())?;
-    let grab_manager: Option<GrabManager> = globals.bind(&q, 1..=1, ()).ok();
-    let mut focus: Option<grab::HyprlandFocusGrabV1> = None;
-
-    let create_view = |margin_top: i32, anchor: crate::config::Anchor| {
-        View::new(&shm, &comp, &manager, &q, margin_top, anchor)
-    };
+    let (mut initial_session, cursor_manager) = CompositorSession::connect()?;
     let (loaded_config, config_reason) = crate::config::Config::load_with_reason();
     let initial_config_ok = loaded_config.is_some();
     let initial_config = loaded_config.unwrap_or_default();
@@ -219,11 +367,11 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let mut capture: Option<crate::worker::Worker<crate::capture::CaptureOutcome>> = None;
     let mut was_hidden = false;
     let mut capture_is_region = false;
-    let mut view = initial_capture_req
+    initial_session.view = initial_capture_req
         .is_none()
-        .then(|| create_view(initial_top_margin, initial_anchor))
+        .then(|| initial_session.create_view(initial_top_margin, initial_anchor))
         .transpose()?;
-    queue.flush()?;
+    initial_session.queue.flush()?;
     let data = font::load()?;
     let mut face = font::Font::new(&data)?;
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).context("Allocate canvas")?;
@@ -232,227 +380,252 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     st.pending_capture = initial_capture_req;
     st.app.ui.picker = crate::models::Picker::load();
     crate::log::line("startup: wayland session initialized");
-    st.devices.manager = globals.bind(&q, 1..=1, ()).ok();
+    st.devices.manager = cursor_manager;
+    let mut session = Some(initial_session);
     let loop_result: Result<()> = (|| {
-        loop {
-            queue.dispatch_pending(&mut st)?;
-            let now = Instant::now();
-            if st.app.ui.notice.is_some_and(|(_, until)| now >= until) {
-                st.app.ui.notice = None;
-                st.app.dirty = true;
-            }
-            if st.done {
-                break;
-            }
-            // Ignore delayed key events from the unmapped surface during capture.
-            if capture.is_some() {
-                st.pending_capture = None;
-            }
-            if let Some(req) = st.pending_capture.take() {
-                st.capture_cancel = Default::default();
-                was_hidden = view.is_none();
-                capture_is_region = matches!(req, crate::capture::CaptureRequest::Region);
-                st.reset_view_interaction(&mut focus);
-                let hidden = view.take().map(|old| {
-                    drop(old);
-                    let (sent, received) = std::sync::mpsc::channel();
-                    conn.display().sync(&q, sent);
-                    received
-                });
-                let cancelled = st.capture_cancel.clone();
-                let config = st.app.config.clone();
-                capture = Some(crate::worker::Worker::spawn("dropy-capture", move || {
-                    if let Some(hidden) = hidden
-                        && !view::wait_hidden(hidden, &cancelled, Duration::from_secs(2))
-                    {
-                        return crate::capture::CaptureOutcome::Failed(
-                            "Overlay hide was not acknowledged".into(),
-                        );
+        while let Some(s) = session.as_mut() {
+            let step: Result<LoopStep> = (|| {
+                if let Err(err) = s.queue.dispatch_pending(&mut st) {
+                    if is_wayland_dispatch_io_error(&err) {
+                        return Ok(LoopStep::Reconnect(err.into()));
                     }
-                    crate::capture::capture_sync(req, &config, &cancelled)
-                })?);
-            }
-            if capture.as_ref().is_some_and(|worker| worker.is_finished()) {
-                let outcome = capture.take().unwrap().join().unwrap_or_else(|_| {
-                    crate::capture::CaptureOutcome::Failed("Capture worker failed".into())
-                });
-                let initial = std::mem::take(&mut starting);
-                let is_region = std::mem::take(&mut capture_is_region);
-                let outcome_ready = matches!(outcome, crate::capture::CaptureOutcome::Ready(_));
-                if st.capture_cancel.load(std::sync::atomic::Ordering::Relaxed)
-                    || (matches!(outcome, crate::capture::CaptureOutcome::Cancelled) && was_hidden)
+                    return Err(err.into());
+                }
+                let now = Instant::now();
+                if st.app.ui.notice.is_some_and(|(_, until)| now >= until) {
+                    st.app.ui.notice = None;
+                    st.app.dirty = true;
+                }
+                if st.done {
+                    return Ok(LoopStep::Break);
+                }
+                // Ignore delayed key events from the unmapped surface during capture.
+                if capture.is_some() {
+                    st.pending_capture = None;
+                }
+                if let Some(req) = st.pending_capture.take() {
+                    st.capture_cancel = Default::default();
+                    was_hidden = s.view.is_none();
+                    capture_is_region = matches!(req, crate::capture::CaptureRequest::Region);
+                    st.reset_view_interaction(&mut s.focus);
+                    let hidden = s.view.take().map(|old| {
+                        drop(old);
+                        let (sent, received) = std::sync::mpsc::channel();
+                        s.conn.display().sync(&s.q, sent);
+                        received
+                    });
+                    let cancelled = st.capture_cancel.clone();
+                    let config = st.app.config.clone();
+                    capture = Some(crate::worker::Worker::spawn("dropy-capture", move || {
+                        if let Some(hidden) = hidden
+                            && !view::wait_hidden(hidden, &cancelled, Duration::from_secs(2))
+                        {
+                            return crate::capture::CaptureOutcome::Failed(
+                                "Overlay hide was not acknowledged".into(),
+                            );
+                        }
+                        crate::capture::capture_sync(req, &config, &cancelled)
+                    })?);
+                }
+                if capture.as_ref().is_some_and(|worker| worker.is_finished()) {
+                    let outcome = capture.take().unwrap().join().unwrap_or_else(|_| {
+                        crate::capture::CaptureOutcome::Failed("Capture worker failed".into())
+                    });
+                    let initial = std::mem::take(&mut starting);
+                    let is_region = std::mem::take(&mut capture_is_region);
+                    let outcome_ready = matches!(outcome, crate::capture::CaptureOutcome::Ready(_));
+                    if st.capture_cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        || (matches!(outcome, crate::capture::CaptureOutcome::Cancelled)
+                            && was_hidden)
+                    {
+                        if initial {
+                            return Ok(LoopStep::Break);
+                        }
+                        return Ok(LoopStep::Continue);
+                    }
+                    if !matches!(outcome, crate::capture::CaptureOutcome::Cancelled) {
+                        st.app.ui.attachment = attachment_from_capture(outcome);
+                        if st.app.ui.attachment.visible() {
+                            st.app.ui.set_expanded(Instant::now(), true);
+                        }
+                        if is_region && outcome_ready && st.app.config.warn_region_capture {
+                            st.app.ui.notify("Region capture skips ignore rules");
+                        }
+                    }
+                    if st.app.job.is_none() {
+                        st.app.warmed = false;
+                    }
+                    st.buffer_damage = [crate::render::Damage::FULL; 2];
+                    st.configured = false;
+                    st.frame = false;
+                    st.view_closed = false;
+                    let now = Instant::now();
+                    if s.recreate_view(&mut st, now, "after capture") {
+                        st.app.ui.reopen(now);
+                    }
+                    return Ok(LoopStep::Continue);
+                }
+                if st.view_closed {
+                    st.view_closed = false;
+                    if capture.is_some() || st.pending_capture.is_some() {
+                        return Ok(LoopStep::Continue);
+                    }
+                    let was_configured = st.configured;
+                    if s.view.take().is_some() {
+                        st.reset_view_interaction(&mut s.focus);
+                    }
+                    if !was_configured {
+                        st.unconfigured_closes = st.unconfigured_closes.saturating_add(1);
+                    } else {
+                        st.unconfigured_closes = 0;
+                    }
+                    if !st.app.ui.closing() && !st.done {
+                        if st.unconfigured_closes >= 3 {
+                            crate::log::line(
+                                "wayland: surface closed repeatedly without configure; hiding overlay",
+                            );
+                            st.unconfigured_closes = 0;
+                            st.app.ui.close(now);
+                        } else {
+                            s.recreate_view(&mut st, now, "after output removal");
+                        }
+                    }
+                }
+                if st.grab_cleared || st.app.ui.closing() {
+                    if let Some(g) = s.focus.take() {
+                        st.focus_gen = st.focus_gen.wrapping_add(1);
+                        g.destroy();
+                    }
+                    st.grab_cleared = false;
+                }
+                if st.app.ui.closed(now) && s.view.take().is_some() {
+                    st.reset_view_interaction(&mut s.focus);
+                    st.app.discovery = None;
+                    st.app.ui.refreshing = false;
+                }
+                st.tick_background(s.view.is_some(), now);
+                st.render_frame(
+                    &mut s.view,
+                    &mut canvas,
+                    &mut face,
+                    &s.comp,
+                    &s.q,
+                    &s.grab_manager,
+                    &mut s.focus,
+                    now,
+                );
+                if let Err(err) = s.queue.flush() {
+                    if is_wayland_io_error(&err) {
+                        return Ok(LoopStep::Reconnect(err.into()));
+                    }
+                    return Err(err.into());
+                }
+                let Some(guard) = s.queue.prepare_read() else {
+                    return Ok(LoopStep::Continue);
+                };
+                let mut fds: [PollFd<'_>; 16] =
+                    std::array::from_fn(|_| PollFd::new(&s.conn, PollFlags::IN));
+                fds[1] = PollFd::new(&ipc_server.listener, PollFlags::IN);
+                let mut nfds = 2usize;
+                for ready in [
+                    st.settings.as_ref().map(|w| &w.ready),
+                    st.notification.as_ref().map(|w| &w.ready),
+                    st.app.saving.as_ref().map(|w| &w.ready),
+                    st.app.stopping.as_ref().map(|w| &w.ready),
+                    capture.as_ref().map(|w| &w.ready),
+                    st.app.copy.as_ref().and_then(CopyJob::ready),
+                    st.app.paste.as_ref().and_then(PasteJob::ready),
+                ]
+                .into_iter()
+                .flatten()
                 {
-                    if initial {
+                    fds[nfds] = PollFd::new(ready, PollFlags::IN);
+                    nfds += 1;
+                }
+                if let Some(job) = &st.app.job {
+                    for (fd, flags) in job.poll_fds().into_iter().flatten() {
+                        fds[nfds] = PollFd::from_borrowed_fd(fd, flags);
+                        nfds += 1;
+                    }
+                }
+                if let Some(disc) = &st.app.discovery {
+                    if let Some(ref out) = disc.out {
+                        fds[nfds] = PollFd::new(out, PollFlags::IN);
+                        nfds += 1;
+                    }
+                    if let Some(ref err) = disc.err {
+                        fds[nfds] = PollFd::new(err, PollFlags::IN);
+                        nfds += 1;
+                    }
+                }
+                let waiting_empty = s.view.is_some()
+                    && st.app.ui.chat.waiting
+                    && st.app.ui.chat.answer.is_empty()
+                    && st.app.ui.expanded();
+                let timeout =
+                    st.poll_timeout(s.view.is_some(), ipc_server.pending(), waiting_empty);
+                match poll(&mut fds[..nfds], timeout.as_ref()) {
+                    Err(rustix::io::Errno::INTR) => return Ok(LoopStep::Continue),
+                    Ok(0) => {
+                        if waiting_empty {
+                            st.app.dirty = true;
+                        }
+                    }
+                    r => {
+                        r?;
+                    }
+                }
+                let wayland_ready = !fds[0].revents().is_empty();
+                if !fds[1].revents().is_empty() || ipc_server.pending() {
+                    let view_present = s.view.is_some();
+                    let capturing = capture.is_some();
+                    let prev_placement = (
+                        configured_top_margin(&st.app.config),
+                        configured_anchor(&st.app.config),
+                    );
+                    ipc_server
+                        .poll_commands(|incoming| st.handle_ipc(incoming, view_present, capturing));
+                    let next_placement = (
+                        configured_top_margin(&st.app.config),
+                        configured_anchor(&st.app.config),
+                    );
+                    if next_placement != prev_placement
+                        && let Some(ref v) = s.view
+                    {
+                        v.set_placement(next_placement.0, next_placement.1);
+                    }
+                }
+                if s.view.is_none()
+                    && capture.is_none()
+                    && st.pending_capture.is_none()
+                    && !st.app.ui.closing()
+                    && !st.done
+                {
+                    s.recreate_view(&mut st, Instant::now(), "reopen");
+                }
+                if wayland_ready {
+                    match guard.read() {
+                        Ok(_) => {}
+                        Err(wayland_client::backend::WaylandError::Io(ref e))
+                            if e.kind() == ErrorKind::WouldBlock => {}
+                        Err(e) if is_wayland_io_error(&e) => {
+                            return Ok(LoopStep::Reconnect(e.into()));
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(LoopStep::Continue)
+            })();
+            match step? {
+                LoopStep::Continue => {}
+                LoopStep::Break => break,
+                LoopStep::Reconnect(err) => {
+                    crate::log::line("wayland: compositor disconnected; reconnecting");
+                    crate::log::line(&format!("wayland: disconnect cause: {err}"));
+                    reconnect(&mut session, &mut st, &mut capture, &mut ipc_server)?;
+                    if st.done {
                         break;
                     }
-                    continue;
-                }
-                if !matches!(outcome, crate::capture::CaptureOutcome::Cancelled) {
-                    st.app.ui.attachment = attachment_from_capture(outcome);
-                    if st.app.ui.attachment.visible() {
-                        st.app.ui.set_expanded(Instant::now(), true);
-                    }
-                    if is_region && outcome_ready && st.app.config.warn_region_capture {
-                        st.app.ui.notify("Region capture skips ignore rules");
-                    }
-                }
-                if st.app.job.is_none() {
-                    st.app.warmed = false;
-                }
-                st.buffer_damage = [crate::render::Damage::FULL; 2];
-                st.configured = false;
-                st.frame = false;
-                st.view_closed = false;
-                let now = Instant::now();
-                if recreate_view(&create_view, &mut st, &mut view, now, "after capture") {
-                    st.app.ui.reopen(now);
-                }
-                continue;
-            }
-            if st.view_closed {
-                st.view_closed = false;
-                if capture.is_some() || st.pending_capture.is_some() {
-                    continue;
-                }
-                let was_configured = st.configured;
-                if view.take().is_some() {
-                    st.reset_view_interaction(&mut focus);
-                }
-                if !was_configured {
-                    st.unconfigured_closes = st.unconfigured_closes.saturating_add(1);
-                } else {
-                    st.unconfigured_closes = 0;
-                }
-                if !st.app.ui.closing() && !st.done {
-                    if st.unconfigured_closes >= 3 {
-                        crate::log::line(
-                            "wayland: surface closed repeatedly without configure; hiding overlay",
-                        );
-                        st.unconfigured_closes = 0;
-                        st.app.ui.close(now);
-                    } else {
-                        recreate_view(
-                            &create_view,
-                            &mut st,
-                            &mut view,
-                            now,
-                            "after output removal",
-                        );
-                    }
-                }
-            }
-            if st.grab_cleared || st.app.ui.closing() {
-                if let Some(g) = focus.take() {
-                    st.focus_gen = st.focus_gen.wrapping_add(1);
-                    g.destroy();
-                }
-                st.grab_cleared = false;
-            }
-            if st.app.ui.closed(now) && view.take().is_some() {
-                st.reset_view_interaction(&mut focus);
-                st.app.discovery = None;
-                st.app.ui.refreshing = false;
-            }
-            st.tick_background(view.is_some(), now);
-            st.render_frame(
-                &mut view,
-                &mut canvas,
-                &mut face,
-                &comp,
-                &q,
-                &grab_manager,
-                &mut focus,
-                now,
-            );
-            queue.flush()?;
-            let Some(guard) = queue.prepare_read() else {
-                continue;
-            };
-            let mut fds: [PollFd<'_>; 16] =
-                std::array::from_fn(|_| PollFd::new(&conn, PollFlags::IN));
-            fds[1] = PollFd::new(&ipc_server.listener, PollFlags::IN);
-            let mut nfds = 2usize;
-            for ready in [
-                st.settings.as_ref().map(|w| &w.ready),
-                st.notification.as_ref().map(|w| &w.ready),
-                st.app.saving.as_ref().map(|w| &w.ready),
-                st.app.stopping.as_ref().map(|w| &w.ready),
-                capture.as_ref().map(|w| &w.ready),
-                st.app.copy.as_ref().and_then(CopyJob::ready),
-                st.app.paste.as_ref().and_then(PasteJob::ready),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                fds[nfds] = PollFd::new(ready, PollFlags::IN);
-                nfds += 1;
-            }
-            if let Some(job) = &st.app.job {
-                for (fd, flags) in job.poll_fds().into_iter().flatten() {
-                    fds[nfds] = PollFd::from_borrowed_fd(fd, flags);
-                    nfds += 1;
-                }
-            }
-            if let Some(disc) = &st.app.discovery {
-                if let Some(ref out) = disc.out {
-                    fds[nfds] = PollFd::new(out, PollFlags::IN);
-                    nfds += 1;
-                }
-                if let Some(ref err) = disc.err {
-                    fds[nfds] = PollFd::new(err, PollFlags::IN);
-                    nfds += 1;
-                }
-            }
-            let waiting_empty = view.is_some()
-                && st.app.ui.chat.waiting
-                && st.app.ui.chat.answer.is_empty()
-                && st.app.ui.expanded();
-            let timeout = st.poll_timeout(view.is_some(), ipc_server.pending(), waiting_empty);
-            match poll(&mut fds[..nfds], timeout.as_ref()) {
-                Err(rustix::io::Errno::INTR) => continue,
-                Ok(0) => {
-                    if waiting_empty {
-                        st.app.dirty = true;
-                    }
-                }
-                r => {
-                    r?;
-                }
-            }
-            let wayland_ready = !fds[0].revents().is_empty();
-            if !fds[1].revents().is_empty() || ipc_server.pending() {
-                let view_present = view.is_some();
-                let capturing = capture.is_some();
-                let prev_placement = (
-                    configured_top_margin(&st.app.config),
-                    configured_anchor(&st.app.config),
-                );
-                ipc_server
-                    .poll_commands(|incoming| st.handle_ipc(incoming, view_present, capturing));
-                let next_placement = (
-                    configured_top_margin(&st.app.config),
-                    configured_anchor(&st.app.config),
-                );
-                if next_placement != prev_placement
-                    && let Some(ref v) = view
-                {
-                    v.set_placement(next_placement.0, next_placement.1);
-                }
-            }
-            if view.is_none()
-                && capture.is_none()
-                && st.pending_capture.is_none()
-                && !st.app.ui.closing()
-                && !st.done
-            {
-                recreate_view(&create_view, &mut st, &mut view, Instant::now(), "reopen");
-            }
-            if wayland_ready {
-                match guard.read() {
-                    Ok(_) => {}
-                    Err(wayland_client::backend::WaylandError::Io(ref e))
-                        if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e.into()),
                 }
             }
         }
@@ -463,7 +636,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     if let Some(worker) = capture.take() {
         let _ = worker.join();
     }
-    if let Some(g) = focus {
+    if let Some(g) = session.as_mut().and_then(|s| s.focus.take()) {
         g.destroy();
     }
     if let Some(disc) = st.app.discovery.take() {
@@ -483,8 +656,12 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     if let Some(save) = st.app.saving.take() {
         let _ = save.join();
     }
-    drop(view);
-    let flush_result = queue.flush();
+    let flush_result = if let Some(mut session) = session.take() {
+        drop(session.view.take());
+        session.queue.flush()
+    } else {
+        Ok(())
+    };
     loop_result?;
     flush_result?;
     Ok(())
