@@ -79,6 +79,7 @@ const ACCENTS: [(&str, &str, u32); 6] = [
 impl Settings {
     pub(super) fn appearance_page(&self, a: Appearance, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
+        let ring = theme.ring;
         let mut preview_stage = div()
             .relative()
             .w_full()
@@ -107,6 +108,7 @@ impl Settings {
             wallpaper_row = wallpaper_row.child(
                 h_flex()
                     .id(("wallpaper", idx))
+                    .tab_index(0)
                     .gap_2()
                     .h_7()
                     .px_2()
@@ -125,6 +127,7 @@ impl Settings {
                             .text_color(theme.muted_foreground)
                             .hover(|d| d.bg(theme.muted).text_color(theme.foreground))
                     })
+                    .focus_visible(move |s| s.border_color(ring))
                     .child(
                         div()
                             .w(px(24.))
@@ -140,6 +143,15 @@ impl Settings {
                             ),
                     )
                     .child(name)
+                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
+                        if is_activate_key(event) {
+                            cx.stop_propagation();
+                            if s.wallpaper != idx {
+                                s.wallpaper = idx;
+                                s.refresh(cx);
+                            }
+                        }
+                    }))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.wallpaper != idx {
                             s.wallpaper = idx;
@@ -168,6 +180,7 @@ impl Settings {
             material_row = material_row.child(
                 v_flex()
                     .id(("material", idx))
+                    .tab_index(0)
                     .flex_1()
                     .min_w_0()
                     .gap_1p5()
@@ -183,6 +196,7 @@ impl Settings {
                             .border_color(theme.border)
                             .hover(|d| d.bg(theme.muted))
                     })
+                    .focus_visible(move |s| s.border_color(ring))
                     .child(
                         div()
                             .w_full()
@@ -220,6 +234,16 @@ impl Settings {
                                 d.child(div().size_1p5().rounded_full().bg(theme.primary))
                             }),
                     )
+                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
+                        if is_activate_key(event) {
+                            cx.stop_propagation();
+                            if s.appearance_ref().material != material {
+                                s.push_undo();
+                                s.appearance().material = material;
+                                s.refresh(cx);
+                            }
+                        }
+                    }))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.appearance_ref().material != material {
                             s.push_undo();
@@ -252,6 +276,7 @@ impl Settings {
             accent_row = accent_row.child(
                 div()
                     .id(("accent", idx))
+                    .tab_index(0)
                     .size_6()
                     .rounded_full()
                     .flex()
@@ -263,8 +288,19 @@ impl Settings {
                         d.border_color(theme.group_box)
                             .hover(|d| d.border_color(theme.muted_foreground))
                     })
+                    .focus_visible(move |s| s.border_color(ring))
                     .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
                     .child(div().size_4().rounded_full().bg(rgb(color)))
+                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
+                        if is_activate_key(event) {
+                            cx.stop_propagation();
+                            if s.appearance_ref().accent.as_deref() != Some(hex) {
+                                s.push_undo();
+                                s.appearance().accent = Some(hex.to_owned());
+                                s.refresh(cx);
+                            }
+                        }
+                    }))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.appearance_ref().accent.as_deref() != Some(hex) {
                             s.push_undo();
@@ -286,9 +322,11 @@ impl Settings {
         let mut starter_row = h_flex().gap_2().flex_wrap().px_3p5().py_2p5();
         for (idx, (name, meta, look)) in starter_looks().into_iter().enumerate() {
             let active = self.draft.appearance.as_ref() == Some(&look);
+            let look_key = look.clone();
             starter_row = starter_row.child(
                 h_flex()
                     .id(("starter-look", idx))
+                    .tab_index(0)
                     .gap_1p5()
                     .h_7()
                     .px_3()
@@ -307,6 +345,7 @@ impl Settings {
                             .text_color(theme.foreground)
                             .hover(|d| d.bg(theme.muted))
                     })
+                    .focus_visible(move |s| s.border_color(ring))
                     .child(name)
                     .child(
                         div()
@@ -314,6 +353,14 @@ impl Settings {
                             .font_weight(FontWeight::NORMAL)
                             .child(meta),
                     )
+                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                        if is_activate_key(event) {
+                            cx.stop_propagation();
+                            s.push_undo();
+                            s.draft.appearance = Some(look_key.clone());
+                            s.sync_controls(window, cx);
+                        }
+                    }))
                     .on_click(cx.listener(move |s, _, window, cx| {
                         s.push_undo();
                         s.draft.appearance = Some(look.clone());

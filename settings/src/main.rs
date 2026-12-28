@@ -580,8 +580,30 @@ impl Settings {
         .detach();
     }
 
+    fn select_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.reset_confirm = false;
+        self.search
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if page == Page::Diagnostics && !self.diag.loaded {
+            self.refresh_diagnostics(cx);
+        }
+        if page == Page::Providers
+            && self.draft.provider.active.supports_key()
+            && self.providers.key_state.is_none()
+            && !self.providers.checking_key
+        {
+            self.check_key_status(cx);
+        }
+        if page == Page::Privacy {
+            self.check_overlay(cx);
+        }
+        cx.notify();
+    }
+
     fn render_sidebar(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
+        let ring = theme.ring;
         let query = self.search.read(cx).value().to_lowercase();
         let trimmed = query.trim();
 
@@ -618,10 +640,13 @@ impl Settings {
                 let auto_on = page == Page::Privacy && self.draft.auto_approve_default;
                 let mut item = h_flex()
                     .id(("nav", page as usize))
+                    .tab_index(0)
                     .gap_2p5()
                     .h_8()
                     .px_2p5()
                     .rounded(theme.radius)
+                    .border_1()
+                    .border_color(transparent_black())
                     .text_sm()
                     .when(active, |d| {
                         d.bg(theme.sidebar_accent)
@@ -632,27 +657,17 @@ impl Settings {
                         d.text_color(theme.sidebar_foreground)
                             .hover(|d| d.bg(theme.muted).text_color(theme.foreground))
                     })
+                    .focus_visible(move |s| s.border_color(ring))
                     .child(Icon::new(icon).small())
                     .child(div().flex_1().child(name))
+                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                        if is_activate_key(event) {
+                            cx.stop_propagation();
+                            s.select_page(page, window, cx);
+                        }
+                    }))
                     .on_click(cx.listener(move |s, _, window, cx| {
-                        s.page = page;
-                        s.reset_confirm = false;
-                        s.search
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        if page == Page::Diagnostics && !s.diag.loaded {
-                            s.refresh_diagnostics(cx);
-                        }
-                        if page == Page::Providers
-                            && s.draft.provider.active.supports_key()
-                            && s.providers.key_state.is_none()
-                            && !s.providers.checking_key
-                        {
-                            s.check_key_status(cx);
-                        }
-                        if page == Page::Privacy {
-                            s.check_overlay(cx);
-                        }
-                        cx.notify();
+                        s.select_page(page, window, cx);
                     }));
                 if auto_on {
                     item = item.child(Tag::warning().outline().small().child("Auto"));
@@ -767,6 +782,11 @@ impl Settings {
                     .child(status_action),
             )
     }
+}
+
+pub(crate) fn is_activate_key(event: &KeyDownEvent) -> bool {
+    !event.keystroke.modifiers.modified()
+        && matches!(event.keystroke.key.as_str(), "enter" | "space")
 }
 
 pub(crate) fn h_flex() -> Div {

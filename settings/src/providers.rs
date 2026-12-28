@@ -657,12 +657,14 @@ impl Settings {
             .and_then(|k| validate_key_name(k).err());
 
         // 1. Provider picker
+        let ring = theme.ring;
         let mut picker = h_flex().gap_2().flex_wrap();
         for (idx, kind) in ProviderKind::ALL.into_iter().enumerate() {
             let selected = active == kind;
             picker = picker.child(
                 h_flex()
                     .id(("provider-kind", idx))
+                    .tab_index(0)
                     .gap_2()
                     .h_9()
                     .px_3()
@@ -683,6 +685,7 @@ impl Settings {
                                     .text_color(theme.foreground)
                             })
                     })
+                    .focus_visible(move |s| s.border_color(ring))
                     .child(
                         div()
                             .text_sm()
@@ -695,6 +698,12 @@ impl Settings {
                             .small()
                             .child(capability_tag(kind)),
                     )
+                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                        if is_activate_key(event) {
+                            cx.stop_propagation();
+                            s.select_provider(kind, window, cx);
+                        }
+                    }))
                     .on_click(cx.listener(move |s, _, window, cx| {
                         s.select_provider(kind, window, cx);
                     })),
