@@ -1,8 +1,9 @@
 use super::{Damage, Rgb, mix};
+use crate::config::Material;
 use crate::ui::{Bounds, HEIGHT, Style, TOP, WIDTH};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShellKey {
     w: u32,
     h: u32,
@@ -13,6 +14,10 @@ struct ShellKey {
     ink: Rgb,
     blue: Rgb,
     contrast: bool,
+    material: Option<Material>,
+    opacity: u8,
+    corner_radius: u32,
+    shadow: u32,
 }
 
 pub struct ShellCache {
@@ -42,6 +47,11 @@ pub fn draw(
         ink: s.ink,
         blue: s.blue,
         contrast: s.contrast,
+        material: s.material,
+        // Never let another window show through an approval decision.
+        opacity: if b.approval_h > 0. { 100 } else { s.opacity },
+        corner_radius: (s.corner_radius * 10.).round() as u32,
+        shadow: (s.shadow * 1000.).round() as u32,
     };
     let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
     if let Some(c) = cache.as_ref()
@@ -56,8 +66,9 @@ pub fn draw(
         return;
     }
 
-    let r = (b.h / 2.).min(30. - expand * 4.);
+    let r = (b.h / 2.).min(s.corner_radius - expand * 4.).max(10.);
     let a = (show * 2.4).min(1.);
+    let alpha_scale = key.opacity as f32 / 100.;
     let first = (b.x as usize).saturating_sub(14);
     let end = ((b.x + b.w) as usize + 14).min(WIDTH as usize);
     let edge = r.ceil() as usize + 14;
@@ -66,12 +77,25 @@ pub fn draw(
     for (y, row) in rows.iter_mut().enumerate().take(h_end) {
         let v = y as f32 + 0.5 - TOP;
         let t = (v / b.h).clamp(0., 1.);
-        let base = mix(s.surface, s.ink, 0.052 * (1. - t).powi(2));
+        let base = match s.material {
+            Some(Material::Opal) => mix([202, 248, 252], s.surface, t),
+            Some(Material::Frost) => mix([249, 252, 255], s.surface, t),
+            Some(Material::Clear) => mix([255, 255, 255], s.surface, 0.90 + 0.08 * t),
+            _ => mix(s.surface, s.ink, 0.052 * (1. - t).powi(2)),
+        };
         let rim = mix(
             base,
-            mix(s.ink, s.blue, t),
+            if matches!(s.material, Some(Material::Clear)) {
+                [255, 255, 255]
+            } else {
+                mix(s.ink, s.blue, t)
+            },
             if s.contrast {
                 0.6
+            } else if matches!(s.material, Some(Material::Clear)) {
+                0.18 + 0.24 * (1. - t).powi(5)
+            } else if s.material.is_some() {
+                0.23 + 0.25 * (1. - t).powi(5)
             } else {
                 0.14 + 0.19 * (1. - t).powi(5)
             },
@@ -82,10 +106,13 @@ pub fn draw(
             let d = (dx * dx + dy * dy).sqrt() - r;
             let cover = (0.5 - d).clamp(0., 1.);
             let shade = (1. - ((dx * dx + sy * sy).sqrt() - r) / 14.).clamp(0., 1.);
-            let opacity = (a * (cover + (1. - cover) * 0.39 * shade * shade)).clamp(0., 1.);
+            let border = (1.5 + d).clamp(0., 1.);
+            let fill = cover * (alpha_scale + (1. - alpha_scale) * border);
+            let opacity =
+                (a * (fill + (1. - cover) * 0.39 * s.shadow * shade * shade)).clamp(0., 1.);
             let alpha = (opacity * 255.) as u8;
-            let rgb = mix(base, rim, (1.5 + d).clamp(0., 1.));
-            let ch = |k: usize| ((rgb[k] as f32 * cover * a) as u8).min(alpha);
+            let rgb = mix(base, rim, border);
+            let ch = |k: usize| ((rgb[k] as f32 * fill * a) as u8).min(alpha);
             PremultipliedColorU8::from_rgba(ch(0), ch(1), ch(2), alpha)
                 .unwrap_or(PremultipliedColorU8::TRANSPARENT)
         };
@@ -109,4 +136,84 @@ pub fn draw(
         pixels.extend_from_slice(&rows[rect.y as usize + dy][rx..rx + rw]);
     }
     *cache = Some(ShellCache { key, rect, pixels });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cached_shell_obeys_opacity_and_protects_approvals() {
+        let mut style = Style::load();
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut cache = None;
+        let mut bounds = Bounds::new(1., 1.);
+        for (opacity, approval_h, expected) in [(100, 0., 255), (50, 0., 127), (50, 42., 255)] {
+            style.opacity = opacity;
+            bounds.approval_h = approval_h;
+            draw(&mut canvas, bounds, &style, 1., 1., &mut cache);
+            let c = canvas.pixel(WIDTH / 2, TOP as u32 + 32).unwrap();
+            assert_eq!(c.alpha(), expected);
+            assert!(c.red() <= c.alpha() && c.green() <= c.alpha() && c.blue() <= c.alpha());
+        }
+    }
+
+    #[test]
+    fn shadow_and_corner_radius_control_shell_shape_and_cache() {
+        let bounds = Bounds::new(1., 1.);
+        let mut style = Style::load();
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut cache = None;
+
+        style.shadow = 1.;
+        draw(&mut canvas, bounds, &style, 1., 1., &mut cache);
+        let below = TOP as u32 + bounds.h as u32 + 4;
+        assert!(canvas.pixel(WIDTH / 2, below).unwrap().alpha() > 0);
+        let full_shadow_key = cache.as_ref().unwrap().key;
+
+        style.shadow = 0.;
+        draw(&mut canvas, bounds, &style, 1., 1., &mut cache);
+        assert_eq!(canvas.pixel(WIDTH / 2, below).unwrap().alpha(), 0);
+        let no_shadow_key = cache.as_ref().unwrap().key;
+        assert_ne!(full_shadow_key, no_shadow_key);
+        assert_eq!(no_shadow_key.shadow, 0);
+
+        let corner_x = bounds.x as u32 + 6;
+        let corner_y = TOP as u32 + 6;
+        style.corner_radius = 16.;
+        draw(&mut canvas, bounds, &style, 1., 1., &mut cache);
+        let sharp_key = cache.as_ref().unwrap().key;
+        assert!(canvas.pixel(corner_x, corner_y).unwrap().alpha() > 0);
+
+        style.corner_radius = 32.;
+        draw(&mut canvas, bounds, &style, 1., 1., &mut cache);
+        let round_key = cache.as_ref().unwrap().key;
+        assert_eq!(canvas.pixel(corner_x, corner_y).unwrap().alpha(), 0);
+        assert_ne!(sharp_key, round_key);
+        assert_eq!(sharp_key.corner_radius, 160);
+        assert_eq!(round_key.corner_radius, 320);
+    }
+
+    #[test]
+    fn clear_material_is_neutral_without_blue_cast() {
+        let style = Style::load().with_appearance(&crate::config::Appearance {
+            material: Material::Clear,
+            opacity: 45,
+            ..Default::default()
+        });
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut cache = None;
+        draw(&mut canvas, Bounds::new(1., 1.), &style, 1., 1., &mut cache);
+        let c = canvas
+            .pixel(WIDTH / 2, TOP as u32 + 120)
+            .unwrap()
+            .demultiply();
+        assert!(
+            c.blue().abs_diff(c.red()) <= 10,
+            "blue cast in clear fill: {c:?}"
+        );
+        assert!(
+            c.green().abs_diff(c.red()) <= 6,
+            "color cast in clear fill: {c:?}"
+        );
+    }
 }

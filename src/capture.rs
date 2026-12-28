@@ -124,7 +124,14 @@ pub fn capture_sync(
     let encoded = if matches!(req, CaptureRequest::Region) {
         let g = region_geom.map(|(x, y, w, h)| format!("{x},{y} {w}x{h}"));
         capture_grim(g.as_deref(), None, cancel).and_then(|(rgb, w, h)| {
-            encode_from_rgb(&rgb, w, h, config.max_image_width, label.clone())
+            encode_from_rgb(
+                &rgb,
+                w,
+                h,
+                config.max_image_width,
+                config.jpeg_quality,
+                label.clone(),
+            )
         })
     } else {
         let screencopy = match (region_geom, monitor.as_ref()) {
@@ -133,6 +140,7 @@ pub fn capture_sync(
                     Some(m.name.as_str()),
                     Some(local),
                     config.max_image_width,
+                    config.jpeg_quality,
                     label.clone(),
                     cancel,
                 ),
@@ -142,6 +150,7 @@ pub fn capture_sync(
                 m.map(|m| m.name.as_str()),
                 local,
                 config.max_image_width,
+                config.jpeg_quality,
                 label.clone(),
                 cancel,
             ),
@@ -157,8 +166,16 @@ pub fn capture_sync(
             } else {
                 None
             };
-            capture_grim(g.as_deref(), out_name, cancel)
-                .and_then(|(rgb, w, h)| encode_from_rgb(&rgb, w, h, config.max_image_width, label))
+            capture_grim(g.as_deref(), out_name, cancel).and_then(|(rgb, w, h)| {
+                encode_from_rgb(
+                    &rgb,
+                    w,
+                    h,
+                    config.max_image_width,
+                    config.jpeg_quality,
+                    label,
+                )
+            })
         })
     };
 
@@ -433,6 +450,7 @@ fn capture_screencopy(
     output_name: Option<&str>,
     region: Option<(i32, i32, i32, i32)>,
     max_w: u32,
+    jpeg_quality: u8,
     window_label: Option<String>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(Screenshot, u32, u32)> {
@@ -541,7 +559,7 @@ fn capture_screencopy(
                 st.y_invert,
                 max_w as usize,
             );
-            encode_jpeg_with_thumb(&scaled, dw, dh, window_label)
+            encode_jpeg_with_thumb(&scaled, dw, dh, jpeg_quality, window_label)
                 .map(|shot| (shot, st.width, st.height))
         }
     };

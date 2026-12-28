@@ -60,6 +60,8 @@ struct TranscriptKey {
     copied_block: CopiedKey,
     waiting_tick: (u64, i32),
     surface: Rgb,
+    opacity: u8,
+    material: Option<crate::config::Material>,
     ink: Rgb,
     blue: Rgb,
 }
@@ -158,6 +160,8 @@ pub fn draw_grouped(
             (0, 0)
         },
         surface: s.surface,
+        opacity: s.opacity,
+        material: s.material,
         ink: s.ink,
         blue: s.blue,
     };
@@ -279,13 +283,19 @@ pub fn draw_grouped(
             let h = (y + block.height()).min(top + view) - start;
             if h > 3. {
                 let bubble = round(x - 13., start, block.width + 26., h, 13_f32.min(h / 2.));
-                fill(p, &bubble, &paint(mix(s.surface, s.ink, 0.14), a));
+                let tint = if s.material.is_some() {
+                    mix(s.surface, s.blue, 0.25)
+                } else {
+                    mix(s.surface, s.ink, 0.14)
+                };
+                fill(p, &bubble, &paint(tint, a));
                 super::stroke(p, &bubble, &paint(s.ink, a * 0.10), 1.);
             }
         }
         let tone = match block.kind {
             Kind::Question => s.ink,
             Kind::Details | Kind::Waiting => mix(s.surface, s.ink, 0.68),
+            Kind::Error if s.ink[1] < 128 => s.warning(),
             Kind::Error => [255, 183, 142],
             Kind::Answer | Kind::CodeBlock => s.ink,
         };
@@ -334,7 +344,7 @@ pub fn draw_grouped(
                             base,
                             15.,
                             &if hot {
-                                paint(mix(s.blue, [255; 3], 0.25), a)
+                                paint(mix(s.blue, s.ink, 0.25), a)
                             } else {
                                 link_ink.clone()
                             },

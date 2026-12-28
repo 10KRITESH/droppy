@@ -54,8 +54,12 @@ impl State {
             self.done = true;
             return;
         }
+        if ctrl && sym == k::KEY_comma {
+            self.open_settings(now);
+            return;
+        }
         if ctrl && matches!(sym, k::KEY_n | k::KEY_N) {
-            self.app.reset_chat(Style::load());
+            self.app.reset_chat(configured_style(&self.app.config));
             self.layout = Layout::default();
             self.pressed_link = None;
             self.repeat = None;
@@ -98,7 +102,10 @@ impl State {
         if sym == k::KEY_Escape
             || (active(xkb::MOD_NAME_LOGO) && matches!(sym, k::KEY_i | k::KEY_I))
         {
-            if sym == k::KEY_Escape && self.app.ui.chat.waiting {
+            if sym == k::KEY_Escape
+                && self.app.ui.chat.waiting
+                && self.app.config.escape_mode == crate::config::EscapeMode::Cancel
+            {
                 self.app.cancel_turn();
             }
             self.dismiss(now);
@@ -344,7 +351,15 @@ impl State {
                         self.app.dirty = true;
                     }
                     Hit::Capture => {
-                        self.pending_capture = Some(crate::capture::CaptureRequest::Full);
+                        self.pending_capture = Some(match self.app.config.camera_mode {
+                            crate::config::CameraMode::Full => crate::capture::CaptureRequest::Full,
+                            crate::config::CameraMode::Window => {
+                                crate::capture::CaptureRequest::Window
+                            }
+                            crate::config::CameraMode::Region => {
+                                crate::capture::CaptureRequest::Region
+                            }
+                        });
                     }
                     Hit::ClearAttachment => {
                         self.app.ui.attachment = Attachment::None;

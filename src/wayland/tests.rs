@@ -460,3 +460,105 @@ fn approval_requires_visible_stable_badge_and_fresh_chat() {
     st.app.ui.answered("ok".into(), false);
     assert!(!st.app.ui.approval_available());
 }
+
+#[test]
+fn configured_expansion_and_reload_preserve_active_turn_and_security_policy() {
+    use crate::config::{Appearance, CameraMode, Config, EscapeMode, ScreenMode};
+    let now = Instant::now();
+    let initial = Config {
+        start_expanded: true,
+        ..Default::default()
+    };
+    let mut st = State::new(Ui::new(configured_style(&initial), now));
+    apply_initial_config(&mut st.app, initial, None);
+    assert!(st.app.ui.expanded());
+    st.app.ui.insert(now, "task");
+    st.app.ui.submitted(now);
+    st.app
+        .ui
+        .set_approval_prompt("Call".into(), "details".into(), None);
+    st.app.conversation = Some("active".into());
+    st.app.dirty = false;
+    st.apply_live_settings(Config {
+        appearance: Some(Appearance {
+            reduce_motion: true,
+            high_contrast: true,
+            ..Default::default()
+        }),
+        auto_approve_default: true,
+        screen_capture: ScreenMode::Auto,
+        camera_mode: CameraMode::Region,
+        jpeg_quality: 92,
+        escape_mode: EscapeMode::Hide,
+        permission_timeout_mins: 20,
+        notify_on_permission: true,
+        ..Default::default()
+    });
+    assert!(st.app.dirty && st.app.ui.style.contrast);
+    assert_eq!(st.app.ui.style.speed, 0.);
+    assert!(st.app.config.notify_on_permission);
+    assert_eq!(st.app.config.camera_mode, CameraMode::Region);
+    assert_eq!(st.app.config.jpeg_quality, 92);
+    assert_eq!(st.app.config.escape_mode, EscapeMode::Hide);
+    assert_eq!(st.app.config.permission_timeout_mins, 20);
+    assert!(st.app.ui.expanded() && st.app.ui.chat.waiting);
+    assert!(st.app.ui.chat.approval.is_some());
+    assert_eq!(st.app.conversation.as_deref(), Some("active"));
+    assert_eq!(st.app.config.screen_capture, ScreenMode::Manual);
+    assert!(!st.app.ui.auto_approve && !st.app.config.auto_approve_default);
+    assert!(st.pending_capture.is_none());
+}
+
+#[test]
+fn escape_mode_hide_dismisses_without_cancelling_waiting_turn() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+    st.keyboard = Some(xkb::State::new(&map));
+    st.app.config.escape_mode = crate::config::EscapeMode::Hide;
+    st.app.conversation = Some("bg-task".into());
+    st.app.ui.insert(now, "long task");
+    st.app.ui.submitted(now);
+    st.press(1);
+    assert!(st.app.ui.closed(now));
+    assert!(st.app.ui.chat.waiting);
+    assert_eq!(st.app.conversation.as_deref(), Some("bg-task"));
+    st.app.ui.reopen(now);
+    st.app.config.escape_mode = crate::config::EscapeMode::Cancel;
+    st.press(1);
+    assert!(st.app.ui.closed(now));
+    assert!(!st.app.ui.chat.waiting);
+    assert!(st.app.conversation.is_none());
+}
+
+#[test]
+fn background_notices_are_opt_in_content_free_and_edge_triggered() {
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(Style::load(), now));
+    st.app.ui.insert(now, "private question");
+    st.app.ui.submitted(now);
+    st.app
+        .ui
+        .set_approval_prompt("private tool".into(), "private input".into(), None);
+    assert_eq!(st.background_notice(false, true, None), None);
+    st.app.config.notify_on_permission = true;
+    assert_eq!(st.background_notice(true, true, None), None);
+    st.dismiss(now);
+    assert_eq!(
+        st.background_notice(true, true, None),
+        Some("A task needs your approval")
+    );
+    let id = st.app.ui.chat.approval.as_ref().map(|a| a.id);
+    assert_eq!(st.background_notice(false, true, id), None);
+    st.app.ui.answered("private answer".into(), false);
+    assert_eq!(st.background_notice(false, true, id), None);
+    st.app.config.notify_on_finish = true;
+    assert_eq!(
+        st.background_notice(false, true, id),
+        Some("Background task ended")
+    );
+    assert_eq!(st.background_notice(false, false, None), None);
+}

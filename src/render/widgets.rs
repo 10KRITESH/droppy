@@ -274,10 +274,10 @@ pub fn header(
         if ui.hover == Hit::AutoApprove && ui.approval_available() {
             fill(p, &pill, &paint(s.ink, t * 0.085));
         } else if ui.auto_approve {
-            stroke(p, &pill, &paint([255, 194, 113], t * 0.28), 1.);
+            stroke(p, &pill, &paint(s.warning(), t * 0.28), 1.);
         }
         if ui.auto_approve {
-            let auto = paint([255, 194, 113], t * 0.95);
+            let auto = paint(s.warning(), t * 0.95);
             let mut bolt = PathBuilder::new();
             bolt.move_to(badge_x + 7., cy - 7.);
             bolt.line_to(badge_x, cy + 1.);
@@ -291,7 +291,7 @@ pub fn header(
             }
             label(p, f, "Auto-approve", badge_x + 15., cy + 4., 12.5, &auto);
         } else {
-            let safe = paint(s.ink, t * 0.50);
+            let safe = paint(s.ink, t * if s.material.is_some() { 0.8 } else { 0.5 });
             let mut shield = PathBuilder::new();
             let sx = badge_x + 4.;
             shield.move_to(sx + 5., cy - 6.5);
@@ -595,16 +595,17 @@ fn draw_approval_line(
     marker: Option<&str>,
     pos: (f32, f32),
     a: f32,
-    ink_rgb: super::Rgb,
+    style: &crate::ui::Style,
 ) {
     let (x, y) = pos;
+    let ink_rgb = style.ink;
     if let Some(m) = marker {
         if let Some(prefix) = text.strip_suffix(m) {
             label(p, f, prefix, x, y, 12.5, &paint(ink_rgb, a * 0.9));
             let px = x + text_width(f, prefix, 12.5);
-            label(p, f, m, px, y, 12.5, &paint([255, 194, 113], a * 0.95));
+            label(p, f, m, px, y, 12.5, &paint(style.warning(), a * 0.95));
         } else {
-            label(p, f, text, x, y, 12.5, &paint([255, 194, 113], a * 0.95));
+            label(p, f, text, x, y, 12.5, &paint(style.warning(), a * 0.95));
         }
     } else {
         label(p, f, text, x, y, 12.5, &paint(ink_rgb, a * 0.9));
@@ -629,7 +630,7 @@ pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
     }
     let pill = round(x, bar_y, w, bar_h, 12.);
     fill(p, &pill, &paint(mix(s.surface, s.ink, 0.085), a));
-    stroke(p, &pill, &paint([255, 194, 113], a * 0.30), 1.);
+    stroke(p, &pill, &paint(s.warning(), a * 0.30), 1.);
     let allow_w = APPROVAL_ALLOW_W;
     let always_w = APPROVAL_ALWAYS_W;
     let deny_w = APPROVAL_DENY_W;
@@ -662,13 +663,13 @@ pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
                 line_marker,
                 (text_x, bar_y + 18. + i as f32 * 18.),
                 a,
-                s.ink,
+                s,
             );
         }
     } else if lines.lines.len() >= 2 {
         let marker = lines.marker.as_deref().unwrap_or("… [truncated]");
         let one = fit_with_suffix(f, &lines.lines[0], 12.5, limit, marker);
-        draw_approval_line(p, f, &one, Some(marker), (text_x, bar_y + 21.), a, s.ink);
+        draw_approval_line(p, f, &one, Some(marker), (text_x, bar_y + 21.), a, s);
     } else {
         draw_approval_line(
             p,
@@ -677,7 +678,7 @@ pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
             lines.marker.as_deref(),
             (text_x, bar_y + 21.),
             a,
-            s.ink,
+            s,
         );
     }
     b.approval_text_rect = Some((text_x - 4., bar_y + 2., limit + 8., bar_h - 4.));

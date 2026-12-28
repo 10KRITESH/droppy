@@ -242,8 +242,48 @@ pub fn benchmark() -> Result<()> {
     Ok(())
 }
 
+/// Render only sample content. Neither a Wayland connection nor live chat data
+/// is needed to preview a candidate appearance in the settings process.
+pub fn settings_preview(mut style: Style, expanded: bool) -> Result<(u32, u32, Vec<u8>)> {
+    let data = font::load()?;
+    let mut face = font::Font::new(&data)?;
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).context("Allocate settings preview")?;
+    let now = Instant::now();
+    style.speed = 0.;
+    let mut ui = Ui::new(style, now);
+    if expanded {
+        ui.insert(now, "Hey Pip");
+        ui.submitted(now);
+        ui.answered("How can I help?".into(), false);
+    }
+    let bounds = render::Layout::default().draw(&mut canvas, &mut face, &ui, now);
+    let crop = render::Damage::from_bounds(bounds);
+    // PNG takes straight alpha, while tiny-skia paints premultiplied pixels.
+    let mut rgba = Vec::with_capacity((crop.w * crop.h * 4) as usize);
+    for y in crop.y..crop.y + crop.h {
+        let start = (y * WIDTH + crop.x) as usize;
+        for pixel in &canvas.pixels()[start..start + crop.w as usize] {
+            let c = pixel.demultiply();
+            rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+        }
+    }
+    Ok((crop.w, crop.h, rgba))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_previews_crop_the_transparent_canvas() {
+        let (cw, ch, compact) = super::settings_preview(super::Style::load(), false).unwrap();
+        let (w, h, expanded) = super::settings_preview(super::Style::load(), true).unwrap();
+        assert!(cw < w && ch < h && w <= super::WIDTH && h < super::HEIGHT);
+        for (width, height, bytes) in [(cw, ch, compact), (w, h, expanded)] {
+            assert_eq!(bytes.len(), (width * height * 4) as usize);
+            assert_eq!(bytes[3], 0);
+            assert!(bytes.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        }
+    }
+
     #[test]
     fn preview_requires_explicit_directory() {
         assert!(super::preview(None).is_err());

@@ -1,16 +1,32 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <title>Dropy</title>
-  <defs>
-    <linearGradient id="sky" x1="20%" y1="12%" x2="77%" y2="94%">
-      <stop stop-color="#57F4FC"/>
-      <stop offset=".52" stop-color="#609DFF"/>
-      <stop offset="1" stop-color="#9966FF"/>
-    </linearGradient>
-  </defs>
-  <path fill="url(#sky)" d="M119 46C154 46 183 34 205 19C215 12 225 17 225 30V127C225 185 181 228 119 228A91 91 0 0 1 119 46Z"/>
-  <path fill="#FFFFFF" fill-opacity=".29" d="M45 123C50 87 80 62 117 62C132 62 146 60 159 56C133 79 78 65 45 123Z"/>
-  <g fill="#101532">
-    <rect x="86" y="102" width="32" height="62" rx="16"/>
-    <rect x="148" y="102" width="32" height="62" rx="16"/>
-  </g>
+<title>Dropy · Glass Pip</title>
+<defs>
+<path id="drop" d="M119 46C154 46 183 34 205 19C215 12 225 17 225 30V127C225 185 181 228 119 228A91 91 0 0 1 119 46Z"/>
+<linearGradient id="base" x1="26%" y1="10%" x2="68%" y2="98%">
+<stop stop-color="#94ffff"/><stop offset=".26" stop-color="#49caff"/><stop offset=".61" stop-color="#376af7"/><stop offset=".86" stop-color="#7842ef"/><stop offset="1" stop-color="#f08aff"/>
+</linearGradient>
+<radialGradient id="pool" cx=".48" cy=".43" r=".58">
+<stop stop-color="#c1ffff" stop-opacity=".44"/><stop offset=".65" stop-color="#57adff" stop-opacity=".05"/><stop offset=".87" stop-color="#3413ac" stop-opacity=".34"/><stop offset="1" stop-color="#fff" stop-opacity=".4"/>
+</radialGradient>
+<linearGradient id="lip" x2=".22" y2="1">
+<stop stop-color="#fff"/><stop offset=".5" stop-color="#74ffff"/><stop offset=".8" stop-color="#a589ff"/><stop offset="1" stop-color="#ffbaff"/>
+</linearGradient>
+<linearGradient id="glint" x1=".4" y1="0" x2=".54" y2="1">
+<stop stop-color="white" stop-opacity=".97"/><stop offset=".48" stop-color="#d6ffff" stop-opacity=".48"/><stop offset="1" stop-color="#a9fdff" stop-opacity="0"/>
+</linearGradient>
+<linearGradient id="wave" x1="0" y1="1" x2="1" y2=".35">
+<stop stop-color="#86faff"/><stop offset=".48" stop-color="#9690ff" stop-opacity=".2"/><stop offset="1" stop-color="#ffc3ff"/>
+</linearGradient>
+<linearGradient id="ink" x2="0" y2="1"><stop stop-color="#101032"/><stop offset="1" stop-color="#19255a"/></linearGradient>
+</defs>
+<use href="#drop" fill="url(#base)"/>
+<use href="#drop" fill="url(#pool)" stroke="url(#lip)" stroke-width="2.5"/>
+<path fill="url(#glint)" d="M39 134C36 96 72 55 121 54C161 53 190 41 208 27C215 22 219 26 217 34C209 75 179 79 120 90C75 99 61 139 39 134Z"/>
+<path fill="url(#wave)" opacity=".8" d="M41 163C70 226 178 235 217 134C212 187 167 220 119 220C79 220 49 194 41 163Z"/>
+<path fill="none" stroke="white" stroke-linecap="round" stroke-width="6" opacity=".9" d="M55 100Q69 75 98 68"/>
+<circle fill="white" cx="111" cy="65" r="3" opacity=".86"/>
+<g fill="url(#ink)" stroke="#bcfaff" stroke-opacity=".35" stroke-width="1.5">
+<rect x="86" y="102" width="32" height="62" rx="16"/>
+<rect x="148" y="102" width="32" height="62" rx="16"/>
+</g>
 </svg>

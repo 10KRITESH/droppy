@@ -19,6 +19,7 @@ impl View {
         comp: &wl_compositor::WlCompositor,
         manager: &shell::ZwlrLayerShellV1,
         q: &QueueHandle<State>,
+        margin_top: i32,
     ) -> Result<Self> {
         let fd = memfd_create(
             "dropy-pixels",
@@ -53,6 +54,7 @@ impl View {
         panel.set_exclusive_zone(-1);
         panel.set_keyboard_interactivity(layer::KeyboardInteractivity::Exclusive);
         panel.set_size(WIDTH, HEIGHT);
+        panel.set_margin(margin_top, 0, 0, 0);
         surface.commit();
         Ok(Self {
             surface,
@@ -60,6 +62,10 @@ impl View {
             buffers,
             pixels,
         })
+    }
+    pub fn set_margin_top(&self, margin_top: i32) {
+        self.panel.set_margin(margin_top, 0, 0, 0);
+        self.surface.commit();
     }
 }
 impl Drop for View {

@@ -1,5 +1,7 @@
 //! Event-loop helpers for frame submission, background polling, timeouts, and IPC.
 use super::*;
+use crate::worker::Worker;
+use std::process::{Command, Stdio};
 
 impl State {
     fn caret_blink_deadline(&self, now: Instant) -> Option<Instant> {
@@ -8,6 +10,50 @@ impl State {
                 now + Duration::from_millis(530)
                     .saturating_sub(now.saturating_duration_since(self.caret_timer))
             })
+    }
+
+    pub(super) fn open_settings(&mut self, now: Instant) {
+        if self.settings.is_some() {
+            self.app.ui.notify("Settings is already open");
+            return;
+        }
+        let Ok(path) = std::env::current_exe().map(|exe| exe.with_file_name("dropy-settings"))
+        else {
+            self.app.ui.notify("Cannot locate Dropy Settings");
+            return;
+        };
+        if !path.is_file() {
+            self.app.ui.notify("Dropy Settings is not installed");
+            return;
+        }
+        // Keep the independent settings window alive if the overlay exits.
+        match Worker::spawn("dropy-settings", move || {
+            Command::new(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }) {
+            Ok(worker) => {
+                self.settings = Some(worker);
+                self.dismiss(now);
+            }
+            Err(_) => self.app.ui.notify("Cannot launch Dropy Settings"),
+        }
+    }
+
+    fn check_helpers(&mut self) {
+        if self.settings.as_ref().is_some_and(Worker::is_finished)
+            && let Some(worker) = self.settings.take()
+            && !worker.join().unwrap_or(false)
+        {
+            crate::log::line("settings: launch failed or window exited with an error");
+        }
+        if self.notification.as_ref().is_some_and(Worker::is_finished)
+            && let Some(worker) = self.notification.take()
+        {
+            let _ = worker.join();
+        }
     }
 
     pub(super) fn tick_background(&mut self, view_present: bool, now: Instant) {
@@ -42,7 +88,23 @@ impl State {
             self.app.ui.caret_on = !self.app.ui.caret_on;
             self.app.dirty = true;
         }
+        self.check_helpers();
+        let waiting = self.app.ui.chat.waiting;
+        let approval = self.app.ui.chat.approval.as_ref().map(|a| a.id);
         self.app.check_job();
+        // Only notify on transitions. Never pass model, message or tool data to the desktop.
+        if self.notification.is_none()
+            && let Some(text) = self.background_notice(view_present, waiting, approval)
+        {
+            self.notification = Worker::spawn("dropy-notify", move || {
+                let mut cmd = Command::new("notify-send");
+                cmd.args(["--app-name=Dropy", "Dropy", text]);
+                if crate::agy::run_stdout_bounded(cmd, 1024, Duration::from_secs(3)).is_err() {
+                    crate::log::line("notifications: notify-send failed");
+                }
+            })
+            .ok();
+        }
         self.app.check_models();
         // Warm once per conversation. An idle failure is retried only on submission.
         if view_present
@@ -62,6 +124,35 @@ impl State {
             self.press(key);
             self.repeat = self.period.map(|delay| (key, now + delay));
         }
+    }
+
+    pub(super) fn background_notice(
+        &self,
+        view_present: bool,
+        was_waiting: bool,
+        previous_approval: Option<u64>,
+    ) -> Option<&'static str> {
+        let ui = &self.app.ui;
+        if (view_present && !ui.closing()) || !was_waiting {
+            return None;
+        }
+        if !ui.chat.waiting {
+            return self
+                .app
+                .config
+                .notify_on_finish
+                .then_some("Background task ended");
+        }
+        if self.app.config.notify_on_permission
+            && ui
+                .chat
+                .approval
+                .as_ref()
+                .is_some_and(|a| previous_approval != Some(a.id))
+        {
+            return Some("A task needs your approval");
+        }
+        None
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -215,6 +306,21 @@ impl State {
         .and_then(|duration| Timespec::try_from(duration).ok())
     }
 
+    pub(super) fn apply_live_settings(&mut self, cfg: crate::config::Config) {
+        // Startup approval policy and auto-capture mode do not change a running session.
+        self.app.ui.style = configured_style(&cfg);
+        self.app.config.appearance = cfg.appearance;
+        self.app.config.start_expanded = cfg.start_expanded;
+        self.app.config.notify_on_finish = cfg.notify_on_finish;
+        self.app.config.notify_on_permission = cfg.notify_on_permission;
+        self.app.config.camera_mode = cfg.camera_mode;
+        self.app.config.jpeg_quality = cfg.jpeg_quality;
+        self.app.config.escape_mode = cfg.escape_mode;
+        self.app.config.permission_timeout_mins = cfg.permission_timeout_mins;
+        self.app.apply_permission_timeout();
+        self.app.dirty = true;
+    }
+
     pub(super) fn handle_ipc(
         &mut self,
         incoming: ipc::Command,
@@ -222,6 +328,13 @@ impl State {
         capturing: bool,
     ) -> ipc::Reply {
         match incoming {
+            ipc::Command::Reload => {
+                let (Some(cfg), _) = crate::config::Config::load_with_reason() else {
+                    return ipc::Reply::Busy;
+                };
+                self.apply_live_settings(cfg);
+                ipc::Reply::Ok
+            }
             ipc::Command::Quit => {
                 self.done = true;
                 ipc::Reply::Ok
@@ -244,7 +357,10 @@ impl State {
                     let (cfg, reason) = crate::config::Config::load_with_reason();
                     let config_ok = cfg.is_some();
                     self.app.reload_config_with_reason(cfg, reason);
-                    self.app.ui.style = Style::load();
+                    self.app.ui.style = configured_style(&self.app.config);
+                    if self.app.config.start_expanded {
+                        self.app.ui.set_expanded(Instant::now(), true);
+                    }
                     self.pending_capture = capture_request(incoming, &self.app.config, config_ok);
                     if self.pending_capture.is_none() {
                         if self.app.job.is_none() {

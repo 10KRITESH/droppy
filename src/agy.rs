@@ -434,6 +434,9 @@ impl Job {
     pub fn has_always_allow(&self) -> bool {
         self.protocol.has_always_allow()
     }
+    pub fn set_permission_timeout(&mut self, timeout: Duration) {
+        self.protocol.set_permission_timeout(timeout);
+    }
     pub fn pending(&self) -> bool {
         !self.unsent.is_empty()
     }

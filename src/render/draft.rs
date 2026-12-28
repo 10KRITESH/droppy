@@ -118,7 +118,17 @@ impl Layout {
                 x + 6.,
                 y + 5.5,
                 16.,
-                &paint(s.ink, alpha * if s.contrast { 0.85 } else { 0.42 }),
+                &paint(
+                    s.ink,
+                    alpha
+                        * if s.contrast {
+                            0.85
+                        } else if s.material.is_some() {
+                            0.72
+                        } else {
+                            0.42
+                        },
+                ),
             );
         }
         if d.range().is_empty() && ui.caret_on {
@@ -128,7 +138,14 @@ impl Layout {
                 dy + caret - 9.5,
                 1.6,
                 19.5,
-                &paint([82, 165, 255], alpha),
+                &paint(
+                    if s.material.is_some() {
+                        s.blue
+                    } else {
+                        [82, 165, 255]
+                    },
+                    alpha,
+                ),
             )
         }
     }

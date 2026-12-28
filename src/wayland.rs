@@ -53,6 +53,8 @@ use crate::focus::{
 };
 struct State {
     app: crate::app::App,
+    settings: Option<crate::worker::Worker<bool>>,
+    notification: Option<crate::worker::Worker<()>>,
     grab_cleared: bool,
     focus_gen: u64,
     frame_gen: u64,
@@ -94,6 +96,21 @@ fn capture_request(
     }
 }
 
+fn configured_style(config: &crate::config::Config) -> Style {
+    let style = Style::load();
+    match &config.appearance {
+        Some(appearance) => style.with_appearance(appearance),
+        None => style,
+    }
+}
+
+fn configured_top_margin(config: &crate::config::Config) -> i32 {
+    config
+        .appearance
+        .as_ref()
+        .map_or(0, |a| i32::from(a.top_margin.min(80).saturating_sub(16)))
+}
+
 fn apply_initial_config(
     app: &mut crate::app::App,
     config: crate::config::Config,
@@ -101,19 +118,22 @@ fn apply_initial_config(
 ) {
     app.config = config;
     app.set_approval(app.config.auto_approve_default);
+    if app.config.start_expanded {
+        app.ui.set_expanded(Instant::now(), true);
+    }
     if let Some(reason) = reason {
         app.ui.notify(reason);
     }
 }
 
-fn recreate_view<F: Fn() -> Result<View>>(
+fn recreate_view<F: Fn(i32) -> Result<View>>(
     create_view: &F,
     st: &mut State,
     view: &mut Option<View>,
     now: Instant,
     context: &str,
 ) -> bool {
-    match create_view() {
+    match create_view(configured_top_margin(&st.app.config)) {
         Ok(recreated) => {
             *view = Some(recreated);
             st.app.dirty = true;
@@ -134,6 +154,9 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let mut ipc_server = match ipc::open(Path::new(&dir), cmd)? {
         ipc::OpenOutcome::Owner(server) => server,
         ipc::OpenOutcome::Forwarded(reply) => {
+            if cmd == ipc::Command::Reload && reply == ipc::Reply::Busy {
+                anyhow::bail!("Dropy could not reload settings");
+            }
             if matches!(cmd, ipc::Command::Status) || matches!(reply, ipc::Reply::Busy) {
                 println!("{}", serde_json::to_string(&reply)?);
             }
@@ -156,23 +179,24 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let grab_manager: Option<GrabManager> = globals.bind(&q, 1..=1, ()).ok();
     let mut focus: Option<grab::HyprlandFocusGrabV1> = None;
 
-    let create_view = || View::new(&shm, &comp, &manager, &q);
+    let create_view = |margin_top: i32| View::new(&shm, &comp, &manager, &q, margin_top);
     let (loaded_config, config_reason) = crate::config::Config::load_with_reason();
     let initial_config_ok = loaded_config.is_some();
     let initial_config = loaded_config.unwrap_or_default();
+    let initial_top_margin = configured_top_margin(&initial_config);
     let initial_capture_req = capture_request(cmd, &initial_config, initial_config_ok);
     let mut starting = initial_capture_req.is_some();
     let mut capture: Option<crate::worker::Worker<crate::capture::CaptureOutcome>> = None;
     let mut was_hidden = false;
     let mut view = initial_capture_req
         .is_none()
-        .then(create_view)
+        .then(|| create_view(initial_top_margin))
         .transpose()?;
     queue.flush()?;
     let data = font::load()?;
     let mut face = font::Font::new(&data)?;
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).context("Allocate canvas")?;
-    let mut st = State::new(Ui::new(Style::load(), Instant::now()));
+    let mut st = State::new(Ui::new(configured_style(&initial_config), Instant::now()));
     apply_initial_config(&mut st.app, initial_config, config_reason);
     st.pending_capture = initial_capture_req;
     st.app.ui.picker = crate::models::Picker::load();
@@ -312,6 +336,8 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             fds[1] = PollFd::new(&ipc_server.listener, PollFlags::IN);
             let mut nfds = 2usize;
             for ready in [
+                st.settings.as_ref().map(|w| &w.ready),
+                st.notification.as_ref().map(|w| &w.ready),
                 st.app.saving.as_ref().map(|w| &w.ready),
                 st.app.stopping.as_ref().map(|w| &w.ready),
                 capture.as_ref().map(|w| &w.ready),
@@ -366,8 +392,15 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
             if !fds[1].revents().is_empty() || ipc_server.pending() {
                 let view_present = view.is_some();
                 let capturing = capture.is_some();
+                let prev_margin = configured_top_margin(&st.app.config);
                 ipc_server
                     .poll_commands(|incoming| st.handle_ipc(incoming, view_present, capturing));
+                let next_margin = configured_top_margin(&st.app.config);
+                if next_margin != prev_margin
+                    && let Some(ref v) = view
+                {
+                    v.set_margin_top(next_margin);
+                }
             }
             if view.is_none()
                 && capture.is_none()
@@ -481,6 +514,8 @@ impl State {
     fn new(ui: Ui) -> Self {
         Self {
             app: crate::app::App::new(ui),
+            settings: None,
+            notification: None,
             grab_cleared: false,
             focus_gen: 0,
             frame_gen: 0,

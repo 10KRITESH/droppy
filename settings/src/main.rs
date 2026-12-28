@@ -1,0 +1,850 @@
+//! Standalone settings process. Keep the GPUI dependency graph out of Dropy.
+mod appearance;
+#[path = "../../src/config.rs"]
+mod config;
+mod pages;
+mod persistence;
+mod preview;
+mod theme;
+mod wallpaper;
+
+mod log {
+    pub fn line(message: &str) {
+        eprintln!("{message}");
+    }
+}
+
+use config::{Appearance, CameraMode, Config, EscapeMode, Material, ScreenMode};
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        ActiveTheme, Disableable, Icon, Sizable,
+        alert::Alert,
+        button::*,
+        input::{Input, InputEvent, InputState},
+        kbd::Kbd,
+        slider::{Slider, SliderEvent, SliderState},
+        switch::Switch,
+        tag::Tag,
+        tooltip::Tooltip,
+    },
+    prelude::*,
+    *,
+};
+use preview::{Request, texture};
+use std::{sync::Arc, time::Duration};
+
+const MAX_UNDO: usize = 20;
+
+actions!(
+    dropy_settings,
+    [FocusSearch, ApplySettings, UndoChange, ClearSearch]
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SliderId {
+    Opacity = 0,
+    Blur = 1,
+    CornerRadius = 2,
+    Shadow = 3,
+    TopMargin = 4,
+    AnimationSpeed = 5,
+    JpegQuality = 6,
+    MaxImageWidth = 7,
+    PermissionTimeout = 8,
+}
+
+const SLIDER_COUNT: usize = 9;
+const ALL_SLIDERS: [SliderId; SLIDER_COUNT] = [
+    SliderId::Opacity,
+    SliderId::Blur,
+    SliderId::CornerRadius,
+    SliderId::Shadow,
+    SliderId::TopMargin,
+    SliderId::AnimationSpeed,
+    SliderId::JpegQuality,
+    SliderId::MaxImageWidth,
+    SliderId::PermissionTimeout,
+];
+
+impl SliderId {
+    fn spec(self) -> (f32, f32, f32) {
+        match self {
+            SliderId::Opacity => (0., 100., 1.),
+            SliderId::Blur => (0., 64., 1.),
+            SliderId::CornerRadius => (16., 32., 1.),
+            SliderId::Shadow => (0., 100., 1.),
+            SliderId::TopMargin => (0., 80., 2.),
+            SliderId::AnimationSpeed => (0., 200., 5.),
+            SliderId::JpegQuality => (60., 95., 1.),
+            SliderId::MaxImageWidth => (640., 3840., 10.),
+            SliderId::PermissionTimeout => (2., 30., 1.),
+        }
+    }
+
+    pub(crate) fn unit(self) -> &'static str {
+        match self {
+            SliderId::Opacity | SliderId::Shadow | SliderId::AnimationSpeed => "%",
+            SliderId::Blur | SliderId::CornerRadius | SliderId::TopMargin => "px",
+            SliderId::JpegQuality => "%",
+            SliderId::MaxImageWidth => "px",
+            SliderId::PermissionTimeout => "min",
+        }
+    }
+
+    pub(crate) fn default_value(self) -> f32 {
+        let a = Appearance::default();
+        let c = Config::default();
+        match self {
+            SliderId::Opacity => a.opacity as f32,
+            SliderId::Blur => a.blur as f32,
+            SliderId::CornerRadius => a.corner_radius as f32,
+            SliderId::Shadow => a.shadow as f32,
+            SliderId::TopMargin => a.top_margin as f32,
+            SliderId::AnimationSpeed => a.animation_speed as f32,
+            SliderId::JpegQuality => c.jpeg_quality as f32,
+            SliderId::MaxImageWidth => c.max_image_width as f32,
+            SliderId::PermissionTimeout => c.permission_timeout_mins as f32,
+        }
+    }
+
+    fn affects_preview(self) -> bool {
+        matches!(
+            self,
+            SliderId::Opacity | SliderId::Blur | SliderId::CornerRadius | SliderId::Shadow
+        )
+    }
+
+    fn read_from(self, cfg: &Config) -> f32 {
+        let a = cfg.appearance.as_ref().cloned().unwrap_or_default();
+        match self {
+            SliderId::Opacity => a.opacity as f32,
+            SliderId::Blur => a.blur as f32,
+            SliderId::CornerRadius => a.corner_radius as f32,
+            SliderId::Shadow => a.shadow as f32,
+            SliderId::TopMargin => a.top_margin as f32,
+            SliderId::AnimationSpeed => a.animation_speed as f32,
+            SliderId::JpegQuality => cfg.jpeg_quality as f32,
+            SliderId::MaxImageWidth => cfg.max_image_width as f32,
+            SliderId::PermissionTimeout => cfg.permission_timeout_mins as f32,
+        }
+    }
+
+    fn write_to(self, settings: &mut Settings, raw: f32) -> bool {
+        let n = raw.round();
+        let changed = (self.read_from(&settings.draft) - n).abs() >= 0.5;
+        if !changed {
+            return false;
+        }
+        match self {
+            SliderId::Opacity => settings.appearance().opacity = n as u8,
+            SliderId::Blur => settings.appearance().blur = n as u8,
+            SliderId::CornerRadius => settings.appearance().corner_radius = n as u8,
+            SliderId::Shadow => settings.appearance().shadow = n as u8,
+            SliderId::TopMargin => settings.appearance().top_margin = n as u8,
+            SliderId::AnimationSpeed => settings.appearance().animation_speed = n as u8,
+            SliderId::JpegQuality => settings.draft.jpeg_quality = n as u8,
+            SliderId::MaxImageWidth => settings.draft.max_image_width = n as u32,
+            SliderId::PermissionTimeout => settings.draft.permission_timeout_mins = n as u8,
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Appearance,
+    General,
+    Accessibility,
+    Capture,
+    Privacy,
+    Notifications,
+    Keys,
+}
+
+use Page::*;
+
+// Grouped with quiet spatial breaks instead of uppercase eyebrow labels.
+const NAV_SECTIONS: [&[Page]; 3] = [
+    &[Appearance, General, Accessibility],
+    &[Capture, Privacy],
+    &[Notifications, Keys],
+];
+
+impl Page {
+    fn info(self) -> (&'static str, IconName, &'static str) {
+        match self {
+            Appearance => (
+                "Appearance",
+                IconName::Paintbrush,
+                "material glass smoke clear frost opal wallpaper blur opacity radius shadow margin speed animation accent color theme",
+            ),
+            General => (
+                "General",
+                IconName::Settings,
+                "open expanded compact startup escape cancel hide background task model chat reload config",
+            ),
+            Accessibility => (
+                "Accessibility",
+                IconName::Accessibility,
+                "reduce motion animation speed high contrast opaque",
+            ),
+            Capture => (
+                "Screenshots",
+                IconName::Camera,
+                "capture region window monitor camera button default jpeg quality compression attachments size width manual resolution",
+            ),
+            Privacy => (
+                "Privacy",
+                IconName::Shield,
+                "safe mode auto approve permission timeout ignore protected windows exclusions rule test matcher",
+            ),
+            Notifications => (
+                "Notifications",
+                IconName::Bell,
+                "background tasks finish permission alerts notify",
+            ),
+            Keys => (
+                "Shortcuts",
+                IconName::Keyboard,
+                "keyboard keys paste copy chat model region search save undo",
+            ),
+        }
+    }
+}
+
+struct Settings {
+    page: Page,
+    draft: Config,
+    saved: Config,
+    history: Vec<Config>,
+    load_error: Option<&'static str>,
+    message: String,
+    search: Entity<InputState>,
+    rule: Entity<InputState>,
+    rule_test: Entity<InputState>,
+    sliders: [Entity<SliderState>; SLIDER_COUNT],
+    pip: Arc<RenderImage>,
+    expanded: bool,
+    wallpaper: usize,
+    preview: Option<Arc<RenderImage>>,
+    preview_error: Option<String>,
+    overlay_running: Option<bool>,
+    checking_overlay: bool,
+    pending: Option<Task<()>>,
+    saving: bool,
+    root_focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Settings {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (loaded, load_error) = Config::load_with_reason();
+        let saved = loaded.unwrap_or_default();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
+        let rule =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Window title or app class"));
+        let rule_test =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. KeePassXC — vault.kdbx"));
+        let mut subscriptions = vec![
+            cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&rule, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe(&rule_test, |_, _, _: &InputEvent, cx| cx.notify()),
+        ];
+        let sliders = ALL_SLIDERS.map(|id| {
+            let (min, max, step) = id.spec();
+            let value = id.read_from(&saved);
+            cx.new(|_| {
+                SliderState::new()
+                    .min(min)
+                    .max(max)
+                    .step(step)
+                    .default_value(value)
+            })
+        });
+        for id in ALL_SLIDERS {
+            let slider = &sliders[id as usize];
+            let sub = cx.subscribe(slider, move |this, _, event: &SliderEvent, cx| {
+                if let SliderEvent::Change(value) = event {
+                    if !id.write_to(this, value.start()) {
+                        return;
+                    }
+                    if id.affects_preview() {
+                        this.refresh(cx);
+                    }
+                    cx.notify();
+                }
+            });
+            subscriptions.push(sub);
+        }
+        let pip = texture(
+            image::load_from_memory(include_bytes!("../../assets/dropy-44.png"))
+                .expect("embedded Pip image")
+                .into_rgba8(),
+        );
+        let root_focus = cx.focus_handle();
+        let mut this = Self {
+            page: Page::Appearance,
+            draft: saved.clone(),
+            saved,
+            history: Vec::new(),
+            load_error,
+            message: String::new(),
+            search,
+            rule,
+            rule_test,
+            sliders,
+            pip,
+            expanded: true,
+            wallpaper: 0,
+            preview: None,
+            preview_error: None,
+            overlay_running: None,
+            checking_overlay: false,
+            pending: None,
+            saving: false,
+            root_focus,
+            _subscriptions: subscriptions,
+        };
+        this.refresh(cx);
+        this.check_overlay(cx);
+        this
+    }
+
+    pub(crate) fn appearance_ref(&self) -> Appearance {
+        self.draft.appearance.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn appearance(&mut self) -> &mut Appearance {
+        self.draft
+            .appearance
+            .get_or_insert_with(Appearance::default)
+    }
+
+    pub(crate) fn push_undo(&mut self) {
+        if self.history.last() == Some(&self.draft) {
+            return;
+        }
+        if self.history.len() >= MAX_UNDO {
+            self.history.remove(0);
+        }
+        self.history.push(self.draft.clone());
+    }
+
+    pub(crate) fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prev) = self.history.pop() else {
+            return;
+        };
+        self.draft = prev;
+        self.message.clear();
+        self.sync_controls(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_slider(
+        &mut self,
+        id: SliderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let default = id.default_value();
+        if (id.read_from(&self.draft) - default).abs() < 0.5 {
+            return;
+        }
+        self.push_undo();
+        id.write_to(self, default);
+        self.sliders[id as usize].update(cx, |s, cx| s.set_value(default, window, cx));
+        if id.affects_preview() {
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for id in ALL_SLIDERS {
+            let value = id.read_from(&self.draft);
+            self.sliders[id as usize].update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+        self.refresh(cx);
+    }
+
+    fn check_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.checking_overlay {
+            return;
+        }
+        self.checking_overlay = true;
+        cx.spawn(async move |this, cx| {
+            let running = cx
+                .background_executor()
+                .spawn(async move { preview::overlay_running() })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.checking_overlay = false;
+                s.overlay_running = Some(running);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let request = Request {
+            appearance: self.draft.appearance.clone(),
+            expanded: self.expanded,
+            wallpaper: self.wallpaper,
+        };
+        // Replacing the task cancels queued slider updates. Never spawn per pixel.
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(85))
+                .await;
+            let output = cx
+                .background_executor()
+                .spawn(async move { request.render() })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(old) = s.preview.take() {
+                    cx.drop_image(old, None);
+                }
+                match output {
+                    Ok(image) => {
+                        s.preview = Some(image);
+                        s.preview_error = None;
+                    }
+                    Err(e) => s.preview_error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn apply(&mut self, cx: &mut Context<Self>) {
+        if self.saving || self.load_error.is_some() || self.draft == self.saved {
+            return;
+        }
+        let next = self.draft.clone();
+        let previous = self.saved.clone();
+        self.saving = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    next.save(&previous)?;
+                    let reloaded = preview::overlay()
+                        .and_then(|mut cmd| Ok(cmd.arg("--reload").status()?.success()))
+                        .unwrap_or(false);
+                    Ok::<_, anyhow::Error>((next, reloaded))
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.saving = false;
+                s.message = match result {
+                    Ok((next, true)) => {
+                        s.saved = next;
+                        "Saved and applied".into()
+                    }
+                    Ok((next, false)) => {
+                        s.saved = next;
+                        "Saved. Restart Dropy to apply.".into()
+                    }
+                    Err(e) => format!("Couldn’t save · {e}"),
+                };
+                s.check_overlay(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_sidebar(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let query = self.search.read(cx).value().to_lowercase();
+        let trimmed = query.trim();
+
+        let mut nav = v_flex()
+            .id("sidebar-nav")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_0p5();
+        let mut any = false;
+        let mut first_section = true;
+
+        for pages in NAV_SECTIONS {
+            let matching: Vec<Page> = pages
+                .iter()
+                .copied()
+                .filter(|p| {
+                    let (name, _, words) = p.info();
+                    trimmed.is_empty() || format!("{name} {words}").to_lowercase().contains(trimmed)
+                })
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            if !first_section {
+                nav = nav.child(div().mx_2().my_2().h(px(1.)).bg(theme.sidebar_border));
+            }
+            first_section = false;
+            any = true;
+
+            for page in matching {
+                let (name, icon, _) = page.info();
+                let active = self.page == page;
+                let auto_on = page == Page::Privacy && self.draft.auto_approve_default;
+                let mut item = h_flex()
+                    .id(("nav", page as usize))
+                    .gap_2p5()
+                    .h_8()
+                    .px_2p5()
+                    .rounded(theme.radius)
+                    .text_sm()
+                    .when(active, |d| {
+                        d.bg(theme.sidebar_accent)
+                            .text_color(theme.sidebar_accent_foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!active, |d| {
+                        d.text_color(theme.sidebar_foreground)
+                            .hover(|d| d.bg(theme.muted).text_color(theme.foreground))
+                    })
+                    .child(Icon::new(icon).small())
+                    .child(div().flex_1().child(name))
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        s.page = page;
+                        s.search
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        cx.notify();
+                    }));
+                if auto_on {
+                    item = item.child(Tag::warning().outline().small().child("Auto"));
+                }
+                nav = nav.child(item);
+            }
+        }
+        if !any {
+            nav = nav.child(
+                div()
+                    .px_2p5()
+                    .py_4()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("No matches"),
+            );
+        }
+
+        let (status_color, status_label) = match self.overlay_running {
+            Some(true) => (theme.success, "Running"),
+            Some(false) => (theme.muted_foreground, "Stopped"),
+            None => (theme.muted_foreground, "Checking…"),
+        };
+
+        let status_action = if self.overlay_running == Some(false) {
+            Button::new("open-overlay")
+                .ghost()
+                .xsmall()
+                .label("Open")
+                .on_click(cx.listener(|s, _, _, cx| {
+                    let _ = preview::open_overlay();
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(450))
+                            .await;
+                        let _ = this.update(cx, |s, cx| s.check_overlay(cx));
+                    })
+                    .detach();
+                    s.overlay_running = None;
+                    cx.notify();
+                }))
+        } else {
+            Button::new("refresh-overlay-status")
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::RefreshCw).small())
+                .accessibility_label("Refresh Dropy status")
+                .tooltip("Refresh status")
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.check_overlay(cx);
+                    cx.notify();
+                }))
+        };
+
+        v_flex()
+            .w(rems(13.5))
+            .flex_none()
+            .h_full()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .px_3()
+                    .pt_4()
+                    .pb_2()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_2p5()
+                            .px_1p5()
+                            .pb_1()
+                            .child(img(self.pip.clone()).size_7())
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Dropy"),
+                            ),
+                    )
+                    .child(
+                        Input::new(&self.search)
+                            .prefix(Icon::new(IconName::Search).small())
+                            .cleanable(true),
+                    )
+                    .child(nav),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .justify_between()
+                    .px_4()
+                    .py_2p5()
+                    .border_t_1()
+                    .border_color(theme.sidebar_border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().size_1p5().rounded_full().bg(status_color))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(status_label),
+                            ),
+                    )
+                    .child(status_action),
+            )
+    }
+}
+
+pub(crate) fn h_flex() -> Div {
+    div().flex().flex_row().items_center()
+}
+
+pub(crate) fn v_flex() -> Div {
+    div().flex().flex_col()
+}
+
+pub(crate) fn surface_group(cx: &App) -> Div {
+    let theme = cx.theme();
+    v_flex()
+        .rounded(theme.radius)
+        .bg(theme.group_box)
+        .border_1()
+        .border_color(theme.border)
+        .overflow_hidden()
+}
+
+pub(crate) fn hint(cx: &App, label: impl Into<SharedString>) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(label.into())
+}
+
+pub(crate) fn section_title(cx: &App, text: &'static str) -> Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}
+
+impl Render for Settings {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (title, _, _) = self.page.info();
+        let dirty = self.saved != self.draft;
+        let can_undo = !self.history.is_empty();
+        let is_error = self.load_error.is_some() || self.message.starts_with("Couldn’t save");
+
+        let status = if let Some(reason) = self.load_error {
+            reason.to_string()
+        } else if self.saving {
+            "Saving…".into()
+        } else if dirty && !self.message.starts_with("Couldn’t save") {
+            "Unsaved changes".into()
+        } else {
+            self.message.clone()
+        };
+
+        let mut body = v_flex().w_full().max_w(rems(45.)).mx_auto().gap_5();
+        if let Some(err) = self.load_error {
+            body = body.child(
+                Alert::error("config-load-error", err)
+                    .title("Couldn’t load config.toml")
+                    .visible(true),
+            );
+        }
+        body = body.child(self.page_content(cx));
+
+        let header = h_flex()
+            .h(rems(3.25))
+            .flex_none()
+            .px_6()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+            .child(
+                div()
+                    .flex_1()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(title),
+            )
+            .child(
+                Button::new("close-settings")
+                    .ghost()
+                    .small()
+                    .icon(Icon::new(IconName::X))
+                    .accessibility_label("Close settings")
+                    .tooltip("Close")
+                    .on_click(|_, window, _| window.remove_window()),
+            );
+
+        let show_footer = dirty || self.saving || can_undo || !status.is_empty();
+        let footer = h_flex()
+            .flex_none()
+            .h(rems(3.25))
+            .gap_2()
+            .px_6()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(if is_error {
+                        theme.danger
+                    } else if dirty {
+                        theme.warning
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(status),
+            )
+            .when(can_undo, |d| {
+                d.child(
+                    Button::new("undo-settings")
+                        .ghost()
+                        .small()
+                        .label("Undo")
+                        .tooltip("Undo (Ctrl+Z)")
+                        .disabled(self.saving)
+                        .on_click(cx.listener(|s, _, window, cx| s.undo(window, cx))),
+                )
+            })
+            .when(dirty, |d| {
+                d.child(
+                    Button::new("discard-settings")
+                        .ghost()
+                        .small()
+                        .label("Discard")
+                        .disabled(self.saving)
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.push_undo();
+                            s.draft = s.saved.clone();
+                            s.message.clear();
+                            s.sync_controls(window, cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("apply-settings")
+                    .primary()
+                    .small()
+                    .label("Apply")
+                    .tooltip("Save and reload (Ctrl+S)")
+                    .disabled(!dirty || self.saving || self.load_error.is_some())
+                    .on_click(cx.listener(|s, _, _, cx| s.apply(cx))),
+            );
+
+        let content = v_flex()
+            .id(("page", self.page as usize))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_6()
+            .pt_1()
+            .pb_8()
+            .child(body);
+
+        h_flex()
+            .key_context("DropySettings")
+            .track_focus(&self.root_focus)
+            .on_action(cx.listener(|s, _: &FocusSearch, window, cx| {
+                s.search.read(cx).focus_handle(cx).focus(window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &ApplySettings, _, cx| {
+                s.apply(cx);
+            }))
+            .on_action(cx.listener(|s, _: &UndoChange, window, cx| {
+                s.undo(window, cx);
+            }))
+            .on_action(cx.listener(|s, _: &ClearSearch, window, cx| {
+                if !s.search.read(cx).value().is_empty() {
+                    s.search
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    s.root_focus.focus(window, cx);
+                    cx.notify();
+                }
+            }))
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(self.render_sidebar(cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(header)
+                    .child(content)
+                    .when(show_footer, |d| d.child(footer)),
+            )
+    }
+}
+
+fn main() {
+    gpui_kit::application()
+        .with_assets(assets::AllAssets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            theme::apply_graphite(cx);
+            cx.bind_keys([
+                KeyBinding::new("ctrl-k", FocusSearch, Some("DropySettings")),
+                KeyBinding::new("ctrl-s", ApplySettings, Some("DropySettings")),
+                KeyBinding::new("ctrl-z", UndoChange, Some("DropySettings")),
+                KeyBinding::new("escape", ClearSearch, Some("DropySettings")),
+            ]);
+            let bounds = Bounds::centered(None, size(px(940.), px(700.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(760.), px(540.))),
+                app_id: Some("dropy-settings".into()),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Dropy Settings".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Settings::new(window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+}

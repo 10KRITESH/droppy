@@ -118,6 +118,15 @@ impl App {
             self.dirty = true;
         }
         self.config = config.unwrap_or_default();
+        self.apply_permission_timeout();
+    }
+
+    pub fn apply_permission_timeout(&mut self) {
+        let timeout =
+            std::time::Duration::from_secs(u64::from(self.config.permission_timeout_mins) * 60);
+        if let Some(job) = self.job.as_mut() {
+            job.set_permission_timeout(timeout);
+        }
     }
 
     pub fn set_approval(&mut self, enabled: bool) {
@@ -137,11 +146,15 @@ impl App {
 
     pub fn ensure_session(&mut self) -> Result<()> {
         if self.job.is_none() {
-            self.job = Some(crate::agy::Job::start(
+            let mut job = crate::agy::Job::start(
                 &self.ui.picker.active.id,
                 self.conversation.as_deref(),
                 self.ui.auto_approve,
-            )?);
+            )?;
+            job.set_permission_timeout(std::time::Duration::from_secs(
+                u64::from(self.config.permission_timeout_mins) * 60,
+            ));
+            self.job = Some(job);
         }
         Ok(())
     }

@@ -64,6 +64,8 @@ const MAX_SCOPE_BYTES: usize = 16 * 1024;
 const MAX_DETAIL_CHARS: usize = 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(45);
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
+const MIN_PERMISSION_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+const MAX_PERMISSION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const PERMISSION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 fn valid_request_id(id: &Value) -> bool {
@@ -389,7 +391,6 @@ enum Block<'a> {
         data: &'a str,
     },
 }
-#[derive(Default)]
 pub(super) struct Protocol {
     images: bool,
     model: String,
@@ -399,10 +400,30 @@ pub(super) struct Protocol {
     queued: Option<(String, Option<Zeroizing<String>>)>,
     deadline: Option<Instant>,
     paused_remaining: Option<Duration>,
+    permission_timeout: Duration,
     permission_deadline: Option<Instant>,
     saw_text: bool,
     permission: Option<PendingPermission>,
     always_allow: HashSet<String>,
+}
+impl Default for Protocol {
+    fn default() -> Self {
+        Self {
+            images: false,
+            model: String::new(),
+            cwd: PathBuf::new(),
+            session: None,
+            next: 0,
+            queued: None,
+            deadline: None,
+            paused_remaining: None,
+            permission_timeout: PERMISSION_TIMEOUT,
+            permission_deadline: None,
+            saw_text: false,
+            permission: None,
+            always_allow: HashSet::new(),
+        }
+    }
 }
 fn write(out: &mut Vec<u8>, v: impl Serialize) -> Result<()> {
     const LIMIT: usize = 16 * 1024 * 1024;
@@ -464,6 +485,7 @@ impl Protocol {
             next: 1,
             deadline: Some(Instant::now() + SETUP_TIMEOUT),
             paused_remaining: None,
+            permission_timeout: PERMISSION_TIMEOUT,
             permission_deadline: None,
             saw_text: false,
             queued: None,
@@ -473,6 +495,16 @@ impl Protocol {
     }
     pub fn has_always_allow(&self) -> bool {
         !self.always_allow.is_empty()
+    }
+    pub fn set_permission_timeout(&mut self, timeout: Duration) {
+        let clamped = timeout.clamp(MIN_PERMISSION_TIMEOUT, MAX_PERMISSION_TIMEOUT);
+        self.permission_timeout = clamped;
+        if let Some(deadline) = self.permission_deadline.as_mut() {
+            let cap = Instant::now() + clamped;
+            if cap < *deadline {
+                *deadline = cap;
+            }
+        }
     }
     fn is_waiting(&self) -> bool {
         self.deadline.is_some() || self.paused_remaining.is_some()
@@ -599,7 +631,7 @@ impl Protocol {
         }
         let (title, detail, truncated_chars) = describe_tool(&parsed.tool_call);
         self.pause_deadline();
-        self.permission_deadline = Some(Instant::now() + PERMISSION_TIMEOUT);
+        self.permission_deadline = Some(Instant::now() + self.permission_timeout);
         self.permission = Some(PendingPermission {
             id,
             allow,
@@ -1433,6 +1465,45 @@ fn pending_permission_times_out_and_cancels() {
         events,
         [Event::Failed("Approval request timed out.".into())]
     );
+}
+
+#[test]
+fn set_permission_timeout_clamps_and_governs_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut out = vec![];
+    let mut events = vec![];
+    let mut p = Protocol::start("model", None, dir.path().into(), &mut out).unwrap();
+    handshake(&mut p, &mut out, &mut events);
+    p.submit("check", None, &mut out).unwrap();
+    // Out-of-range values clamp to 2..=30 min.
+    p.set_permission_timeout(Duration::from_secs(10));
+    assert_eq!(p.permission_timeout, MIN_PERMISSION_TIMEOUT);
+    p.set_permission_timeout(Duration::from_secs(90 * 60));
+    assert_eq!(p.permission_timeout, MAX_PERMISSION_TIMEOUT);
+    p.set_permission_timeout(Duration::from_secs(15 * 60));
+    let req = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": "cfg-1",
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s",
+            "toolCall": {"name": "run_command", "rawInput": {"CommandLine": "ls"}},
+            "options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "deny", "kind": "reject_once"},
+            ],
+        },
+    }))
+    .unwrap();
+    p.receive(&req, &mut out, &mut events).unwrap();
+    let rem = p.timeout().unwrap();
+    assert!(rem > Duration::from_secs(14 * 60) && rem <= Duration::from_secs(15 * 60));
+    // Shortening caps the live deadline; lengthening does not extend it.
+    p.set_permission_timeout(Duration::from_secs(3 * 60));
+    let shortened = p.timeout().unwrap();
+    assert!(shortened <= Duration::from_secs(3 * 60));
+    p.set_permission_timeout(Duration::from_secs(25 * 60));
+    assert!(p.timeout().unwrap() <= Duration::from_secs(3 * 60));
 }
 
 #[test]

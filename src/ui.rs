@@ -1,3 +1,4 @@
+use crate::config::{Appearance, Material};
 use serde::Deserialize;
 use std::{fs, path::Path, time::Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -233,6 +234,10 @@ impl Bounds {
 }
 
 pub struct Style {
+    pub material: Option<Material>,
+    pub opacity: u8,
+    pub corner_radius: f32,
+    pub shadow: f32,
     pub surface: [u8; 3],
     pub ink: [u8; 3],
     pub blue: [u8; 3],
@@ -267,6 +272,55 @@ struct RyokuSettings {
 }
 
 impl Style {
+    pub fn with_appearance(mut self, prefs: &Appearance) -> Self {
+        self.material = Some(prefs.material);
+        self.contrast |= prefs.high_contrast;
+        self.corner_radius = prefs.corner_radius.clamp(16, 32) as f32;
+        self.shadow = prefs.shadow.min(100) as f32 / 100.;
+        if prefs.reduce_motion {
+            self.speed = 0.;
+        } else {
+            self.speed *= prefs.animation_speed.min(200) as f32 / 100.;
+        }
+        self.opacity = if self.contrast {
+            100
+        } else {
+            prefs.opacity.min(100)
+        };
+        self.surface = match prefs.material {
+            Material::Frost => [222, 234, 250],
+            Material::Clear => [14, 16, 20],
+            Material::Smoke => [14, 17, 24],
+            Material::Opal => [219, 207, 249],
+        };
+        let light = matches!(prefs.material, Material::Frost | Material::Opal);
+        self.ink = match (light, self.contrast) {
+            (true, true) => [0; 3],
+            (true, false) => [23, 28, 60],
+            (false, true) => [255; 3],
+            (false, false) => [238, 244, 255],
+        };
+        if let Some(accent) = &prefs.accent {
+            self.blue = parse_hex_color(accent, 0x79e4f4);
+        }
+        // Accent also paints links and approval labels. Keep them legible when
+        // a light desktop palette is paired with dark glass, or vice versa.
+        let [r, g, b] = self.blue.map(u32::from);
+        let brightness = (299 * r + 587 * g + 114 * b) / 1000;
+        if (light && brightness > 110) || (!light && brightness < 145) {
+            self.blue = crate::render::mix(self.blue, self.ink, 0.62);
+        }
+        self
+    }
+
+    pub fn warning(&self) -> [u8; 3] {
+        if self.ink[1] < 128 {
+            [135, 55, 0]
+        } else {
+            [255, 194, 113]
+        }
+    }
+
     pub fn load() -> Self {
         let home = std::env::var_os("HOME").unwrap_or_default();
         let read = |var: &str, default: &str, name: &str| {
@@ -297,6 +351,10 @@ impl Style {
             .unwrap_or_default();
         let color = |hex: Option<&str>, default: u32| parse_hex_color(hex.unwrap_or(""), default);
         Self {
+            material: None,
+            opacity: 100,
+            corner_radius: 26.,
+            shadow: 1.,
             surface: color(palette.background.as_deref(), 0x0a0c0f),
             ink: color(palette.foreground.as_deref(), 0xe0e1e7),
             blue: color(palette.primary.as_deref(), 0x9ec8fb),
@@ -756,6 +814,54 @@ impl Ui {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn appearance_respects_accessibility_overrides() {
+        let prefs = Appearance {
+            material: Material::Frost,
+            opacity: 10,
+            corner_radius: 40,
+            shadow: 50,
+            animation_speed: 150,
+            accent: Some("#ffffff".into()),
+            high_contrast: true,
+            reduce_motion: true,
+            ..Default::default()
+        };
+        let style = Style::load().with_appearance(&prefs);
+        assert_eq!(style.opacity, 100);
+        assert_eq!(style.corner_radius, 32.);
+        assert_eq!(style.shadow, 0.5);
+        assert_eq!(style.speed, 0.);
+        assert_eq!(style.ink, [0; 3]);
+        assert!(style.blue.iter().all(|&c| c < 128));
+        assert!(style.warning()[1] < 128);
+
+        let inherited = style.with_appearance(&Appearance {
+            corner_radius: 10,
+            shadow: 150,
+            animation_speed: 200,
+            ..Default::default()
+        });
+        assert_eq!(inherited.opacity, 100);
+        assert_eq!(inherited.corner_radius, 16.);
+        assert_eq!(inherited.shadow, 1.);
+        assert_eq!(inherited.speed, 0.);
+        assert_eq!(inherited.ink, [255; 3]);
+
+        let mut base = Style::load();
+        base.speed = 1.;
+        let scaled = base.with_appearance(&Appearance {
+            animation_speed: 50,
+            ..Default::default()
+        });
+        assert!((scaled.speed - 0.5).abs() < 1e-6);
+        let clamped = scaled.with_appearance(&Appearance {
+            animation_speed: 250,
+            ..Default::default()
+        });
+        assert!((clamped.speed - 1.).abs() < 1e-6);
+    }
+
     #[test]
     fn text() {
         let mut d = Draft::default();

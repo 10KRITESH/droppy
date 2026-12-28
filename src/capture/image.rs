@@ -124,9 +124,13 @@ pub(super) fn encode_jpeg_with_thumb(
     scaled: &[u8],
     dw: u32,
     dh: u32,
+    jpeg_quality: u8,
     window_label: Option<String>,
 ) -> Result<Screenshot> {
     validate_dimensions(dw, dh)?;
+    if !(60..=95).contains(&jpeg_quality) {
+        bail!("Invalid JPEG quality");
+    }
     if scaled.len() != dw as usize * dh as usize * 3 {
         bail!("Invalid JPEG input");
     }
@@ -146,7 +150,7 @@ pub(super) fn encode_jpeg_with_thumb(
         }
     }
     let mut writer = ZeroizingWriter(Zeroizing::new(Vec::with_capacity(128 * 1024)));
-    let encoder = jpeg_encoder::Encoder::new(&mut writer, 80);
+    let encoder = jpeg_encoder::Encoder::new(&mut writer, jpeg_quality);
     encoder
         .encode(
             scaled,
@@ -168,9 +172,13 @@ pub(super) fn encode_from_rgb(
     sw: u32,
     sh: u32,
     max_w: u32,
+    jpeg_quality: u8,
     window_label: Option<String>,
 ) -> Result<(Screenshot, u32, u32)> {
     validate_dimensions(sw, sh)?;
+    if !(60..=95).contains(&jpeg_quality) {
+        bail!("Invalid JPEG quality");
+    }
     if max_w == 0 || rgb.len() != sw as usize * sh as usize * 3 {
         bail!("Invalid RGB input");
     }
@@ -183,9 +191,10 @@ pub(super) fn encode_from_rgb(
             dh,
         )
     } else {
-        return encode_jpeg_with_thumb(rgb, sw, sh, window_label).map(|shot| (shot, sw, sh));
+        return encode_jpeg_with_thumb(rgb, sw, sh, jpeg_quality, window_label)
+            .map(|shot| (shot, sw, sh));
     };
-    encode_jpeg_with_thumb(&scaled, dw, dh, window_label).map(|shot| (shot, sw, sh))
+    encode_jpeg_with_thumb(&scaled, dw, dh, jpeg_quality, window_label).map(|shot| (shot, sw, sh))
 }
 
 #[cfg(test)]
@@ -197,8 +206,11 @@ mod tests {
         assert!(validate_shm(10, 10, 39).is_err());
         assert!(validate_shm(0, 1, 4).is_err());
         assert!(validate_shm(1, 65536, 4).is_err());
-        assert!(encode_from_rgb(&[], 0, 0, 320, None).is_err());
-        assert!(encode_from_rgb(&[], 10, 10, 320, None).is_err());
+        assert!(encode_from_rgb(&[], 0, 0, 320, 80, None).is_err());
+        assert!(encode_from_rgb(&[], 10, 10, 320, 80, None).is_err());
+        let rgb = vec![120u8; 4 * 4 * 3];
+        assert!(encode_from_rgb(&rgb, 4, 4, 320, 59, None).is_err());
+        assert!(encode_from_rgb(&rgb, 4, 4, 320, 96, None).is_err());
     }
 
     #[test]
@@ -207,7 +219,7 @@ mod tests {
         let sh = 360u32;
         let rgb = vec![120u8; (sw * sh * 3) as usize];
         let (shot, orig_w, orig_h) =
-            encode_from_rgb(&rgb, sw, sh, 320, Some("kitty — bash".into())).unwrap();
+            encode_from_rgb(&rgb, sw, sh, 320, 80, Some("kitty — bash".into())).unwrap();
         assert_eq!((orig_w, orig_h), (640, 360));
         assert!(!shot.jpeg_b64.is_empty());
         assert_eq!(shot.thumb.len(), THUMB_W * THUMB_H * 4);
@@ -216,6 +228,13 @@ mod tests {
             .decode(&shot.jpeg_b64)
             .unwrap();
         assert_eq!(&decoded[..2], &[0xFF, 0xD8]);
+
+        let textured: Vec<u8> = (0..(128 * 128 * 3))
+            .map(|i| ((i * 37) ^ (i >> 3)) as u8)
+            .collect();
+        let (low, _, _) = encode_from_rgb(&textured, 128, 128, 128, 60, None).unwrap();
+        let (high, _, _) = encode_from_rgb(&textured, 128, 128, 128, 95, None).unwrap();
+        assert!(high.jpeg_b64.len() >= low.jpeg_b64.len());
     }
 
     #[test]

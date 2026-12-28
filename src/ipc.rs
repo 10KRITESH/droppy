@@ -24,6 +24,7 @@ pub enum Command {
     ToggleWithScreen,
     ToggleRegion,
     Quit,
+    Reload,
     Status,
 }
 
@@ -95,7 +96,7 @@ pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
         .context("Set instance lockfile permissions")?;
     match lock.try_lock() {
         Ok(()) => {
-            if matches!(cmd, Command::Quit | Command::Status) {
+            if matches!(cmd, Command::Quit | Command::Status | Command::Reload) {
                 return Ok(OpenOutcome::NotRunning);
             }
             // Clear any stale socket left behind by an earlier crash.
