@@ -38,7 +38,9 @@ fn write_line(path: &Path, message: &str) {
         .map_or(0, |d| d.as_secs());
     let sanitized: String = message
         .chars()
-        .filter(|c| !c.is_control() || *c == ' ')
+        .filter(|c| {
+            !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
         .take(512)
         .collect();
     let record = format!("[{ts}] {sanitized}\n");
@@ -81,10 +83,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_owned();
         let path = dir.join("dropy.log");
-        write_line(&path, "hello\nworld\x07!");
+        write_line(&path, "hello\nworld\x07\u{202E}\u{2066}!");
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("helloworld!"));
         assert!(!content.contains('\x07'));
+        assert!(!content.contains('\u{202E}'));
+        assert!(!content.contains('\u{2066}'));
         fs::write(&path, vec![b'x'; MAX_LOG_BYTES as usize]).unwrap();
         write_line(&path, "after rotation");
         assert!(path.with_extension("log.1").is_file());

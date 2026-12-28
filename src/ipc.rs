@@ -91,7 +91,8 @@ pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
     if !meta.is_file() || meta.uid() != getuid().as_raw() {
         bail!("Unsafe lockfile ownership or type");
     }
-    let _ = rustix::fs::fchmod(&lock, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR);
+    rustix::fs::fchmod(&lock, rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR)
+        .context("Set instance lockfile permissions")?;
     match lock.try_lock() {
         Ok(()) => {
             if matches!(cmd, Command::Quit | Command::Status) {
@@ -314,6 +315,10 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            serde_json::to_string(&Reply::Busy).unwrap(),
+            r#"{"status":"busy"}"#
+        );
         let sock = dir.join("dropy.sock");
         drop(server);
         assert!(!sock.exists());

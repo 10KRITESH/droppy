@@ -87,7 +87,10 @@ pub fn capture_sync(
     let desktop = if matches!(req, CaptureRequest::Region) {
         None
     } else {
-        let Some(snapshot) = checked_desktop(config) else {
+        let Some(snapshot) = checked_desktop(config, cancel) else {
+            if cancel.load(Ordering::Relaxed) {
+                return CaptureOutcome::Cancelled;
+            }
             return CaptureOutcome::SkippedPrivate;
         };
         Some(snapshot)
@@ -115,7 +118,7 @@ pub fn capture_sync(
         CaptureRequest::Full => None,
     };
 
-    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+    if cancel.load(Ordering::Relaxed) {
         return CaptureOutcome::Cancelled;
     }
     let encoded = if matches!(req, CaptureRequest::Region) {
@@ -124,18 +127,26 @@ pub fn capture_sync(
             encode_from_rgb(&rgb, w, h, config.max_image_width, label.clone())
         })
     } else {
-        let local_region = region_geom.map(|(x, y, w, h)| match monitor.as_ref() {
-            Some(m) => (x.saturating_sub(m.x), y.saturating_sub(m.y), w, h),
-            None => (x, y, w, h),
-        });
-        capture_screencopy(
-            monitor.as_ref().map(|m| m.name.as_str()),
-            local_region,
-            config.max_image_width,
-            label.clone(),
-            cancel,
-        )
-        .or_else(|e| {
+        let screencopy = match (region_geom, monitor.as_ref()) {
+            (Some(g), Some(m)) => match monitor_local_region(g, (m.x, m.y)) {
+                Some(local) => capture_screencopy(
+                    Some(m.name.as_str()),
+                    Some(local),
+                    config.max_image_width,
+                    label.clone(),
+                    cancel,
+                ),
+                None => Err(anyhow::anyhow!("Window outside focused monitor")),
+            },
+            (local, m) => capture_screencopy(
+                m.map(|m| m.name.as_str()),
+                local,
+                config.max_image_width,
+                label.clone(),
+                cancel,
+            ),
+        };
+        screencopy.or_else(|e| {
             if cancel.load(Ordering::Relaxed) {
                 bail!("Cancelled");
             }
@@ -156,7 +167,10 @@ pub fn capture_sync(
     }
     match encoded {
         Ok((shot, sw, sh)) => {
-            if desktop.is_some() && checked_desktop(config) != desktop {
+            if desktop.is_some() && checked_desktop(config, cancel) != desktop {
+                if cancel.load(Ordering::Relaxed) {
+                    return CaptureOutcome::Cancelled;
+                }
                 return CaptureOutcome::SkippedPrivate;
             }
             crate::log::line(&format!(
@@ -173,7 +187,30 @@ pub fn capture_sync(
     }
 }
 
-fn select_region(cancel: &std::sync::atomic::AtomicBool) -> Result<Option<(i32, i32, i32, i32)>> {
+fn monitor_local_region(
+    (x, y, w, h): (i32, i32, i32, i32),
+    monitor_origin: (i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let x0 = i64::from(x).checked_sub(i64::from(monitor_origin.0))?;
+    let y0 = i64::from(y).checked_sub(i64::from(monitor_origin.1))?;
+    let x1 = x0.checked_add(i64::from(w))?;
+    let y1 = y0.checked_add(i64::from(h))?;
+    let rx0 = x0.max(0);
+    let ry0 = y0.max(0);
+    let rw = x1.checked_sub(rx0)?;
+    let rh = y1.checked_sub(ry0)?;
+    if rw <= 0 || rh <= 0 {
+        return None;
+    }
+    Some((
+        i32::try_from(rx0).ok()?,
+        i32::try_from(ry0).ok()?,
+        i32::try_from(rw).ok()?,
+        i32::try_from(rh).ok()?,
+    ))
+}
+
+fn select_region(cancel: &AtomicBool) -> Result<Option<(i32, i32, i32, i32)>> {
     let mut cmd = Command::new("slurp");
     cmd.args(["-f", "%x,%y %wx%h"]);
     let (out, status) =
@@ -213,6 +250,9 @@ fn capture_grim(
     if let Some(g) = geometry {
         cmd.args(["-g", g]);
     } else if let Some(o) = output {
+        if o.is_empty() || o.starts_with('-') || o.chars().any(char::is_control) {
+            bail!("Invalid output name");
+        }
         cmd.args(["-o", o]);
     } else {
         bail!("Missing capture target");
@@ -237,6 +277,8 @@ fn capture_grim(
     }
     let mut buf = Zeroizing::new(vec![0u8; buf_size]);
     let info = reader.next_frame(&mut buf).context("Read PNG frame")?;
+    drop(reader);
+    drop(png_bytes);
     let pixels = &buf[..info.buffer_size()];
     let mut rgb = Zeroizing::new(Vec::new());
     match info.color_type {
@@ -264,6 +306,7 @@ fn capture_grim(
         }
         _ => bail!("Unsupported PNG color type"),
     }
+    drop(buf);
     Ok((rgb, info.width, info.height))
 }
 
@@ -458,8 +501,14 @@ fn capture_screencopy(
     )?;
     ftruncate(&fd, size as u64)?;
     fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW)?;
+    struct ZeroizeMmap(memmap2::MmapMut);
+    impl Drop for ZeroizeMmap {
+        fn drop(&mut self) {
+            self.0[..].zeroize();
+        }
+    }
     // SAFETY: private, sealed, fixed-size memfd written by compositor before Ready event.
-    let mut map = unsafe { memmap2::MmapMut::map_mut(&fd)? };
+    let map = ZeroizeMmap(unsafe { memmap2::MmapMut::map_mut(&fd)? });
     let pool = shm.create_pool(fd.as_fd(), size as i32, &q, ());
     let buffer = pool.create_buffer(
         0,
@@ -484,7 +533,7 @@ fn capture_screencopy(
         Ok(()) => {
             let bgr = matches!(fmt, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888);
             let (scaled, dw, dh) = shm_to_rgb_scaled(
-                &map,
+                &map.0,
                 st.width as usize,
                 st.height as usize,
                 st.stride as usize,
@@ -496,7 +545,7 @@ fn capture_screencopy(
                 .map(|shot| (shot, st.width, st.height))
         }
     };
-    map[..].zeroize();
+    drop(map);
     buffer.destroy();
     frame.destroy();
     for (out, _) in st.outputs {

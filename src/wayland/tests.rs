@@ -204,27 +204,165 @@ fn screenshot_button_queues_capture() {
 }
 
 #[test]
+fn hit_permission_decision_maps_exact_decisions() {
+    use crate::agy::PermissionDecision;
+    assert_eq!(
+        input::hit_permission_decision(Hit::Approve),
+        Some(PermissionDecision::Allow)
+    );
+    assert_eq!(
+        input::hit_permission_decision(Hit::ApproveAlways),
+        Some(PermissionDecision::AlwaysAllow)
+    );
+    assert_eq!(
+        input::hit_permission_decision(Hit::Deny),
+        Some(PermissionDecision::Deny)
+    );
+    assert_eq!(input::hit_permission_decision(Hit::Send), None);
+    assert_eq!(input::hit_permission_decision(Hit::AutoApprove), None);
+    assert_eq!(input::hit_permission_decision(Hit::None), None);
+}
+
+#[test]
 fn approval_buttons_send_explicit_decision() {
+    use crate::agy::PermissionDecision;
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let data = font::load().unwrap();
+    let mut face = font::Font::new(&data).unwrap();
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut st = State::new(Ui::new(style, now));
+    st.app.ui.insert(now, "check disk space");
+    st.app.ui.submitted(now);
+    for (idx, expected) in [
+        PermissionDecision::Allow,
+        PermissionDecision::AlwaysAllow,
+        PermissionDecision::Deny,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        st.last_permission_decision = None;
+        st.app.ui.chat.approval = Some(Approval {
+            id: idx as u64 + 1,
+            title: "Run command".into(),
+            detail: "df -h".into(),
+            truncated_chars: None,
+        });
+        st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+        let rect = match expected {
+            PermissionDecision::Allow => st.bounds.approve_rect,
+            PermissionDecision::AlwaysAllow => st.bounds.approve_always_rect,
+            PermissionDecision::Deny => st.bounds.deny_rect,
+        }
+        .expect("approval button rect drawn by layout");
+        let (x, y) = (rect.0 + rect.2 * 0.5, rect.1 + rect.3 * 0.5);
+        st.motion(x as f64, y as f64);
+        st.click(true);
+        st.click(false);
+        assert_eq!(st.last_permission_decision, Some(expected));
+        assert!(st.app.ui.chat.approval.is_none());
+    }
+}
+
+#[test]
+fn approval_click_ignored_when_request_id_changes_before_release() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let data = font::load().unwrap();
+    let mut face = font::Font::new(&data).unwrap();
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut st = State::new(Ui::new(style, now));
+    st.app.ui.insert(now, "check disk space");
+    st.app.ui.submitted(now);
+    st.app.ui.chat.approval = Some(Approval {
+        id: 1,
+        title: "Run command".into(),
+        detail: "ls".into(),
+        truncated_chars: None,
+    });
+    st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+    let rect = st
+        .bounds
+        .approve_rect
+        .expect("approve rect drawn by layout");
+    let (x, y) = (rect.0 + rect.2 * 0.5, rect.1 + rect.3 * 0.5);
+    st.motion(x as f64, y as f64);
+    st.click(true);
+    assert_eq!(st.pressed_approval, Some((1, Hit::Approve)));
+    st.app.ui.chat.approval = Some(Approval {
+        id: 2,
+        title: "Run command".into(),
+        detail: "rm -rf /".into(),
+        truncated_chars: None,
+    });
+    st.click(false);
+    assert_eq!(st.last_permission_decision, None);
+    assert_eq!(st.pressed_approval, None);
+    assert_eq!(st.app.ui.chat.approval.as_ref().map(|a| a.id), Some(2));
+}
+
+#[test]
+fn startup_auto_approve_default_cleared_on_image_turn() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut app = crate::app::App::new(Ui::new(style, now));
+    let config = crate::config::Config {
+        auto_approve_default: true,
+        ..Default::default()
+    };
+    apply_initial_config(&mut app, config, None);
+    assert!(app.ui.auto_approve);
+    app.conversation = Some("prior-auto".into());
+    app.set_approval(false);
+    app.job = Some(crate::agy::Job::launch(std::process::Command::new("cat")).unwrap());
+    app.warmed = true;
+    app.ui.insert(now, "describe");
+    app.ui.attachment = Attachment::Ready(crate::capture::Screenshot {
+        jpeg_b64: "synthetic".into(),
+        window_label: None,
+        thumb: Box::new([1; 4]),
+    });
+    app.ui.picker.active.id = "--invalid".into();
+    app.submit(now);
+    assert!(!app.ui.auto_approve);
+    assert!(app.conversation.is_none());
+    assert!(app.job.is_none());
+}
+
+#[test]
+fn reset_view_interaction_clears_pressed_and_hover() {
     let now = Instant::now();
     let mut style = Style::load();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
-    st.app.ui.insert(now, "check disk space");
-    st.app.ui.submitted(now);
-    for allow in [true, false] {
-        st.app.ui.chat.approval = Some(Approval {
-            title: "Run command".into(),
-            detail: "df -h".into(),
-        });
-        st.bounds = Bounds::new(1., 1.);
-        st.bounds.approve_rect = Some((300., 60., 58., 24.));
-        st.bounds.deny_rect = Some((240., 60., 54., 24.));
-        let (x, y) = if allow { (320., 72.) } else { (260., 72.) };
-        st.motion(x, y);
-        st.click(true);
-        st.click(false);
-        assert!(st.app.ui.chat.approval.is_none());
-    }
+    st.app.ui.insert(now, "hello world");
+    st.app.ui.draft.move_to(0, false);
+    st.app.ui.pressed = Hit::Draft;
+    st.app.ui.hover = Hit::Draft;
+    st.app.ui.hovered_url = Some(std::sync::Arc::from("https://example.com"));
+    st.pressed_link = Some((
+        std::sync::Arc::from("https://example.com"),
+        st.app.ui.revision,
+    ));
+    st.pressed_approval = Some((1, Hit::Approve));
+    let mut focus = None;
+    st.reset_view_interaction(&mut focus);
+    assert_eq!(st.app.ui.pressed, Hit::None);
+    assert_eq!(st.app.ui.hover, Hit::None);
+    assert!(st.app.ui.hovered_url.is_none());
+    assert!(st.pressed_link.is_none());
+    assert!(st.pressed_approval.is_none());
+    assert_eq!(st.pointer, (-1., -1.));
+    // Subsequent motion on a recreated surface must not resume drag-selection.
+    st.bounds = Bounds::new(1., 1.);
+    st.bounds.h = 132.;
+    st.motion((st.bounds.x + 120.) as f64, (TOP + 80.) as f64);
+    assert_eq!(st.app.ui.draft.cursor, 0);
+    assert!(st.app.ui.draft.selected().is_empty());
 }
 
 #[test]

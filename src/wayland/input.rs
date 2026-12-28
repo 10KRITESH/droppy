@@ -1,9 +1,19 @@
 use super::*;
 
+pub(super) fn hit_permission_decision(hit: Hit) -> Option<crate::agy::PermissionDecision> {
+    match hit {
+        Hit::Approve => Some(crate::agy::PermissionDecision::Allow),
+        Hit::ApproveAlways => Some(crate::agy::PermissionDecision::AlwaysAllow),
+        Hit::Deny => Some(crate::agy::PermissionDecision::Deny),
+        _ => None,
+    }
+}
+
 impl State {
     pub(super) fn scroll(&mut self, delta: isize) {
         if self.app.ui.picker.open {
-            self.app.ui.picker.right = self.pointer.0 >= self.bounds.x + 325.;
+            self.app.ui.picker.right =
+                self.pointer.0 >= self.bounds.x + crate::ui::PICKER_DIVIDER_X;
             self.app.ui.picker.step(delta.signum());
             self.app.dirty = true;
             return;
@@ -241,7 +251,9 @@ impl State {
                         Hit::Model
                         | Hit::AutoApprove
                         | Hit::Approve
+                        | Hit::ApproveAlways
                         | Hit::Deny
+                        | Hit::ApprovalDetail
                         | Hit::Capture
                         | Hit::ClearAttachment
                         | Hit::Family(_)
@@ -283,6 +295,12 @@ impl State {
                     .map(|t| (t.url.clone(), self.app.ui.revision)),
                 _ => None,
             };
+            self.pressed_approval = match hit {
+                Hit::Approve | Hit::ApproveAlways | Hit::Deny => {
+                    self.app.ui.chat.approval.as_ref().map(|a| (a.id, hit))
+                }
+                _ => None,
+            };
             self.app.ui.pressed = hit;
             if hit == Hit::Draft {
                 if !self.app.ui.expanded() {
@@ -308,8 +326,23 @@ impl State {
                             "approval: safe"
                         });
                     }
-                    Hit::Approve => self.app.respond_permission(true),
-                    Hit::Deny => self.app.respond_permission(false),
+                    Hit::Approve | Hit::ApproveAlways | Hit::Deny => {
+                        if !self.app.ui.moving(now)
+                            && self.pressed_approval
+                                == self.app.ui.chat.approval.as_ref().map(|a| (a.id, hit))
+                            && let Some(decision) = hit_permission_decision(hit)
+                        {
+                            #[cfg(test)]
+                            {
+                                self.last_permission_decision = Some(decision);
+                            }
+                            self.app.respond_permission(decision);
+                        }
+                    }
+                    Hit::ApprovalDetail => {
+                        self.app.ui.approval_expanded = !self.app.ui.approval_expanded;
+                        self.app.dirty = true;
+                    }
                     Hit::Capture => {
                         self.pending_capture = Some(crate::capture::CaptureRequest::Full);
                     }
@@ -369,6 +402,7 @@ impl State {
                 }
             }
             self.pressed_link = None;
+            self.pressed_approval = None;
             self.app.ui.pressed = Hit::None;
         }
         self.app.dirty = true;

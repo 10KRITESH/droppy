@@ -61,10 +61,13 @@ struct State {
     bounds: Bounds,
     pointer: (f32, f32),
     pressed_link: Option<(std::sync::Arc<str>, u64)>,
+    pressed_approval: Option<(u64, Hit)>,
     scroll_accum: f64,
     caret_timer: Instant,
     capture_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pending_capture: Option<crate::capture::CaptureRequest>,
+    #[cfg(test)]
+    last_permission_decision: Option<crate::agy::PermissionDecision>,
     keyboard: Option<xkb::State>,
     repeat: Option<(u32, Instant)>,
     repeat_delay: Duration,
@@ -91,15 +94,48 @@ fn capture_request(
     }
 }
 
+fn apply_initial_config(
+    app: &mut crate::app::App,
+    config: crate::config::Config,
+    reason: Option<&'static str>,
+) {
+    app.config = config;
+    app.set_approval(app.config.auto_approve_default);
+    if let Some(reason) = reason {
+        app.ui.notify(reason);
+    }
+}
+
+fn recreate_view<F: Fn() -> Result<View>>(
+    create_view: &F,
+    st: &mut State,
+    view: &mut Option<View>,
+    now: Instant,
+    context: &str,
+) -> bool {
+    match create_view() {
+        Ok(recreated) => {
+            *view = Some(recreated);
+            st.app.dirty = true;
+            true
+        }
+        Err(err) => {
+            crate::log::line(&format!(
+                "wayland: failed to recreate layer surface ({context}): {err}"
+            ));
+            st.app.ui.close(now);
+            false
+        }
+    }
+}
+
 pub fn run(cmd: ipc::Command) -> Result<()> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").context("No desktop runtime directory")?;
     let mut ipc_server = match ipc::open(Path::new(&dir), cmd)? {
         ipc::OpenOutcome::Owner(server) => server,
         ipc::OpenOutcome::Forwarded(reply) => {
-            if matches!(cmd, ipc::Command::Status) {
+            if matches!(cmd, ipc::Command::Status) || matches!(reply, ipc::Reply::Busy) {
                 println!("{}", serde_json::to_string(&reply)?);
-            } else if matches!(reply, ipc::Reply::Busy) {
-                anyhow::bail!("Dropy capture already in progress");
             }
             return Ok(());
         }
@@ -137,231 +173,238 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let mut face = font::Font::new(&data)?;
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).context("Allocate canvas")?;
     let mut st = State::new(Ui::new(Style::load(), Instant::now()));
-    st.app.config = initial_config;
-    st.app.ui.auto_approve = st.app.config.auto_approve_default;
-    if let Some(reason) = config_reason {
-        st.app.ui.notify(reason);
-    }
+    apply_initial_config(&mut st.app, initial_config, config_reason);
     st.pending_capture = initial_capture_req;
     st.app.ui.picker = crate::models::Picker::load();
     crate::log::line("startup: wayland session initialized");
     st.devices.manager = globals.bind(&q, 1..=1, ()).ok();
-    loop {
-        queue.dispatch_pending(&mut st)?;
-        let now = Instant::now();
-        if st.app.ui.notice.is_some_and(|(_, until)| now >= until) {
-            st.app.ui.notice = None;
-            st.app.dirty = true;
-        }
-        if st.done {
-            st.capture_cancel
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Some(worker) = capture.take() {
-                // Give an interactive selector time to release its keyboard grab.
-                for _ in 0..25 {
-                    if worker.is_finished() {
+    let loop_result: Result<()> = (|| {
+        loop {
+            queue.dispatch_pending(&mut st)?;
+            let now = Instant::now();
+            if st.app.ui.notice.is_some_and(|(_, until)| now >= until) {
+                st.app.ui.notice = None;
+                st.app.dirty = true;
+            }
+            if st.done {
+                break;
+            }
+            // Ignore delayed key events from the unmapped surface during capture.
+            if capture.is_some() {
+                st.pending_capture = None;
+            }
+            if let Some(req) = st.pending_capture.take() {
+                st.capture_cancel = Default::default();
+                was_hidden = view.is_none();
+                st.reset_view_interaction(&mut focus);
+                let hidden = view.take().map(|old| {
+                    drop(old);
+                    let (sent, received) = std::sync::mpsc::channel();
+                    conn.display().sync(&q, sent);
+                    received
+                });
+                let cancelled = st.capture_cancel.clone();
+                let config = st.app.config.clone();
+                capture = Some(crate::worker::Worker::spawn("dropy-capture", move || {
+                    if let Some(hidden) = hidden
+                        && !view::wait_hidden(hidden, &cancelled, Duration::from_secs(2))
+                    {
+                        return crate::capture::CaptureOutcome::Failed(
+                            "Overlay hide was not acknowledged".into(),
+                        );
+                    }
+                    crate::capture::capture_sync(req, &config, &cancelled)
+                })?);
+            }
+            if capture.as_ref().is_some_and(|worker| worker.is_finished()) {
+                let outcome = capture.take().unwrap().join().unwrap_or_else(|_| {
+                    crate::capture::CaptureOutcome::Failed("Capture worker failed".into())
+                });
+                let initial = std::mem::take(&mut starting);
+                if st.capture_cancel.load(std::sync::atomic::Ordering::Relaxed)
+                    || (matches!(outcome, crate::capture::CaptureOutcome::Cancelled) && was_hidden)
+                {
+                    if initial {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
-            }
-            break;
-        }
-        // Ignore delayed key events from the unmapped surface during capture.
-        if capture.is_some() {
-            st.pending_capture = None;
-        }
-        if let Some(req) = st.pending_capture.take() {
-            st.capture_cancel = Default::default();
-            was_hidden = view.is_none();
-            st.reset_view_interaction(&mut focus);
-            let hidden = view.take().map(|old| {
-                drop(old);
-                let (sent, received) = std::sync::mpsc::channel();
-                conn.display().sync(&q, sent);
-                received
-            });
-            let cancelled = st.capture_cancel.clone();
-            let config = st.app.config.clone();
-            capture = Some(crate::worker::Worker::spawn("dropy-capture", move || {
-                if let Some(hidden) = hidden
-                    && !view::wait_hidden(hidden, &cancelled, Duration::from_secs(2))
-                {
-                    return crate::capture::CaptureOutcome::Failed(
-                        "Overlay hide was not acknowledged".into(),
-                    );
+                if !matches!(outcome, crate::capture::CaptureOutcome::Cancelled) {
+                    st.app.ui.attachment = attachment_from_capture(outcome);
+                    if st.app.ui.attachment.visible() {
+                        st.app.ui.set_expanded(Instant::now(), true);
+                    }
                 }
-                crate::capture::capture_sync(req, &config, &cancelled)
-            })?);
-        }
-        if capture.as_ref().is_some_and(|worker| worker.is_finished()) {
-            let outcome = capture.take().unwrap().join().unwrap_or_else(|_| {
-                crate::capture::CaptureOutcome::Failed("Capture worker failed".into())
-            });
-            let initial = std::mem::take(&mut starting);
-            if st.capture_cancel.load(std::sync::atomic::Ordering::Relaxed)
-                || (matches!(outcome, crate::capture::CaptureOutcome::Cancelled) && was_hidden)
-            {
-                if initial {
-                    break;
+                if st.app.job.is_none() {
+                    st.app.warmed = false;
+                }
+                st.buffer_damage = [crate::render::Damage::FULL; 2];
+                st.configured = false;
+                st.frame = false;
+                st.view_closed = false;
+                let now = Instant::now();
+                if recreate_view(&create_view, &mut st, &mut view, now, "after capture") {
+                    st.app.ui.reopen(now);
                 }
                 continue;
             }
-            if !matches!(outcome, crate::capture::CaptureOutcome::Cancelled) {
-                st.app.ui.attachment = attachment_from_capture(outcome);
-                if st.app.ui.attachment.visible() {
-                    st.app.ui.set_expanded(Instant::now(), true);
+            if st.view_closed {
+                st.view_closed = false;
+                if capture.is_some() || st.pending_capture.is_some() {
+                    continue;
                 }
-            }
-            if st.app.job.is_none() {
-                st.app.warmed = false;
-            }
-            st.buffer_damage = [crate::render::Damage::FULL; 2];
-            st.configured = false;
-            st.frame = false;
-            view = Some(create_view()?);
-            st.app.ui.reopen(Instant::now());
-            st.app.dirty = true;
-            continue;
-        }
-        if st.view_closed {
-            st.view_closed = false;
-            if capture.is_some() || st.pending_capture.is_some() {
-                continue;
-            }
-            let was_configured = st.configured;
-            if view.take().is_some() {
-                st.reset_view_interaction(&mut focus);
-            }
-            if !was_configured {
-                st.unconfigured_closes = st.unconfigured_closes.saturating_add(1);
-            } else {
-                st.unconfigured_closes = 0;
-            }
-            if !st.app.ui.closing() && !st.done {
-                if st.unconfigured_closes >= 3 {
-                    crate::log::line(
-                        "wayland: surface closed repeatedly without configure; hiding overlay",
-                    );
-                    st.unconfigured_closes = 0;
-                    st.app.ui.close(now);
-                } else if let Ok(recreated) = create_view() {
-                    view = Some(recreated);
-                    st.app.dirty = true;
+                let was_configured = st.configured;
+                if view.take().is_some() {
+                    st.reset_view_interaction(&mut focus);
+                }
+                if !was_configured {
+                    st.unconfigured_closes = st.unconfigured_closes.saturating_add(1);
                 } else {
-                    crate::log::line(
-                        "wayland: failed to recreate layer surface after output removal",
-                    );
-                    st.app.ui.close(now);
+                    st.unconfigured_closes = 0;
+                }
+                if !st.app.ui.closing() && !st.done {
+                    if st.unconfigured_closes >= 3 {
+                        crate::log::line(
+                            "wayland: surface closed repeatedly without configure; hiding overlay",
+                        );
+                        st.unconfigured_closes = 0;
+                        st.app.ui.close(now);
+                    } else {
+                        recreate_view(
+                            &create_view,
+                            &mut st,
+                            &mut view,
+                            now,
+                            "after output removal",
+                        );
+                    }
+                }
+            }
+            if st.grab_cleared || st.app.ui.closing() {
+                if let Some(g) = focus.take() {
+                    st.focus_gen = st.focus_gen.wrapping_add(1);
+                    g.destroy();
+                }
+                st.grab_cleared = false;
+            }
+            if st.app.ui.closed(now) && view.take().is_some() {
+                st.reset_view_interaction(&mut focus);
+                st.app.discovery = None;
+                st.app.ui.refreshing = false;
+            }
+            st.tick_background(view.is_some(), now);
+            st.render_frame(
+                &mut view,
+                &mut canvas,
+                &mut face,
+                &comp,
+                &q,
+                &grab_manager,
+                &mut focus,
+                now,
+            );
+            queue.flush()?;
+            let Some(guard) = queue.prepare_read() else {
+                continue;
+            };
+            let mut fds: [PollFd<'_>; 16] =
+                std::array::from_fn(|_| PollFd::new(&conn, PollFlags::IN));
+            fds[1] = PollFd::new(&ipc_server.listener, PollFlags::IN);
+            let mut nfds = 2usize;
+            for ready in [
+                st.app.saving.as_ref().map(|w| &w.ready),
+                st.app.stopping.as_ref().map(|w| &w.ready),
+                capture.as_ref().map(|w| &w.ready),
+                st.app.copy.as_ref().and_then(CopyJob::ready),
+                st.app.paste.as_ref().and_then(PasteJob::ready),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                fds[nfds] = PollFd::new(ready, PollFlags::IN);
+                nfds += 1;
+            }
+            if let Some(job) = &st.app.job {
+                fds[nfds] = PollFd::new(&job.output, PollFlags::IN);
+                nfds += 1;
+                if let Some(ref err) = job.err {
+                    fds[nfds] = PollFd::new(err, PollFlags::IN);
+                    nfds += 1;
+                }
+                if job.pending() {
+                    fds[nfds] = PollFd::new(&job.input, PollFlags::OUT);
+                    nfds += 1;
+                }
+            }
+            if let Some(disc) = &st.app.discovery {
+                if let Some(ref out) = disc.out {
+                    fds[nfds] = PollFd::new(out, PollFlags::IN);
+                    nfds += 1;
+                }
+                if let Some(ref err) = disc.err {
+                    fds[nfds] = PollFd::new(err, PollFlags::IN);
+                    nfds += 1;
+                }
+            }
+            let waiting_empty = view.is_some()
+                && st.app.ui.chat.waiting
+                && st.app.ui.chat.answer.is_empty()
+                && st.app.ui.expanded();
+            let timeout = st.poll_timeout(view.is_some(), ipc_server.pending(), waiting_empty);
+            match poll(&mut fds[..nfds], timeout.as_ref()) {
+                Err(rustix::io::Errno::INTR) => continue,
+                Ok(0) => {
+                    if waiting_empty {
+                        st.app.dirty = true;
+                    }
+                }
+                r => {
+                    r?;
+                }
+            }
+            let wayland_ready = !fds[0].revents().is_empty();
+            if !fds[1].revents().is_empty() || ipc_server.pending() {
+                let view_present = view.is_some();
+                let capturing = capture.is_some();
+                ipc_server
+                    .poll_commands(|incoming| st.handle_ipc(incoming, view_present, capturing));
+            }
+            if view.is_none()
+                && capture.is_none()
+                && st.pending_capture.is_none()
+                && !st.app.ui.closing()
+                && !st.done
+            {
+                recreate_view(&create_view, &mut st, &mut view, Instant::now(), "reopen");
+            }
+            if wayland_ready {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(ref e))
+                        if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.into()),
                 }
             }
         }
-        if st.grab_cleared || st.app.ui.closing() {
-            if let Some(g) = focus.take() {
-                st.focus_gen = st.focus_gen.wrapping_add(1);
-                g.destroy();
-            }
-            st.grab_cleared = false;
-        }
-        if st.app.ui.closed(now) && view.take().is_some() {
-            st.reset_view_interaction(&mut focus);
-            st.app.discovery = None;
-            st.app.ui.refreshing = false;
-        }
-        st.tick_background(view.is_some(), now);
-        st.render_frame(
-            &mut view,
-            &mut canvas,
-            &mut face,
-            &comp,
-            &q,
-            &grab_manager,
-            &mut focus,
-            now,
-        );
-        queue.flush()?;
-        let Some(guard) = queue.prepare_read() else {
-            continue;
-        };
-        let mut fds: [PollFd<'_>; 16] = std::array::from_fn(|_| PollFd::new(&conn, PollFlags::IN));
-        fds[1] = PollFd::new(&ipc_server.listener, PollFlags::IN);
-        let mut nfds = 2usize;
-        for ready in [
-            st.app.saving.as_ref().map(|w| &w.ready),
-            st.app.stopping.as_ref().map(|w| &w.ready),
-            capture.as_ref().map(|w| &w.ready),
-            st.app.copy.as_ref().map(|c| &c.worker.ready),
-            st.app.paste.as_ref().map(|p| &p.worker.ready),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            fds[nfds] = PollFd::new(ready, PollFlags::IN);
-            nfds += 1;
-        }
-        if let Some(job) = &st.app.job {
-            fds[nfds] = PollFd::new(&job.output, PollFlags::IN);
-            nfds += 1;
-            if let Some(ref err) = job.err {
-                fds[nfds] = PollFd::new(err, PollFlags::IN);
-                nfds += 1;
-            }
-            if job.pending() {
-                fds[nfds] = PollFd::new(&job.input, PollFlags::OUT);
-                nfds += 1;
-            }
-        }
-        if let Some(disc) = &st.app.discovery {
-            if let Some(ref out) = disc.out {
-                fds[nfds] = PollFd::new(out, PollFlags::IN);
-                nfds += 1;
-            }
-            if let Some(ref err) = disc.err {
-                fds[nfds] = PollFd::new(err, PollFlags::IN);
-                nfds += 1;
-            }
-        }
-        let waiting_empty = view.is_some()
-            && st.app.ui.chat.waiting
-            && st.app.ui.chat.answer.is_empty()
-            && st.app.ui.expanded();
-        let timeout = st.poll_timeout(view.is_some(), ipc_server.pending(), waiting_empty);
-        match poll(&mut fds[..nfds], timeout.as_ref()) {
-            Err(rustix::io::Errno::INTR) => continue,
-            Ok(0) => {
-                if waiting_empty {
-                    st.app.dirty = true;
-                }
-            }
-            r => {
-                r?;
-            }
-        }
-        let wayland_ready = !fds[0].revents().is_empty();
-        if !fds[1].revents().is_empty() || ipc_server.pending() {
-            let view_present = view.is_some();
-            let capturing = capture.is_some();
-            ipc_server.poll_commands(|incoming| st.handle_ipc(incoming, view_present, capturing));
-        }
-        if view.is_none()
-            && capture.is_none()
-            && st.pending_capture.is_none()
-            && !st.app.ui.closing()
-            && !st.done
-        {
-            view = Some(create_view()?);
-        }
-        if wayland_ready {
-            match guard.read() {
-                Ok(_) => {}
-                Err(wayland_client::backend::WaylandError::Io(ref e))
-                    if e.kind() == ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
+        Ok(())
+    })();
+    st.capture_cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(worker) = capture.take() {
+        let _ = worker.join();
     }
     if let Some(g) = focus {
         g.destroy();
+    }
+    if let Some(disc) = st.app.discovery.take() {
+        disc.shutdown();
+    }
+    st.app.ui.refreshing = false;
+    if let Some(copy) = st.app.copy.take() {
+        copy.cancel_and_join();
+    }
+    if let Some(paste) = st.app.paste.take() {
+        paste.cancel_and_join();
     }
     st.app.stop_job_async();
     if let Some(stop) = st.app.stopping.take() {
@@ -371,7 +414,9 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         let _ = save.join();
     }
     drop(view);
-    queue.flush()?;
+    let flush_result = queue.flush();
+    loop_result?;
+    flush_result?;
     Ok(())
 }
 
@@ -390,6 +435,9 @@ impl State {
         self.devices.serial = None;
         self.pointer = (-1., -1.);
         self.pressed_link = None;
+        self.pressed_approval = None;
+        self.app.ui.pressed = Hit::None;
+        self.app.ui.hover = Hit::None;
         self.app.ui.hovered_url = None;
         self.bounds = Bounds::new(0., 0.);
     }
@@ -441,10 +489,13 @@ impl State {
             bounds: Bounds::new(0., 0.),
             pointer: (-1., -1.),
             pressed_link: None,
+            pressed_approval: None,
             scroll_accum: 0.,
             caret_timer: Instant::now(),
             capture_cancel: Default::default(),
             pending_capture: None,
+            #[cfg(test)]
+            last_permission_decision: None,
             keyboard: None,
             repeat: None,
             repeat_delay: Duration::from_millis(400),

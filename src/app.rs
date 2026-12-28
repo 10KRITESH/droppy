@@ -17,6 +17,7 @@ pub struct App {
     pub stopping: Option<crate::worker::Worker<()>>,
     deferred: Option<Option<crate::capture::Screenshot>>,
     had_auto_approve: bool,
+    had_always_allow: bool,
     pub conversation: Option<String>,
     pub ui: Ui,
     pub copied_at: Option<Instant>,
@@ -34,6 +35,7 @@ impl App {
             stopping: None,
             deferred: None,
             had_auto_approve: false,
+            had_always_allow: false,
             discovery: None,
             warmed: false,
             context: Default::default(),
@@ -143,11 +145,19 @@ impl App {
         }
         Ok(())
     }
+    fn has_always_allow(&self) -> bool {
+        self.had_always_allow
+            || self
+                .job
+                .as_ref()
+                .is_some_and(crate::agy::Job::has_always_allow)
+    }
     // A killed local client cannot confirm remote cancellation. Never resume that ID.
     fn abandon_session(&mut self) {
         self.ui.auto_approve = false;
         self.ui.chat.approval = None;
         self.had_auto_approve = false;
+        self.had_always_allow = false;
         self.stop_job_async();
         self.conversation = None;
         self.context = Default::default();
@@ -161,6 +171,7 @@ impl App {
         self.ui.reset_chat(style);
         self.paste = None;
         self.had_auto_approve = false;
+        self.had_always_allow = false;
         self.conversation = None;
         self.context = Default::default();
         self.stream.clear();
@@ -209,11 +220,14 @@ impl App {
             return;
         }
         let shot = self.ui.attachment.take_ready();
-        if shot.is_some() && (self.ui.auto_approve || self.had_auto_approve) {
-            // Never carry an auto-approved conversation history into an image turn,
+        if shot.is_some()
+            && (self.ui.auto_approve || self.had_auto_approve || self.has_always_allow())
+        {
+            // Never carry an auto-approved or always-allow conversation history into an image turn,
             // including an idle safe-mode job that already resumed the old conversation.
             self.ui.auto_approve = false;
             self.had_auto_approve = false;
+            self.had_always_allow = false;
             self.stop_job_async();
             self.warmed = false;
             self.conversation = None;
@@ -270,22 +284,37 @@ impl App {
         let events = job.read();
         self.apply_events(events);
     }
-    pub fn respond_permission(&mut self, allow: bool) {
+    pub fn respond_permission(&mut self, decision: crate::agy::PermissionDecision) {
         if self.ui.chat.approval.is_none() {
             return;
         }
         let result = match self.job.as_mut() {
-            Some(job) => job.respond_permission(allow),
-            None => Ok(false),
+            Some(job) => job.respond_permission(decision),
+            None => Ok(crate::agy::PermissionOutcome::Stale),
         };
         match result {
-            Ok(_) => {
+            Ok(crate::agy::PermissionOutcome::Allowed) => {
                 self.ui.chat.approval = None;
-                crate::log::line(if allow {
-                    "approval: allowed"
-                } else {
-                    "approval: denied"
-                });
+                crate::log::line("approval: allowed");
+            }
+            Ok(crate::agy::PermissionOutcome::AlwaysAllowed) => {
+                self.ui.chat.approval = None;
+                self.had_always_allow = true;
+                crate::log::line("approval: always allowed");
+            }
+            Ok(crate::agy::PermissionOutcome::AllowedOnceUnscoped) => {
+                self.ui.chat.approval = None;
+                self.ui.notify("Allowed once (cannot scope)");
+                crate::log::line("approval: allowed once (not scopeable)");
+            }
+            Ok(crate::agy::PermissionOutcome::Denied) => {
+                self.ui.chat.approval = None;
+                crate::log::line("approval: denied");
+            }
+            Ok(crate::agy::PermissionOutcome::Stale) => {
+                self.ui.chat.approval = None;
+                self.ui.notify("Approval request expired");
+                crate::log::line("approval: stale request");
             }
             Err(e) => {
                 crate::log::line("approval: could not send decision");
@@ -324,10 +353,11 @@ impl App {
                     self.dirty = true;
                 }
                 Event::Permission(request) if self.ui.chat.waiting => {
-                    self.ui.chat.approval = Some(Approval {
-                        title: request.title,
-                        detail: request.detail,
-                    });
+                    self.ui.set_approval_prompt(
+                        request.title,
+                        request.detail,
+                        request.truncated_chars,
+                    );
                     self.dirty = true;
                 }
                 Event::Done if self.ui.chat.waiting => {
@@ -342,6 +372,8 @@ impl App {
                     self.ui.carried = self.context.fresh();
                     if self.context.fresh() {
                         self.set_approval(false);
+                        self.had_auto_approve = false;
+                        self.had_always_allow = false;
                         self.conversation = None;
                         self.stop_job_async();
                         self.warmed = false;
@@ -350,18 +382,30 @@ impl App {
                     }
                     self.dirty = true;
                 }
+                Event::Refused if self.ui.chat.waiting => {
+                    let mut text = std::mem::take(&mut self.stream);
+                    if text.trim().is_empty() {
+                        text = "The model refused this request.".into();
+                    } else {
+                        text.push_str("\n\n[Stopped: request refused]");
+                    }
+                    self.stream.clear();
+                    self.stream_dirty = false;
+                    self.ui.answered(text, false);
+                    self.dirty = true;
+                }
                 Event::Cancelled if self.ui.chat.waiting => {
                     self.cancel_turn();
                     break;
                 }
                 Event::Failed(reason) | Event::End(reason) => {
                     crate::log::line("agy: session ended with an error");
+                    self.stream.clear();
                     self.stream_dirty = false;
                     if self.ui.chat.waiting {
                         let had_tool = self.ui.chat.had_tool;
                         self.abandon_session();
                         if had_tool {
-                            self.stream.clear();
                             self.ui.answered_uncertain(format!(
                                 "Interrupted after tool activity; actions may already have run. Next message starts a new session.\n{reason}"
                             ));
@@ -431,6 +475,9 @@ impl App {
         }
     }
     pub fn choose(&mut self, i: usize) {
+        if self.ui.chat.waiting {
+            return;
+        }
         if self.saving.is_some() {
             self.ui.notify("Saving model… Try again shortly");
             self.dirty = true;
@@ -474,19 +521,23 @@ mod tests {
         app.apply_events(vec![Event::Permission(crate::agy::PermissionRequest {
             title: "Run command".into(),
             detail: "df -h".into(),
+            truncated_chars: None,
         })]);
-        assert_eq!(
+        assert!(matches!(
             app.ui.chat.approval,
             Some(Approval {
-                title: "Run command".into(),
-                detail: "df -h".into(),
-            })
-        );
-        app.respond_permission(false);
+                ref title,
+                ref detail,
+                truncated_chars: None,
+                ..
+            }) if title == "Run command" && detail == "df -h"
+        ));
+        app.respond_permission(crate::agy::PermissionDecision::Deny);
         assert!(app.ui.chat.approval.is_none());
         app.apply_events(vec![Event::Permission(crate::agy::PermissionRequest {
             title: "Run command".into(),
             detail: "df -h".into(),
+            truncated_chars: None,
         })]);
         app.apply_events(vec![Event::Done]);
         assert!(app.ui.chat.approval.is_none());
@@ -505,5 +556,55 @@ mod tests {
         assert!(single.ui.chat.answer.contains("Incomplete"));
         assert_eq!(single.ui.chat.answer, split.ui.chat.answer);
         assert!(single.conversation.is_none());
+    }
+    #[test]
+    fn stale_permission_response_notifies_expired() {
+        let mut app = pending();
+        app.ui.chat.approval = Some(Approval {
+            id: 1,
+            title: "Run command".into(),
+            detail: "df -h".into(),
+            truncated_chars: None,
+        });
+        app.respond_permission(crate::agy::PermissionDecision::Allow);
+        assert!(app.ui.chat.approval.is_none());
+        assert_eq!(
+            app.ui.notice.map(|(msg, _)| msg),
+            Some("Approval request expired")
+        );
+        assert!(!app.had_always_allow);
+    }
+    #[test]
+    fn image_turn_clears_always_allow_and_warmed_job() {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::load(), now));
+        app.conversation = Some("prior-grant".into());
+        app.had_always_allow = true;
+        app.job = Some(crate::agy::Job::launch(std::process::Command::new("cat")).unwrap());
+        app.warmed = true;
+        app.ui.insert(now, "describe");
+        app.ui.attachment = Attachment::Ready(crate::capture::Screenshot {
+            jpeg_b64: "synthetic".into(),
+            window_label: None,
+            thumb: Box::new([1; 4]),
+        });
+        app.ui.picker.active.id = "--invalid".into();
+        app.submit(now);
+        assert!(!app.had_always_allow);
+        assert!(!app.warmed);
+        assert!(app.conversation.is_none());
+        assert!(app.job.is_none());
+    }
+    #[test]
+    fn refused_turn_preserves_partial_text_and_skips_context() {
+        let mut app = pending();
+        app.apply_events(vec![Event::Delta("partial".into()), Event::Refused]);
+        assert_eq!(app.ui.chat.answer, "partial\n\n[Stopped: request refused]");
+        assert!(!app.ui.chat.waiting);
+        assert!(!app.context.fresh());
+        let mut empty = pending();
+        empty.apply_events(vec![Event::Refused]);
+        assert_eq!(empty.ui.chat.answer, "The model refused this request.");
+        assert!(!empty.ui.chat.waiting);
     }
 }

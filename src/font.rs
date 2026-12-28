@@ -4,6 +4,7 @@ use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8
 use ttf_parser::{Face, OutlineBuilder};
 
 const SCRATCH: u32 = 64;
+const MAX_SCRATCH: u32 = 256;
 const SCRATCH_OX: i32 = 12;
 const SCRATCH_OY: i32 = 44;
 
@@ -247,39 +248,45 @@ impl<'a> Font<'a> {
             kind,
         };
         if !self.bitmaps.contains_key(&key) {
-            if self.bitmaps.len() >= 2048 {
-                let mut left = 512usize;
-                self.bitmaps.retain(|k, _| {
-                    if left == 0 || k.ch.is_ascii() {
-                        true
-                    } else {
-                        left -= 1;
-                        false
-                    }
-                });
-                if left > 0 {
-                    self.bitmaps.retain(|_, _| {
-                        if left == 0 {
-                            true
-                        } else {
-                            left -= 1;
-                            false
-                        }
-                    });
-                }
-            }
+            evict_cache(&mut self.bitmaps, 2048, |k| k.ch.is_ascii());
             let scale = (size_half as f32 * 0.5) / self.em;
             let (advance, has_path) = {
                 let g = self.glyph_kind(ch, kind);
                 (g.advance, g.path.is_some())
             };
-            let bm = if has_path && advance * scale <= (SCRATCH as f32 - SCRATCH_OX as f32 - 2.) {
+            let bm = if has_path {
                 let cache = match kind {
                     FaceKind::Regular => &self.cache,
                     FaceKind::Bold => &self.heavy,
                     FaceKind::Mono => &self.mono_cache,
                 };
                 if let Some(path) = cache.get(&ch).and_then(|g| g.path.as_ref()) {
+                    let b = path.bounds();
+                    let sub = key.sub_x as f32 * 0.25;
+                    let min_px_x = (b.left() * scale + sub).floor() as i32 - 2;
+                    let max_px_x = (b.right() * scale + sub).ceil() as i32 + 2;
+                    let min_px_y = (b.top() * scale).floor() as i32 - 2;
+                    let max_px_y = (b.bottom() * scale).ceil() as i32 + 2;
+                    let (ox, oy, needed_w, needed_h) = if min_px_x >= -SCRATCH_OX
+                        && max_px_x <= SCRATCH as i32 - SCRATCH_OX
+                        && min_px_y >= -SCRATCH_OY
+                        && max_px_y <= SCRATCH as i32 - SCRATCH_OY
+                    {
+                        (SCRATCH_OX, SCRATCH_OY, SCRATCH, SCRATCH)
+                    } else {
+                        let w = max_px_x.saturating_sub(min_px_x).saturating_add(1).max(1) as u32;
+                        let h = max_px_y.saturating_sub(min_px_y).saturating_add(1).max(1) as u32;
+                        (-min_px_x, -min_px_y, w, h)
+                    };
+                    let cur_w = self.scratch.width();
+                    let cur_h = self.scratch.height();
+                    let target_w = needed_w.max(cur_w).min(MAX_SCRATCH);
+                    let target_h = needed_h.max(cur_h).min(MAX_SCRATCH);
+                    if (target_w > cur_w || target_h > cur_h)
+                        && let Some(resized) = Pixmap::new(target_w, target_h)
+                    {
+                        self.scratch = resized;
+                    }
                     self.scratch
                         .pixels_mut()
                         .fill(PremultipliedColorU8::TRANSPARENT);
@@ -289,21 +296,15 @@ impl<'a> Font<'a> {
                         path,
                         &white,
                         FillRule::Winding,
-                        Transform::from_row(
-                            scale,
-                            0.,
-                            0.,
-                            scale,
-                            SCRATCH_OX as f32 + key.sub_x as f32 * 0.25,
-                            SCRATCH_OY as f32,
-                        ),
+                        Transform::from_row(scale, 0., 0., scale, ox as f32 + sub, oy as f32),
                         None,
                     );
-                    let side = SCRATCH as usize;
+                    let sw = self.scratch.width() as usize;
+                    let sh = self.scratch.height() as usize;
                     let pixels = self.scratch.pixels();
-                    let (mut min_x, mut max_x, mut min_y, mut max_y) = (side, 0, side, 0);
-                    for y in 0..side {
-                        let row = &pixels[y * side..(y + 1) * side];
+                    let (mut min_x, mut max_x, mut min_y, mut max_y) = (sw, 0, sh, 0);
+                    for y in 0..sh {
+                        let row = &pixels[y * sw..(y + 1) * sw];
                         for (x, px) in row.iter().enumerate() {
                             if px.alpha() > 0 {
                                 min_x = min_x.min(x);
@@ -318,12 +319,12 @@ impl<'a> Font<'a> {
                         let h = max_y - min_y + 1;
                         let mut alpha = Vec::with_capacity(w * h);
                         for y in min_y..=max_y {
-                            let row = &pixels[y * side + min_x..y * side + max_x + 1];
+                            let row = &pixels[y * sw + min_x..y * sw + max_x + 1];
                             alpha.extend(row.iter().map(|px| px.alpha()));
                         }
                         GlyphBitmap {
-                            ox: min_x as i32 - SCRATCH_OX,
-                            oy: min_y as i32 - SCRATCH_OY,
+                            ox: min_x as i32 - ox,
+                            oy: min_y as i32 - oy,
                             w,
                             h,
                             alpha: alpha.into_boxed_slice(),
@@ -344,6 +345,18 @@ impl<'a> Font<'a> {
     }
 
     pub fn glyph_kind(&mut self, ch: char, kind: FaceKind) -> &Glyph {
+        if ch == '\t' {
+            let space_adv = self.advance_kind(' ', kind) * 4.;
+            let cache = match kind {
+                FaceKind::Regular => &mut self.cache,
+                FaceKind::Bold => &mut self.heavy,
+                FaceKind::Mono => &mut self.mono_cache,
+            };
+            return cache.entry(ch).or_insert(Glyph {
+                path: None,
+                advance: space_adv,
+            });
+        }
         if kind == FaceKind::Mono {
             self.ensure_mono();
         }
@@ -356,26 +369,8 @@ impl<'a> Font<'a> {
                 &mut self.mono_cache,
             ),
         };
-        if cache.len() >= 1024 && !cache.contains_key(&ch) {
-            let mut left = 256usize;
-            cache.retain(|k, _| {
-                if left == 0 || k.is_ascii() {
-                    true
-                } else {
-                    left -= 1;
-                    false
-                }
-            });
-            if left > 0 {
-                cache.retain(|_, _| {
-                    if left == 0 {
-                        true
-                    } else {
-                        left -= 1;
-                        false
-                    }
-                });
-            }
+        if !cache.contains_key(&ch) {
+            evict_cache(cache, 1024, |k| k.is_ascii());
         }
         match cache.entry(ch) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -419,6 +414,31 @@ impl<'a> Font<'a> {
     }
 }
 
+fn evict_cache<K, V>(map: &mut HashMap<K, V>, max: usize, keep_ascii: impl Fn(&K) -> bool) {
+    if map.len() < max {
+        return;
+    }
+    let mut left = max / 4;
+    map.retain(|k, _| {
+        if left == 0 || keep_ascii(k) {
+            true
+        } else {
+            left -= 1;
+            false
+        }
+    });
+    if left > 0 {
+        map.retain(|_, _| {
+            if left == 0 {
+                true
+            } else {
+                left -= 1;
+                false
+            }
+        });
+    }
+}
+
 fn empty_bitmap(advance: f32) -> GlyphBitmap {
     GlyphBitmap {
         ox: 0,
@@ -427,5 +447,56 @@ fn empty_bitmap(advance: f32) -> GlyphBitmap {
         h: 0,
         alpha: Box::new([]),
         advance,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_has_zero_ink_and_matches_layout_advance() {
+        let data = load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        for kind in [FaceKind::Regular, FaceKind::Bold, FaceKind::Mono] {
+            let expected = f.advance_kind(' ', kind) * 4.;
+            assert_eq!(f.advance_kind('\t', kind), expected);
+            let bm = f.bitmap('\t', 15., 0, kind);
+            assert_eq!(bm.w, 0);
+            assert_eq!(bm.h, 0);
+            assert!(bm.alpha.is_empty());
+            assert_eq!(bm.advance, expected);
+            let g = f.glyph_kind('\t', kind);
+            assert!(g.path.is_none());
+            assert_eq!(g.advance, expected);
+        }
+        for strong in [false, true] {
+            let expected = f.advance_kind(
+                '\t',
+                if strong {
+                    FaceKind::Bold
+                } else {
+                    FaceKind::Regular
+                },
+            );
+            let w = f.weight('\t', strong);
+            assert!(w.path.is_none());
+            assert_eq!(w.advance, expected);
+        }
+    }
+
+    #[test]
+    fn normal_and_wide_glyphs_rasterize_without_panicking() {
+        let data = load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let a = f.bitmap('A', 15., 0, FaceKind::Regular);
+        assert!(a.w > 0 && a.h > 0);
+        assert_eq!(a.alpha.len(), a.w * a.h);
+        let w = f.bitmap('W', 48., 0, FaceKind::Regular);
+        assert!(w.w > 0 && w.h > 0);
+        assert_eq!(w.alpha.len(), w.w * w.h);
+        let em_dash = f.bitmap('\u{2E3B}', 48., 0, FaceKind::Regular);
+        assert_eq!(em_dash.alpha.len(), em_dash.w * em_dash.h);
+        assert!(f.scratch.width() <= MAX_SCRATCH && f.scratch.height() <= MAX_SCRATCH);
     }
 }

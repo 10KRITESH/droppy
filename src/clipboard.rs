@@ -6,6 +6,10 @@ use std::{
     io::Write,
     os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -13,6 +17,13 @@ const MAX_PASTE_BYTES: usize = 64 * 1024;
 const PASTE_TIMEOUT: Duration = Duration::from_millis(500);
 const COPY_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_OPENERS: usize = 16;
+
+fn cancel_and_join<T: Send + 'static>(worker: &mut Option<Worker<T>>, cancel: &AtomicBool) {
+    if let Some(worker) = worker.take() {
+        cancel.store(true, Ordering::Relaxed);
+        let _ = worker.join();
+    }
+}
 
 pub enum Action {
     Copy,
@@ -26,31 +37,50 @@ pub enum CopyOutcome {
 }
 
 pub struct CopyJob {
-    pub worker: Worker<bool>,
+    worker: Option<Worker<bool>>,
+    cancel: Arc<AtomicBool>,
     action: Action,
 }
 
 impl CopyJob {
+    pub fn ready(&self) -> Option<&std::os::unix::net::UnixStream> {
+        self.worker.as_ref().map(|w| &w.ready)
+    }
+
+    pub fn cancel_and_join(mut self) {
+        cancel_and_join(&mut self.worker, &self.cancel);
+    }
+
     pub fn start(slot: &mut Option<Self>, text: &str, action: Action) -> Result<(), &'static str> {
         if slot.is_some() {
             return Err("Copy already in progress");
         }
         let text = text.to_owned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         let worker = Worker::spawn("dropy-copy", move || {
-            copy_with(Command::new("wl-copy"), text.as_bytes())
+            copy_with(Command::new("wl-copy"), text.as_bytes(), &worker_cancel)
         })
         .map_err(|_| "Copy failed to start")?;
-        *slot = Some(Self { worker, action });
+        *slot = Some(Self {
+            worker: Some(worker),
+            cancel,
+            action,
+        });
         Ok(())
     }
 
     pub fn finish(slot: &mut Option<Self>) -> Option<CopyOutcome> {
-        if !slot.as_ref()?.worker.is_finished() {
+        if !slot.as_ref()?.worker.as_ref()?.is_finished() {
             return None;
         }
-        let job = slot.take()?;
-        if job.worker.join().unwrap_or(false) {
-            Some(CopyOutcome::Done(job.action))
+        let mut job = slot.take()?;
+        let worker = job.worker.take()?;
+        if worker.join().unwrap_or(false) {
+            Some(CopyOutcome::Done(std::mem::replace(
+                &mut job.action,
+                Action::Copy,
+            )))
         } else {
             crate::log::line("clipboard: copy failed");
             Some(CopyOutcome::Failed)
@@ -58,7 +88,16 @@ impl CopyJob {
     }
 }
 
-fn copy_with(mut command: Command, mut bytes: &[u8]) -> bool {
+impl Drop for CopyJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+fn copy_with(mut command: Command, mut bytes: &[u8], cancel: &AtomicBool) -> bool {
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
     let Ok(mut child) = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -72,22 +111,43 @@ fn copy_with(mut command: Command, mut bytes: &[u8]) -> bool {
     let mut pipe = child.stdin.take().unwrap();
     let result = (|| -> anyhow::Result<bool> {
         rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK)?;
-        while !bytes.is_empty() && Instant::now() < deadline {
+        while !bytes.is_empty() && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
             match pipe.write(bytes) {
                 Ok(0) => return Ok(false),
                 Ok(n) => bytes = &bytes[n..],
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2))
+                    let wait = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(20));
+                    let timeout = rustix::event::Timespec {
+                        tv_sec: wait.as_secs() as _,
+                        tv_nsec: wait.subsec_nanos() as _,
+                    };
+                    let mut pfd = [rustix::event::PollFd::new(
+                        &pipe,
+                        rustix::event::PollFlags::OUT,
+                    )];
+                    match rustix::event::poll(&mut pfd, Some(&timeout)) {
+                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
         }
         drop(pipe);
-        while bytes.is_empty() && Instant::now() < deadline {
+        while bytes.is_empty() && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
             if let Some(status) = child.try_wait()? {
                 return Ok(status.success());
             }
-            std::thread::sleep(Duration::from_millis(3));
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(5));
+            let timeout = rustix::event::Timespec {
+                tv_sec: wait.as_secs() as _,
+                tv_nsec: wait.subsec_nanos() as _,
+            };
+            let _ = rustix::event::poll(&mut [], Some(&timeout));
         }
         Ok(false)
     })();
@@ -110,31 +170,44 @@ pub enum PasteOutcome {
 }
 
 pub struct PasteJob {
-    pub worker: Worker<Option<String>>,
+    worker: Option<Worker<Option<String>>>,
+    cancel: Arc<AtomicBool>,
     draft: String,
     range: std::ops::Range<usize>,
 }
 
 impl PasteJob {
+    pub fn ready(&self) -> Option<&std::os::unix::net::UnixStream> {
+        self.worker.as_ref().map(|w| &w.ready)
+    }
+
+    pub fn cancel_and_join(mut self) {
+        cancel_and_join(&mut self.worker, &self.cancel);
+    }
+
     pub fn start(draft: &crate::ui::Draft) -> Result<Self, &'static str> {
-        let worker =
-            Worker::spawn("dropy-paste", paste_text).map_err(|_| "Paste failed to start")?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker = Worker::spawn("dropy-paste", move || paste_text(&worker_cancel))
+            .map_err(|_| "Paste failed to start")?;
         Ok(Self {
-            worker,
+            worker: Some(worker),
+            cancel,
             draft: draft.text.clone(),
             range: draft.range(),
         })
     }
 
     pub fn finish(slot: &mut Option<Self>, draft: &crate::ui::Draft) -> Option<PasteOutcome> {
-        if !slot.as_ref()?.worker.is_finished() {
+        if !slot.as_ref()?.worker.as_ref()?.is_finished() {
             return None;
         }
-        let job = slot.take()?;
+        let mut job = slot.take()?;
         if draft.text != job.draft || draft.range() != job.range {
             return Some(PasteOutcome::Changed);
         }
-        let text = match job.worker.join() {
+        let worker = job.worker.take()?;
+        let text = match worker.join() {
             Ok(Some(text)) => text,
             Ok(None) => return Some(PasteOutcome::Empty),
             Err(_) => return Some(PasteOutcome::Failed),
@@ -147,10 +220,20 @@ impl PasteJob {
     }
 }
 
-fn paste_text() -> Option<String> {
+impl Drop for PasteJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+fn paste_text(cancel: &AtomicBool) -> Option<String> {
     let mut cmd = Command::new("wl-paste");
     cmd.args(["--no-newline", "--type", "text"]);
-    let data = crate::agy::run_stdout_bounded(cmd, MAX_PASTE_BYTES, PASTE_TIMEOUT).ok()?;
+    let (data, status) =
+        crate::agy::collect_stdout(cmd, MAX_PASTE_BYTES, PASTE_TIMEOUT, Some(cancel)).ok()?;
+    if !status.success() || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let raw = String::from_utf8_lossy(&data);
     let cleaned: String = raw
         .chars()
@@ -162,7 +245,11 @@ fn paste_text() -> Option<String> {
 pub fn is_safe_url(url: &str) -> bool {
     (url.starts_with("https://") || url.starts_with("http://"))
         && url.len() <= 2048
-        && !url.chars().any(char::is_control)
+        && !url.chars().any(|c| {
+            c.is_control()
+                || c.is_ascii_whitespace()
+                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
 }
 
 #[derive(Default)]
@@ -225,7 +312,7 @@ mod tests {
         let run = |script: &str| {
             let mut cmd = Command::new("sh");
             cmd.args(["-c", script]);
-            copy_with(cmd, &vec![42; 256 * 1024])
+            copy_with(cmd, &vec![42; 256 * 1024], &AtomicBool::new(false))
         };
         assert!(run("cat >/dev/null"));
         assert!(!run("cat >/dev/null; exit 1"));
@@ -233,10 +320,30 @@ mod tests {
         assert!(!run("exec sleep 3"));
     }
     #[test]
+    fn copy_job_cancel_and_join_stops_slow_worker() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker = Worker::spawn("test-copy-cancel", move || {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exec sleep 5"]);
+            copy_with(cmd, b"", &worker_cancel)
+        })
+        .unwrap();
+        let job = CopyJob {
+            worker: Some(worker),
+            cancel,
+            action: Action::Copy,
+        };
+        let start = Instant::now();
+        job.cancel_and_join();
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+    #[test]
     fn delayed_paste_requires_unchanged_draft() {
         let mut draft = crate::ui::Draft::default();
         let mut job = Some(PasteJob {
-            worker: Worker::spawn("test", || Some("old".into())).unwrap(),
+            worker: Some(Worker::spawn("test", || Some("old".into())).unwrap()),
+            cancel: Arc::new(AtomicBool::new(false)),
             draft: String::new(),
             range: 0..0,
         });
@@ -257,5 +364,9 @@ mod tests {
         assert!(!is_safe_url("file:///etc/passwd"));
         assert!(!is_safe_url("javascript:alert(1)"));
         assert!(!is_safe_url("https://example.com/\nfoo"));
+        assert!(!is_safe_url("https://example.com/with space"));
+        assert!(!is_safe_url("https://example.com/\tfoo"));
+        assert!(!is_safe_url("https://example.com/\u{202E}gpj.exe"));
+        assert!(!is_safe_url("https://example.com/\u{2066}foo\u{2069}"));
     }
 }

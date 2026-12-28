@@ -184,7 +184,7 @@ impl Discovery {
                 .as_ref()
                 .is_none_or(|e| fcntl_setfl(e, OFlags::NONBLOCK).is_err())
         {
-            crate::agy::terminate_group(child, false);
+            crate::agy::terminate_group(child, true);
             bail!("Could not configure model discovery pipes");
         }
         Ok(Self {
@@ -197,30 +197,72 @@ impl Discovery {
             start: Instant::now(),
         })
     }
+    fn terminate_with(&mut self, wait_inline: bool) {
+        if let Some(child) = self.child.take() {
+            // Leader is kept unreaped until now, so its PGID cannot be reused.
+            crate::agy::terminate_group(child, wait_inline);
+        }
+        self.out = None;
+        self.err = None;
+    }
+    fn terminate(&mut self) {
+        self.terminate_with(false);
+    }
+    pub fn shutdown(mut self) {
+        self.terminate_with(true);
+    }
     pub fn check(&mut self) -> Result<Option<Catalog>> {
         crate::agy::drain_pipe(&mut self.out, &mut self.data, MAX_CATALOG_BYTES + 1, false);
         crate::agy::drain_pipe(&mut self.err, &mut self.stderr, MAX_ERR_BYTES, true);
-        if self.start.elapsed() > Duration::from_secs(20) {
-            bail!("Model lookup timed out")
-        }
-        if self.exit_status.is_none() {
-            let Some(child) = self.child.as_mut() else {
-                return Ok(None);
-            };
-            let Some(status) = child.try_wait()? else {
-                return Ok(None);
-            };
-            // Clear immediately after reaping so Drop/timeout never signals a reused PID.
-            self.child = None;
-            self.exit_status = Some(status);
-        }
-        if self.out.is_some() {
-            return Ok(None);
-        }
-        let status = self.exit_status.expect("set above");
         if self.data.len() > MAX_CATALOG_BYTES {
+            self.terminate();
             bail!("Model catalog too large");
         }
+        if self.start.elapsed() > Duration::from_secs(20) {
+            self.terminate();
+            bail!("Model lookup timed out")
+        }
+        if self.out.is_some() {
+            // Keep the leader unreaped while stdout is still open (e.g., a descendant
+            // inherited the pipe) so timeout/Drop can safely signal its process group.
+            return Ok(None);
+        }
+        let status = match self.exit_status {
+            Some(status) => status,
+            None => {
+                let Some(child) = self.child.as_mut() else {
+                    return Ok(None);
+                };
+                let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) else {
+                    self.terminate();
+                    bail!("Invalid model lookup process ID");
+                };
+                match rustix::process::waitid(
+                    rustix::process::WaitId::Pid(pid),
+                    rustix::process::WaitIdOptions::EXITED
+                        | rustix::process::WaitIdOptions::NOHANG
+                        | rustix::process::WaitIdOptions::NOWAIT,
+                ) {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(_)) => {
+                        // Signal remaining process-group members before reaping the leader.
+                        let _ =
+                            rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+                        let Some(status) = child.try_wait()? else {
+                            return Ok(None);
+                        };
+                        self.child = None;
+                        self.exit_status = Some(status);
+                        status
+                    }
+                    Err(rustix::io::Errno::INTR) => return Ok(None),
+                    Err(e) => {
+                        self.terminate();
+                        return Err(e.into());
+                    }
+                }
+            }
+        };
         if !status.success() {
             let msg = String::from_utf8_lossy(&self.stderr).trim().to_owned();
             if msg.is_empty() {
@@ -238,9 +280,7 @@ impl Discovery {
 }
 impl Drop for Discovery {
     fn drop(&mut self) {
-        if let Some(child) = self.child.take() {
-            crate::agy::terminate_group(child, false);
-        }
+        self.terminate();
     }
 }
 
@@ -378,5 +418,82 @@ mod tests {
             ..Default::default()
         };
         p.step(1);
+    }
+    #[test]
+    fn discovery_keeps_leader_unreaped_while_descendant_holds_stdout_and_cleans_up() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!; exit 0"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let leader_pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+        let out = child.stdout.take().unwrap();
+        let err = child.stderr.take().unwrap();
+        fcntl_setfl(&out, OFlags::NONBLOCK).unwrap();
+        fcntl_setfl(&err, OFlags::NONBLOCK).unwrap();
+        let mut disc = Discovery {
+            child: Some(child),
+            exit_status: None,
+            out: Some(out),
+            err: Some(err),
+            data: Vec::new(),
+            stderr: Vec::new(),
+            start: Instant::now(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let grandchild_pid: i32 = loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for leader exit"
+            );
+            assert!(disc.check().unwrap().is_none());
+            assert!(
+                disc.child.is_some(),
+                "leader must remain unreaped while stdout is open"
+            );
+            assert!(disc.exit_status.is_none());
+            let leader_exited = matches!(
+                rustix::process::waitid(
+                    rustix::process::WaitId::Pid(leader_pid),
+                    rustix::process::WaitIdOptions::EXITED
+                        | rustix::process::WaitIdOptions::NOHANG
+                        | rustix::process::WaitIdOptions::NOWAIT,
+                ),
+                Ok(Some(_))
+            );
+            if leader_exited
+                && let Ok(text) = std::str::from_utf8(&disc.data)
+                && let Some(line) = text.lines().next()
+                && let Ok(pid) = line.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            disc.out.is_some(),
+            "grandchild should still hold stdout open"
+        );
+        assert!(disc.check().unwrap().is_none());
+        assert!(disc.child.is_some());
+        drop(disc);
+        let dead_deadline = Instant::now() + Duration::from_secs(2);
+        let pid = rustix::process::Pid::from_raw(grandchild_pid).unwrap();
+        loop {
+            let alive = rustix::process::test_kill_process(pid).is_ok()
+                && std::fs::read_to_string(format!("/proc/{grandchild_pid}/stat"))
+                    .is_ok_and(|stat| !stat.contains(") Z "));
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < dead_deadline,
+                "grandchild was not terminated"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }

@@ -112,7 +112,7 @@ impl Config {
         cfg.ignore_windows.retain(|s| !s.trim().is_empty());
         if cfg.ignore_windows.len() > 64 || cfg.ignore_windows.iter().any(|s| s.len() > 128) {
             crate::log::line(
-                "config: ignore_windows permits 64 nonempty entries of at most 128 bytes each",
+                "config: ignore_windows permits 64 custom nonempty entries of at most 128 bytes each",
             );
             return (None, Some("ignore_windows limit exceeded; safe mode"));
         }
@@ -138,18 +138,19 @@ impl Config {
     }
 }
 
-pub fn state_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| Path::new(v).is_absolute()) {
+fn xdg_dir(var: &str, fallback: &str) -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os(var).filter(|v| Path::new(v).is_absolute()) {
         return Some(PathBuf::from(xdg).join("dropy"));
     }
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state/dropy"))
+    Some(PathBuf::from(std::env::var_os("HOME")?).join(fallback))
+}
+
+pub fn state_dir() -> Option<PathBuf> {
+    xdg_dir("XDG_STATE_HOME", ".local/state/dropy")
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute()) {
-        return Some(PathBuf::from(xdg).join("dropy/config.toml"));
-    }
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/dropy/config.toml"))
+    Some(xdg_dir("XDG_CONFIG_HOME", ".config/dropy")?.join("config.toml"))
 }
 
 #[cfg(test)]

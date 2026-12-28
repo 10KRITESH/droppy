@@ -6,6 +6,7 @@ pub const WIDTH: u32 = 608;
 pub const HEIGHT: u32 = 402;
 pub const TOP: f32 = 13.;
 pub const ROW: f32 = 23.;
+pub const PICKER_DIVIDER_X: f32 = 325.;
 pub const MAX_ANSWER_CHARS: usize = 1024 * 1024 + 128;
 
 pub fn sanitize_into(dst: &mut String, message: &str, max_chars: usize) {
@@ -52,7 +53,9 @@ pub enum Hit {
     Close,
     AutoApprove,
     Approve,
+    ApproveAlways,
     Deny,
+    ApprovalDetail,
     Draft,
     Send,
     Capture,
@@ -76,7 +79,9 @@ pub struct Bounds {
     pub chip_h: f32,
     pub chip_rect: Option<(f32, f32, f32, f32)>,
     pub approval_h: f32,
+    pub approval_text_rect: Option<(f32, f32, f32, f32)>,
     pub approve_rect: Option<(f32, f32, f32, f32)>,
+    pub approve_always_rect: Option<(f32, f32, f32, f32)>,
     pub deny_rect: Option<(f32, f32, f32, f32)>,
     pub menu: bool,
     pub header_busy: bool,
@@ -99,7 +104,9 @@ impl Bounds {
             chip_h: 0.,
             chip_rect: None,
             approval_h: 0.,
+            approval_text_rect: None,
             approve_rect: None,
+            approve_always_rect: None,
             deny_rect: None,
             menu: false,
             header_busy: false,
@@ -149,12 +156,15 @@ impl Bounds {
             }
             if row >= 0. && row < crate::models::VISIBLE as f32 * 36. {
                 let index = (row / 36.) as usize;
-                if x - self.x < 325. {
-                    if index < self.family_count {
-                        return Hit::Family(index);
+                let row_y = TOP + 87. + 36. * index as f32;
+                if row_y + 33. <= TOP + self.h - 15. {
+                    if x - self.x < PICKER_DIVIDER_X {
+                        if index < self.family_count {
+                            return Hit::Family(index);
+                        }
+                    } else if index < self.level_count {
+                        return Hit::Level(index);
                     }
-                } else if index < self.level_count {
-                    return Hit::Level(index);
                 }
             }
             return Hit::Transcript;
@@ -175,6 +185,14 @@ impl Bounds {
         {
             return Hit::Approve;
         }
+        if let Some((cx, cy, cw, ch)) = self.approve_always_rect
+            && x >= cx
+            && x <= cx + cw
+            && y >= cy
+            && y <= cy + ch
+        {
+            return Hit::ApproveAlways;
+        }
         if let Some((cx, cy, cw, ch)) = self.deny_rect
             && x >= cx
             && x <= cx + cw
@@ -182,6 +200,14 @@ impl Bounds {
             && y <= cy + ch
         {
             return Hit::Deny;
+        }
+        if let Some((cx, cy, cw, ch)) = self.approval_text_rect
+            && x >= cx
+            && x <= cx + cw
+            && y >= cy
+            && y <= cy + ch
+        {
+            return Hit::ApprovalDetail;
         }
         if let Some((cx, cy)) = self.details
             && (x - cx).abs() < 32.
@@ -487,10 +513,12 @@ impl Draft {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Approval {
+    pub id: u64,
     pub title: String,
     pub detail: String,
+    pub truncated_chars: Option<usize>,
 }
 #[derive(Default)]
 pub struct Chat {
@@ -538,6 +566,8 @@ pub struct Ui {
     pub carried: bool,
     pub started: Option<Instant>,
     pub chat: Chat,
+    pub approval_expanded: bool,
+    approval_seq: u64,
     pub history: Vec<Chat>,
     pub details: bool,
     pub revision: u64,
@@ -569,6 +599,8 @@ impl Ui {
             carried: false,
             started: None,
             details: false,
+            approval_expanded: false,
+            approval_seq: 0,
             revision: 0,
             turn: 0,
             style,
@@ -592,6 +624,21 @@ impl Ui {
             && !matches!(self.attachment, Attachment::Ready(_))
             && (self.auto_approve || self.turn == 0)
     }
+    pub fn set_approval_prompt(
+        &mut self,
+        title: String,
+        detail: String,
+        truncated_chars: Option<usize>,
+    ) {
+        self.approval_seq = self.approval_seq.wrapping_add(1);
+        self.approval_expanded = false;
+        self.chat.approval = Some(Approval {
+            id: self.approval_seq,
+            title,
+            detail,
+            truncated_chars,
+        });
+    }
     pub fn reset_chat(&mut self, style: Style) {
         self.style = style;
         self.notice = None;
@@ -599,6 +646,7 @@ impl Ui {
         self.auto_approve = false;
         self.picker.open = false;
         self.chat = Chat::default();
+        self.approval_expanded = false;
         self.history.clear();
         self.draft = Draft::default();
         self.tool = false;
@@ -671,6 +719,7 @@ impl Ui {
             question: std::mem::take(&mut self.draft).text,
             ..Default::default()
         };
+        self.approval_expanded = false;
         self.set_expanded(now, true);
     }
     pub fn answered(&mut self, message: String, error: bool) {
@@ -680,6 +729,7 @@ impl Ui {
         self.chat.error = error;
         self.chat.uncertain = false;
         self.chat.approval = None;
+        self.approval_expanded = false;
         self.chat.scroll = 0;
         self.chat.answer.clear();
         sanitize_into(&mut self.chat.answer, &message, MAX_ANSWER_CHARS);
@@ -755,10 +805,14 @@ mod tests {
                     b.hit(b.x + 32., TOP + b.h - 12. - b.field_h + 22.),
                     Hit::Capture
                 );
-                b.approve_rect = Some((100., 80., 58., 24.));
-                b.deny_rect = Some((40., 80., 54., 24.));
-                assert_eq!(b.hit(120., 90.), Hit::Approve);
-                assert_eq!(b.hit(60., 90.), Hit::Deny);
+                b.approve_rect = Some((280., 80., 58., 24.));
+                b.approve_always_rect = Some((170., 80., 96., 24.));
+                b.deny_rect = Some((110., 80., 54., 24.));
+                b.approval_text_rect = Some((b.x + 12., 76., 280., 36.));
+                assert_eq!(b.hit(300., 90.), Hit::Approve);
+                assert_eq!(b.hit(200., 90.), Hit::ApproveAlways);
+                assert_eq!(b.hit(130., 90.), Hit::Deny);
+                assert_eq!(b.hit(b.x + 25., 90.), Hit::ApprovalDetail);
                 b.menu = true;
                 b.h = 300.;
                 b.family_count = 1;
@@ -767,6 +821,11 @@ mod tests {
                 assert_eq!(b.hit(b.x + 100., TOP + 140.), Hit::Transcript);
                 assert_eq!(b.hit(b.x + 400., TOP + 140.), Hit::Level(1));
                 assert_eq!(b.hit(b.x + 400., TOP + 180.), Hit::Transcript);
+                // Clipped menu rows past `TOP + self.h - 15.` must not hit-test.
+                b.h = 160.;
+                assert_eq!(b.hit(b.x + 400., TOP + 140.), Hit::Transcript);
+                b.h = 130.;
+                assert_eq!(b.hit(b.x + 400., TOP + 140.), Hit::None);
             }
         }
     }

@@ -26,7 +26,22 @@ pub struct LinkTarget {
     pub url: Arc<str>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
+struct CopiedKey(Option<Arc<str>>);
+
+impl PartialEq for CopiedKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for CopiedKey {}
+
+#[derive(Clone, PartialEq, Eq)]
 struct TranscriptKey {
     revision: u64,
     turn: u64,
@@ -42,7 +57,7 @@ struct TranscriptKey {
     hover_details: bool,
     hover_copy: Option<usize>,
     hover_link: Option<usize>,
-    copied_idx: Option<usize>,
+    copied_block: CopiedKey,
     waiting_tick: (u64, i32),
     surface: Rgb,
     ink: Rgb,
@@ -136,7 +151,7 @@ pub fn draw_grouped(
             Hit::Link(i) => Some(i),
             _ => None,
         },
-        copied_idx: ui.copied_block.as_ref().map(|c| c.as_ptr() as usize),
+        copied_block: CopiedKey(ui.copied_block.clone()),
         waiting_tick: if ui.chat.waiting && ui.chat.answer.is_empty() {
             (ctx.seconds, (ctx.phase * 120.).round() as i32)
         } else {
@@ -158,7 +173,7 @@ pub fn draw_grouped(
         w: rx1.saturating_sub(rx0) as u32,
         h: ry1.saturating_sub(ry0) as u32,
     };
-    if restore_cached(p, b, &mut ctx, cache_key, clip_rect) {
+    if restore_cached(p, b, &mut ctx, cache_key.clone(), clip_rect) {
         return;
     }
 

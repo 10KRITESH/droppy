@@ -1,6 +1,10 @@
 use super::Config;
 use serde::Deserialize;
-use std::{process::Command, time::Duration};
+use std::{
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 #[derive(Default, Deserialize, PartialEq)]
 pub(super) struct ActiveWindow {
@@ -57,13 +61,21 @@ impl PartialEq for DesktopSnapshot {
     }
 }
 
-pub(super) fn checked_desktop(config: &Config) -> Option<DesktopSnapshot> {
-    let win = active_window()?;
-    let monitor = focused_monitor()?;
+fn run_hyprctl(args: &[&str], limit: usize, cancel: &AtomicBool) -> Option<Vec<u8>> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut cmd = Command::new("hyprctl");
-    cmd.args(["clients", "-j"]);
-    let bytes =
-        crate::agy::run_stdout_bounded(cmd, 4 * 1024 * 1024, Duration::from_millis(300)).ok()?;
+    cmd.args(args);
+    let (bytes, status) =
+        crate::agy::collect_stdout(cmd, limit, Duration::from_millis(300), Some(cancel)).ok()?;
+    (status.success() && !cancel.load(Ordering::Relaxed)).then_some(bytes)
+}
+
+pub(super) fn checked_desktop(config: &Config, cancel: &AtomicBool) -> Option<DesktopSnapshot> {
+    let win = active_window(cancel)?;
+    let monitor = focused_monitor(cancel)?;
+    let bytes = run_hyprctl(&["clients", "-j"], 4 * 1024 * 1024, cancel)?;
     let clients: Vec<Client> = serde_json::from_slice(&bytes).ok()?;
     if monitor.name.is_empty() || !allowed(config, &win, &clients) {
         return None;
@@ -81,26 +93,31 @@ pub(super) fn checked_desktop(config: &Config) -> Option<DesktopSnapshot> {
     })
 }
 
-fn active_window() -> Option<ActiveWindow> {
-    let mut cmd = Command::new("hyprctl");
-    cmd.args(["activewindow", "-j"]);
-    let bytes = crate::agy::run_stdout_bounded(cmd, 64 * 1024, Duration::from_millis(300)).ok()?;
+fn active_window(cancel: &AtomicBool) -> Option<ActiveWindow> {
+    let bytes = run_hyprctl(&["activewindow", "-j"], 64 * 1024, cancel)?;
     serde_json::from_slice(&bytes).ok()
 }
 
-fn focused_monitor() -> Option<HyprMonitor> {
-    let mut cmd = Command::new("hyprctl");
-    cmd.args(["monitors", "-j"]);
-    let bytes = crate::agy::run_stdout_bounded(cmd, 64 * 1024, Duration::from_millis(300)).ok()?;
+fn focused_monitor(cancel: &AtomicBool) -> Option<HyprMonitor> {
+    let bytes = run_hyprctl(&["monitors", "-j"], 64 * 1024, cancel)?;
     let list: Vec<HyprMonitor> = serde_json::from_slice(&bytes).ok()?;
     list.into_iter().find(|m| m.focused)
 }
 
+fn strip_label_unsafe(s: &str) -> String {
+    s.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+
 pub(super) fn window_label(win: &ActiveWindow) -> Option<String> {
-    let class = win.class.trim();
+    let class = strip_label_unsafe(win.class.trim());
     // Strip reverse-DNS prefixes (e.g., com.t3tools.T3Code -> T3Code) for compact chips.
-    let short_class = class.rsplit('.').next().unwrap_or(class);
-    let title = win.title.trim();
+    let short_class = class.rsplit('.').next().unwrap_or(&class).trim();
+    let title = strip_label_unsafe(win.title.trim());
+    let title = title.trim();
     if short_class.is_empty() && title.is_empty() {
         return None;
     }
@@ -140,5 +157,78 @@ mod tests {
         assert!(allowed(&cfg, &win, &clients));
         clients.push(client("2", "KeePassXC"));
         assert!(!allowed(&cfg, &win, &clients));
+    }
+
+    #[test]
+    fn cancelled_hyprctl_skips_spawn() {
+        let cancel = AtomicBool::new(true);
+        assert!(run_hyprctl(&["activewindow", "-j"], 64 * 1024, &cancel).is_none());
+        assert!(checked_desktop(&Config::default(), &cancel).is_none());
+    }
+
+    #[test]
+    fn window_label_strips_control_and_bidi_chars() {
+        let win = ActiveWindow {
+            address: "1".into(),
+            class: "com.example.App\x07\u{202E}".into(),
+            title: "Doc\n\u{2066}secret\u{2069}\x1b[31m".into(),
+            ..Default::default()
+        };
+        assert_eq!(window_label(&win).as_deref(), Some("App — Docsecret[31m"));
+        let only_unsafe = ActiveWindow {
+            class: "\x00\u{202D}".into(),
+            title: "\n\u{202E}".into(),
+            ..Default::default()
+        };
+        assert!(window_label(&only_unsafe).is_none());
+    }
+
+    #[test]
+    fn allowed_skips_hidden_and_checks_unknown_visibility() {
+        let cfg = Config::default();
+        let win = ActiveWindow {
+            address: "1".into(),
+            class: "editor".into(),
+            ..Default::default()
+        };
+        let clients = vec![
+            Client {
+                address: "1".into(),
+                class: "editor".into(),
+                title: String::new(),
+                mapped: true,
+                hidden: false,
+                visible: None,
+            },
+            Client {
+                address: "2".into(),
+                class: "KeePassXC".into(),
+                title: String::new(),
+                mapped: true,
+                hidden: true,
+                visible: Some(true),
+            },
+        ];
+        // Hidden private window is ignored; visible: None active window is treated as visible.
+        assert!(allowed(&cfg, &win, &clients));
+        let visible_none_private = vec![
+            Client {
+                address: "1".into(),
+                class: "editor".into(),
+                title: String::new(),
+                mapped: true,
+                hidden: false,
+                visible: Some(true),
+            },
+            Client {
+                address: "2".into(),
+                class: "KeePassXC".into(),
+                title: String::new(),
+                mapped: true,
+                hidden: false,
+                visible: None,
+            },
+        ];
+        assert!(!allowed(&cfg, &win, &visible_none_private));
     }
 }

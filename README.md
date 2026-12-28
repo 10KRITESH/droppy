@@ -40,8 +40,8 @@ Press **Super + I** to open a compact desktop chat. Ask questions, attach a scre
   │  • session/set_model → session/prompt                   │
   │  • streams agent_message_chunk + tool_call updates      │
   │  • run_command / file / web tools from dropy-chat       │
-  │  • session/request_permission → Allow / Deny bar        │
-  │  • terminal/* requests handled by Dropy's process mgr   │
+  │  • session/request_permission → Allow / Always / Deny   │
+  │  • terminal/* requests rejected (-32601, fail closed)   │
   └───────────────────────────┬─────────────────────────────┘
                               │
                               ▼
@@ -67,9 +67,9 @@ Press **Super + I** to open a compact desktop chat. Ask questions, attach a scre
 | **Screen Awareness** | Manual capture by default, with optional auto or focused-window capture and a removable thumbnail chip |
 | **Privacy Checks** | Skips capture when visible windows match the ignore list, focus changes mid-capture, or checks fail |
 | **Rich Transcript** | Markdown rendering, fenced code blocks with **Copy**, clickable HTTPS links, error Details, and scrolling |
-| **Command Tools** | Agent definition exposes `run_command`, file, task, and web tools; commands run inside AGY's `--sandbox` |
-| **Tool Approvals** | Safe mode shows an **Allow / Deny** bar for AGY permission requests; Auto-approve skips prompts |
-| **ACP Terminals** | Advertises ACP terminal support with process groups, environment allowlist, bounded output, and kill/release cleanup |
+| **Command Tools** | Agent definition exposes `run_command`, file, task, and web tools; Dropy passes `--sandbox` to `agy` (enforced by the external `agy` binary, not verified by Dropy) |
+| **Tool Approvals** | Safe mode shows an **Allow / Always allow / Deny** bar for AGY permission requests; Allow / Deny require `allow_once` / `reject_once`, and Always allow is scoped to the exact tool name and command/target/args for the current session |
+| **ACP Terminals** | Does not advertise unsandboxed client `terminal/*` execution (incoming requests fail closed with `-32601`); commands run via AGY's own `run_command` inside `--sandbox` |
 | **Session Handling** | Local context rollover, 1 MiB reply cap, cancellation, and fresh sessions after errors or interruption |
 | **Model Picker** | Lists live models from `agy models` on demand and persists the selected variant and reasoning level |
 | **Privacy Hardening** | Private runtime socket/lockfile, capped logs and buffers, zeroized transient buffers, fail-closed config |
@@ -86,7 +86,7 @@ Press **Super + I** to open a compact desktop chat. Ask questions, attach a scre
 | **Rendering** | `tiny-skia` + SHM buffers | Cached vector UI, text, markdown, damage tracking |
 | **Text** | `xkbcommon`, `ttf-parser`, fontconfig fallback | Keyboard handling and glyph raster cache |
 | **AI Backend** | AGY CLI (`agy acp`) | Streaming chat, tools, sandboxed command execution |
-| **Protocol** | ACP JSON-RPC 2.0 over stdio | Sessions, prompts, images, permissions, terminals |
+| **Protocol** | ACP JSON-RPC 2.0 over stdio | Sessions, prompts, images, permissions |
 | **Capture** | `zwlr_screencopy_manager_v1`, `grim`, `slurp` | Full-screen, window, and region screenshots |
 | **Imaging** | `jpeg-encoder`, `png` | Downscaled JPEG q80 attachments and thumbnails |
 | **Config / State** | `serde`, `toml`, JSON | `config.toml` and `model.json` persistence |
@@ -100,7 +100,7 @@ Press **Super + I** to open a compact desktop chat. Ask questions, attach a scre
 
 - Linux with **Wayland** (Hyprland recommended; needed for focus detection and privacy checks)
 - **Rust** toolchain (edition 2024)
-- **AGY CLI** installed at `~/.local/bin/agy` or on `PATH`, signed in, with ACP image input, resume, model selection, and terminal support
+- **AGY CLI** installed at `~/.local/bin/agy` or on `PATH`, signed in, with ACP image input, resume, and model selection support
 - Optional tools: `wl-copy` / `wl-paste` (clipboard), `xdg-open` (links), `grim` / `slurp` (capture fallbacks)
 
 ### 1. Clone & Build
@@ -164,11 +164,11 @@ Toggle the overlay open or hidden. Submitted work keeps running while hidden.
 
 ### `./toggle --with-screen`
 
-Open or recapture with a full-screen capture. Returns `{"status":"busy"}` if a capture is already active. Disabled when configuration is invalid.
+Open or recapture with a full-screen capture. Prints `{"status":"busy"}` to stdout and exits 0 if a capture is already active. Disabled when configuration is invalid.
 
 ### `./toggle --region`
 
-Open or recapture with interactive `slurp` region selection. Returns `{"status":"busy"}` if a capture is already active.
+Open or recapture with interactive `slurp` region selection. Prints `{"status":"busy"}` to stdout and exits 0 if a capture is already active.
 
 ### `./toggle --status`
 
@@ -192,7 +192,7 @@ Stop the running overlay and its local AGY child process, even when hidden.
 
 ### `./toggle --preview <directory>`
 
-Render sample UI frames (`compact.png`, `models.png`, `composer.png`, `expanded.png`, `retry.png`, `rich.png`, `approval.png`) into the given directory.
+Render sample UI frames (`compact.png`, `models.png`, `composer.png`, `expanded.png`, `retry.png`, `rich.png`, `approval.png`) into the given directory. Set `DROPY_PREVIEW_FRAMES=1` to render the full preview frame set.
 
 ### `./toggle --bench`
 
@@ -212,12 +212,12 @@ Run renderer and layout micro-benchmarks.
 | Ctrl + Left/Right, Ctrl + Backspace/W/Delete | Word navigation and word deletion. |
 | Camera button / Ctrl + Shift + S / Ctrl + Shift + R / Ctrl + Shift + X | Recapture screen / region capture / dismiss attached screenshot. |
 | Ctrl + M or click model orb/name | Open the model picker between turns. |
-| Page Up / Page Down / wheel | Scroll the transcript. |
+| Page Up / Page Down / wheel | Scroll the transcript, or step the model picker when it is open. |
 | Esc | Close the model menu, otherwise stop the current local request and hide. |
 | Ctrl + N | Stop the local request and start a clean conversation. |
 | Ctrl + Q or × | Quit both Dropy and the local AGY client. |
 
-**Allow / Deny bar:** when AGY requests permission for a tool, click **Allow** or **Deny** above the composer. Denied or superseded requests are rejected without running the tool.
+**Permission bar:** when AGY requests permission for a tool, choose **Allow**, **Always allow**, or **Deny** above the composer. Click the approval text area to expand or collapse long commands (up to 6 lines); below `300px` bar width, **Always allow** is hidden to preserve space for **Allow** and **Deny**. One-time **Allow** and **Deny** strictly require `allow_once` / `reject_once` (never falling back to `allow_always` / `reject_always`). **Always allow** is scoped to the exact tool name and command/target/args for the current AGY session (not every future call of that tool), and resets on untrusted image turns, new chats, errors, and restarts. Denied or superseded requests are rejected without running the tool.
 
 ---
 
@@ -237,7 +237,7 @@ Capture is manual by default. With automatic capture enabled, Dropy captures the
 
 ## 🔒 Safe Mode & Auto-Approval
 
-**Safe mode is enabled by default.** AGY runs with `--sandbox` in both modes. In Safe mode, tool calls that need approval display an **Allow / Deny** bar above the composer; denied or superseded requests never run.
+**Safe mode is enabled by default.** Dropy passes `--sandbox` to `agy` in both modes (sandbox enforcement is handled by the external `agy` binary and is not verified by Dropy). In Safe mode, tool calls that need approval display an **Allow / Always allow / Deny** bar above the composer; denied or superseded requests never run. One-time **Allow** and **Deny** strictly require `allow_once` / `reject_once` (never falling back to `allow_always` / `reject_always`). **Always allow** is scoped to the exact tool name and command/target/args for the current AGY session, and resets on untrusted image turns, new chats (Ctrl + N), context rollover, errors, and restarts.
 
 Click the fully expanded **Safe mode** badge before the first message of a new text-only chat to enable `--dangerously-skip-permissions` (**Auto-approve**). Click **Auto-approve** between turns to turn it off. Sending an image, pressing Ctrl + N, or reaching context rollover switches back to safe mode. Auto-approval allows AGY to act without asking. Use it only with trusted inputs. You can change the startup default with `auto_approve_default` in `~/.config/dropy/config.toml`.
 
@@ -246,9 +246,9 @@ Click the fully expanded **Safe mode** badge before the first message of a new t
 ## 🧠 Runtime Behaviour
 
 - **Agent definition:** Dropy loads `.agents/agents/dropy-chat.md`, which defines the system prompt and tools (`read_file`, `write_file`, `edit_file`, `run_command`, `manage_task`, `search_web`).
-- **Terminal requests:** Dropy advertises ACP terminal capability and runs agent-requested commands in non-interactive process groups with the same environment allowlist as AGY, bounded output (default 1 MiB, truncated from the start on UTF-8 boundaries), and kill/release cleanup. In Safe mode, approving a command runs it under AGY's sandbox. Auto-approve passes `--dangerously-skip-permissions` and skips prompts.
+- **Terminal requests:** Dropy does not advertise unsandboxed ACP client `terminal/*` execution, and incoming `terminal/*` requests fail closed with JSON-RPC error `-32601`. Command tools run via AGY's own `run_command` inside `--sandbox` with approval prompts. Auto-approve passes `--dangerously-skip-permissions` and skips prompts.
 - **Session rollover:** After 32 completed turns or 96 KiB of conversation text, Dropy starts a new session with short quoted excerpts of the last three user requests. Model output cannot trigger rollover through a handoff tag.
-- **Reply limits:** Responses stop at a UTF-8 boundary with a visible notice at 1 MiB. After a local stop, interrupted request or response cutoff, the next message starts a fresh AGY session. Earlier messages may remain visible locally. Stopping the local client cannot confirm that remote work has stopped.
+- **Reply limits:** Responses stop at a UTF-8 boundary with a visible notice at 1 MiB. Messages exceeding the `64 KiB / 1024-line` rendered preview cap fall back to plain text (disabling Markdown formatting and **Copy** buttons). After a local stop, interrupted request or response cutoff, the next message starts a fresh AGY session. Earlier messages may remain visible locally. Stopping the local client cannot confirm that remote work has stopped.
 - **Paths & theming:** Absolute `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` override the home directory defaults. Dropy optionally reads `ryoku/colors.json` from the cache directory and `ryoku/shell.json` from the configuration directory. Fontconfig supplies fallback fonts when the preferred local fonts are absent. Model selection persists in `~/.local/state/dropy/model.json`.
 
 ---
@@ -264,8 +264,7 @@ dropy/
 │   ├── main.rs                # CLI entry point
 │   ├── agy.rs                 # AGY process job, env allowlist, events
 │   ├── agy/
-│   │   ├── protocol.rs        # ACP handshake, prompts, permissions, sessions
-│   │   └── terminal.rs        # ACP terminal process manager
+│   │   └── protocol.rs        # ACP handshake, prompts, permissions, sessions
 │   ├── app.rs                 # Turn lifecycle, approvals, models, rollover
 │   ├── wayland.rs             # Wayland globals, capture orchestration, loop
 │   ├── wayland/

@@ -57,14 +57,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 ..
             } => {
                 st.press(key);
-                if key != 28
+                if key != 1
+                    && key != 28
                     && key != 96
                     && st.period.is_some()
                     && let Some(raw_code) = key.checked_add(8)
-                    && st
-                        .keyboard
-                        .as_ref()
-                        .is_some_and(|s| s.get_keymap().key_repeats(xkb::Keycode::new(raw_code)))
+                    && st.keyboard.as_ref().is_some_and(|s| {
+                        !s.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE)
+                            && !s.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE)
+                            && s.get_keymap().key_repeats(xkb::Keycode::new(raw_code))
+                    })
                 {
                     st.repeat = Some((key, Instant::now() + st.repeat_delay));
                 }
@@ -102,7 +104,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             } => st.motion(surface_x, surface_y),
             Leave { .. } => {
                 st.devices.serial = None;
+                st.scroll_accum = 0.;
                 st.pressed_link = None;
+                st.pressed_approval = None;
                 st.app.ui.pressed = Hit::None;
                 st.motion(-1., -1.)
             }
@@ -161,6 +165,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 }
                 pointer.release();
                 d.serial = None;
+                st.scroll_accum = 0.;
+                st.pressed_link = None;
+                st.pressed_approval = None;
+                st.app.ui.pressed = Hit::None;
+                st.app.ui.hover = Hit::None;
+                st.app.ui.hovered_url = None;
+                st.pointer = (-1., -1.);
             }
         }
     }

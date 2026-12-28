@@ -2,6 +2,14 @@
 use super::*;
 
 impl State {
+    fn caret_blink_deadline(&self, now: Instant) -> Option<Instant> {
+        (!self.app.ui.closing() && !self.app.ui.picker.open && self.app.ui.draft.range().is_empty())
+            .then(|| {
+                now + Duration::from_millis(530)
+                    .saturating_sub(now.saturating_duration_since(self.caret_timer))
+            })
+    }
+
     pub(super) fn tick_background(&mut self, view_present: bool, now: Instant) {
         if !view_present || self.app.ui.closing() {
             self.app.paste = None;
@@ -26,10 +34,9 @@ impl State {
             self.app.dirty = true;
         }
         if view_present
-            && !self.app.ui.closing()
-            && !self.app.ui.picker.open
-            && self.app.ui.draft.range().is_empty()
-            && now.saturating_duration_since(self.caret_timer) >= Duration::from_millis(530)
+            && self
+                .caret_blink_deadline(now)
+                .is_some_and(|deadline| now >= deadline)
         {
             self.caret_timer = now;
             self.app.ui.caret_on = !self.app.ui.caret_on;
@@ -155,18 +162,10 @@ impl State {
         };
         let thinking = waiting_empty && self.app.ui.style.speed > 0. && !self.frame;
         let now_poll = Instant::now();
-        let caret_due = if view_present
-            && !self.app.ui.closing()
-            && !self.app.ui.picker.open
-            && self.app.ui.draft.range().is_empty()
-        {
-            Some(
-                Duration::from_millis(530)
-                    .saturating_sub(now_poll.saturating_duration_since(self.caret_timer)),
-            )
-        } else {
-            None
-        };
+        let caret_due = view_present
+            .then(|| self.caret_blink_deadline(now_poll))
+            .flatten()
+            .map(|deadline| deadline.saturating_duration_since(now_poll));
         let timeout = if thinking {
             Some(
                 timeout

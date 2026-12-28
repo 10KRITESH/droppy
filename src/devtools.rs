@@ -3,6 +3,25 @@ use crate::{font, models, render, render::bgra_rect, ui::*};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
+fn composite_wallpaper(p: &mut Pixmap) {
+    // Neutral wallpaper sample for the preview only.
+    for (n, pixel) in p.pixels_mut().iter_mut().enumerate() {
+        let x = (n % WIDTH as usize) as f32 / WIDTH as f32;
+        let y = (n / WIDTH as usize) as f32 / HEIGHT as f32;
+        let light = (x * 3.5 - y * 1.4).sin() * 16.;
+        let bg = [42. + 42. * x + light, 68. + light, 94. + 24. * x + light];
+        let channel =
+            |v: u8, i: usize| v.saturating_add((bg[i] * (1. - pixel.alpha() as f32 / 255.)) as u8);
+        *pixel = PremultipliedColorU8::from_rgba(
+            channel(pixel.red(), 0),
+            channel(pixel.green(), 1),
+            channel(pixel.blue(), 2),
+            255,
+        )
+        .unwrap();
+    }
+}
+
 pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     let out_dir = dir.context("--preview requires an output directory")?;
     std::fs::create_dir_all(out_dir)?;
@@ -43,23 +62,7 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
             _ => {}
         }
         layout.draw(&mut p, &mut face, &ui, now);
-        // Neutral wallpaper sample for the preview only.
-        for (n, pixel) in p.pixels_mut().iter_mut().enumerate() {
-            let x = (n % WIDTH as usize) as f32 / WIDTH as f32;
-            let y = (n / WIDTH as usize) as f32 / HEIGHT as f32;
-            let light = (x * 3.5 - y * 1.4).sin() * 16.;
-            let bg = [42. + 42. * x + light, 68. + light, 94. + 24. * x + light];
-            let channel = |v: u8, i: usize| {
-                v.saturating_add((bg[i] * (1. - pixel.alpha() as f32 / 255.)) as u8)
-            };
-            *pixel = PremultipliedColorU8::from_rgba(
-                channel(pixel.red(), 0),
-                channel(pixel.green(), 1),
-                channel(pixel.blue(), 2),
-                255,
-            )
-            .unwrap()
-        }
+        composite_wallpaper(&mut p);
         if i == 28 {
             p.save_png(out_dir.join("compact.png"))?
         }
@@ -86,6 +89,7 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     p.fill(tiny_skia::Color::TRANSPARENT);
     layout = render::Layout::default();
     layout.draw(&mut p, &mut face, &ui, now);
+    composite_wallpaper(&mut p);
     p.save_png(out_dir.join("retry.png"))?;
     let mut style = Style::load();
     style.speed = 0.;
@@ -115,19 +119,18 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     p.fill(tiny_skia::Color::TRANSPARENT);
     layout = render::Layout::default();
     layout.draw(&mut p, &mut face, &ui, now);
+    composite_wallpaper(&mut p);
     p.save_png(out_dir.join("rich.png"))?;
     let mut style = Style::load();
     style.speed = 0.;
     let mut ui = Ui::new(style, now);
     ui.insert(now, "How much disk space is free on this machine?");
     ui.submitted(now);
-    ui.chat.approval = Some(Approval {
-        title: "Run command".into(),
-        detail: "df -h".into(),
-    });
+    ui.set_approval_prompt("Run command".into(), "df -h".into(), None);
     p.fill(tiny_skia::Color::TRANSPARENT);
     layout = render::Layout::default();
     layout.draw(&mut p, &mut face, &ui, now);
+    composite_wallpaper(&mut p);
     p.save_png(out_dir.join("approval.png"))?;
     Ok(())
 }
@@ -244,5 +247,12 @@ mod tests {
     #[test]
     fn preview_requires_explicit_directory() {
         assert!(super::preview(None).is_err());
+    }
+    #[test]
+    fn composite_wallpaper_makes_preview_opaque() {
+        let mut p = tiny_skia::Pixmap::new(super::WIDTH, super::HEIGHT).unwrap();
+        p.fill(tiny_skia::Color::TRANSPARENT);
+        super::composite_wallpaper(&mut p);
+        assert!(p.pixels().iter().all(|px| px.alpha() == 255));
     }
 }

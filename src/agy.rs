@@ -7,7 +7,6 @@ use rustix::{
     process::{Pid, Signal, kill_process_group},
 };
 mod protocol;
-mod terminal;
 use protocol::Protocol;
 use std::{
     io::{self, Read, Write},
@@ -87,12 +86,6 @@ pub fn command() -> Result<Command> {
     Ok(cmd)
 }
 
-/// Base command for ACP terminal tools, with the same environment allowlist as AGY.
-pub(super) fn terminal_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    filter_env(&mut cmd);
-    cmd
-}
 fn configure(cmd: &mut Command, auto_approve: bool) {
     cmd.args(["acp", "--agent", "dropy-chat", "--sandbox"]);
     if auto_approve {
@@ -278,7 +271,11 @@ fn collect_stdout_inner(
                                 std::thread::sleep(Duration::from_millis(3))
                             }
                             _ => {
-                                terminate_group(child, cancelled());
+                                let is_cancelled = cancelled();
+                                terminate_group(child, is_cancelled);
+                                if is_cancelled {
+                                    bail!("Command cancelled");
+                                }
                                 bail!("Command failed to exit before deadline");
                             }
                         }
@@ -322,10 +319,25 @@ pub struct Job {
     write_deadline: Option<std::time::Instant>,
     protocol: Protocol,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionRequest {
     pub title: String,
     pub detail: String,
+    pub truncated_chars: Option<usize>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    Allow,
+    AlwaysAllow,
+    Deny,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionOutcome {
+    Allowed,
+    AlwaysAllowed,
+    AllowedOnceUnscoped,
+    Denied,
+    Stale,
 }
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -334,6 +346,7 @@ pub enum Event {
     Tool,
     Permission(PermissionRequest),
     Done,
+    Refused,
     Cancelled,
     Failed(String),
     End(String),
@@ -396,23 +409,30 @@ impl Job {
     }
     pub fn shutdown(mut self) {
         // Never finish sending a partially written prompt just to cancel it.
-        if self.pending() || !matches!(self.protocol.cancel(&mut self.unsent), Ok(true)) {
-            return;
-        }
-        let until = std::time::Instant::now() + Duration::from_millis(350);
-        while std::time::Instant::now() < until {
-            if self.flush().is_err() {
-                break;
-            }
-            for event in self.read() {
-                match event {
-                    Event::Cancelled => return,
-                    Event::End(_) | Event::Failed(_) | Event::Done => return,
-                    _ => {}
+        if !self.pending() && matches!(self.protocol.cancel(&mut self.unsent), Ok(true)) {
+            let until = std::time::Instant::now() + Duration::from_millis(350);
+            'wait: while std::time::Instant::now() < until {
+                if self.flush().is_err() {
+                    break;
                 }
+                for event in self.read() {
+                    match event {
+                        Event::Cancelled | Event::End(_) | Event::Failed(_) | Event::Done => {
+                            break 'wait;
+                        }
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
+        // Always await bounded TERM->KILL escalation before returning from final shutdown.
+        if let Some(child) = self.child.take() {
+            terminate_group(child, true);
+        }
+    }
+    pub fn has_always_allow(&self) -> bool {
+        self.protocol.has_always_allow()
     }
     pub fn pending(&self) -> bool {
         !self.unsent.is_empty()
@@ -422,11 +442,7 @@ impl Job {
         let write_rem = self
             .write_deadline
             .map(|d| d.saturating_duration_since(now));
-        let terminal_poll = self
-            .protocol
-            .has_active_terminals()
-            .then_some(Duration::from_millis(25));
-        [self.protocol.timeout(), write_rem, terminal_poll]
+        [self.protocol.timeout(), write_rem]
             .into_iter()
             .flatten()
             .min()
@@ -440,12 +456,17 @@ impl Job {
             .submit(prompt, Some(image), &mut self.unsent)?;
         self.flush()
     }
-    pub fn respond_permission(&mut self, allow: bool) -> Result<bool> {
-        if !self.protocol.respond_permission(allow, &mut self.unsent)? {
-            return Ok(false);
+    pub fn respond_permission(
+        &mut self,
+        decision: PermissionDecision,
+    ) -> Result<PermissionOutcome> {
+        let outcome = self
+            .protocol
+            .respond_permission(decision, &mut self.unsent)?;
+        if outcome != PermissionOutcome::Stale {
+            self.flush()?;
         }
-        self.flush()?;
-        Ok(true)
+        Ok(outcome)
     }
     fn flush(&mut self) -> Result<()> {
         while self.pending() {
@@ -493,6 +514,11 @@ impl Job {
     }
 
     fn read_batch(&mut self, events: &mut Vec<Event>) -> Result<()> {
+        self.protocol.poll(&mut self.unsent, events);
+        if !events.is_empty() {
+            let _ = self.flush();
+            return Ok(());
+        }
         if self.timeout() == Some(Duration::ZERO) {
             bail!("AGY timed out");
         }
@@ -525,15 +551,15 @@ impl Job {
                             self.protocol
                                 .receive(&self.partial, &mut self.unsent, events)?;
                             self.partial.clear();
+                            if self.partial.capacity() > 64 * 1024 {
+                                self.partial.shrink_to(4096);
+                            }
                         }
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
-        }
-        if let Err(e) = self.protocol.poll_terminals(&mut self.unsent) {
-            events.push(Event::End(format!("{e:#}")));
         }
         if let Err(e) = self.flush() {
             events.push(Event::End(format!("{e:#}")));
@@ -684,82 +710,87 @@ mod tests {
             }
         }
     }
-}
 
-#[test]
-fn scripted_peer_receives_permission_decision() {
-    let dir = tempfile::tempdir().unwrap();
-    let marker = dir.path().join("decision");
-    let mut cmd = Command::new("sh");
-    cmd.current_dir(dir.path()).args(["-ec", r#"
-        read -r init
-        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
-        read -r new
-        echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
-        read -r model
-        echo '{"jsonrpc":"2.0","id":3,"result":{}}'
-        read -r prompt
-        echo '{"jsonrpc":"2.0","id":"9","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"name":"run_command","rawInput":{"CommandLine":"df -h"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}'
-        read -r decision
-        echo "$decision" >decision
-        echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
-    "#]);
-    let mut job = Job::launch(cmd).unwrap();
-    job.protocol = Protocol::start("model", None, dir.path().into(), &mut job.unsent).unwrap();
-    job.send("synthetic").unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let mut events = Vec::new();
-    while !events.iter().any(|e| matches!(e, Event::Permission(_))) {
-        assert!(std::time::Instant::now() < deadline);
-        events.extend(job.read());
-        std::thread::sleep(Duration::from_millis(5));
+    #[test]
+    fn scripted_peer_receives_permission_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("decision");
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(dir.path()).args(["-ec", r#"
+            read -r init
+            echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+            read -r new
+            echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+            read -r model
+            echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+            read -r prompt
+            echo '{"jsonrpc":"2.0","id":"9","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"name":"run_command","rawInput":{"CommandLine":"df -h"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}'
+            read -r decision
+            echo "$decision" >decision
+            echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+        "#]);
+        let mut job = Job::launch(cmd).unwrap();
+        job.protocol = Protocol::start("model", None, dir.path().into(), &mut job.unsent).unwrap();
+        job.send("synthetic").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while !events.iter().any(|e| matches!(e, Event::Permission(_))) {
+            assert!(std::time::Instant::now() < deadline);
+            events.extend(job.read());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Permission(PermissionRequest { title, detail, truncated_chars: None })
+                if title == "Run command" && detail == "df -h"
+        )));
+        assert_eq!(
+            job.respond_permission(PermissionDecision::Allow).unwrap(),
+            PermissionOutcome::Allowed
+        );
+        while !events.iter().any(|e| matches!(e, Event::Done)) {
+            assert!(std::time::Instant::now() < deadline);
+            events.extend(job.read());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let decision: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+        assert_eq!(decision["id"], "9");
+        assert_eq!(decision["result"]["outcome"]["optionId"], "allow");
     }
-    assert!(events.iter().any(|e| matches!(
-        e,
-        Event::Permission(PermissionRequest { title, detail })
-            if title == "Run command" && detail == "df -h"
-    )));
-    assert!(job.respond_permission(true).unwrap());
-    while !events.iter().any(|e| matches!(e, Event::Done)) {
-        assert!(std::time::Instant::now() < deadline);
-        events.extend(job.read());
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let decision: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
-    assert_eq!(decision["id"], "9");
-    assert_eq!(decision["result"]["outcome"]["optionId"], "allow");
-}
 
-#[test]
-fn scripted_peer_receives_cancel_before_shutdown() {
-    let dir = tempfile::tempdir().unwrap();
-    let marker = dir.path().join("cancel");
-    let mut cmd = Command::new("sh");
-    cmd.current_dir(dir.path()).args(["-ec",r#"
-        read -r init
-        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
-        read -r resume
-        case "$resume" in *session/resume*) ;; *) exit 2;; esac
-        echo '{"jsonrpc":"2.0","id":2,"result":{}}'
-        read -r model
-        echo '{"jsonrpc":"2.0","id":3,"result":{}}'
-        read -r prompt
-        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call"}}}'
-        read -r cancel
-        echo "$cancel" >cancel
-        echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}'
-    "#]);
-    let mut job = Job::launch(cmd).unwrap();
-    job.protocol = Protocol::start("model", Some("s"), dir.path().into(), &mut job.unsent).unwrap();
-    job.send("synthetic").unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !job.read().contains(&Event::Tool) {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
+    #[test]
+    fn scripted_peer_receives_cancel_before_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("cancel");
+        let mut cmd = Command::new("sh");
+        cmd.current_dir(dir.path()).args(["-ec",r#"
+            read -r init
+            echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}'
+            read -r resume
+            case "$resume" in *session/resume*) ;; *) exit 2;; esac
+            echo '{"jsonrpc":"2.0","id":2,"result":{}}'
+            read -r model
+            echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+            read -r prompt
+            echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call"}}}'
+            read -r cancel
+            echo "$cancel" >cancel
+            echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}'
+        "#]);
+        let mut job = Job::launch(cmd).unwrap();
+        job.protocol =
+            Protocol::start("model", Some("s"), dir.path().into(), &mut job.unsent).unwrap();
+        job.send("synthetic").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !job.read().contains(&Event::Tool) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        job.shutdown();
+        let msg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
+        assert_eq!(msg["method"], "session/cancel");
+        assert_eq!(msg["params"]["sessionId"], "s");
     }
-    job.shutdown();
-    let msg: serde_json::Value = serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
-    assert_eq!(msg["method"], "session/cancel");
-    assert_eq!(msg["params"]["sessionId"], "s");
 }

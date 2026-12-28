@@ -392,16 +392,29 @@ pub fn build_doc_blocks(f: &mut Font, text: &str, mut top: f32) -> (Vec<Block>, 
 
 pub fn build_plain_block(f: &mut Font, kind: Kind, text: &str, top: f32) -> Block {
     let max_w = if kind == Kind::Question { 360. } else { 456. };
-    let (mut rows, width, truncated) = plain_rows(f, display_prefix(text), max_w, 2048);
-    if truncated && let Some(last) = rows.last_mut() {
-        last.clear();
-        last.push(SpanPiece {
-            text: "… (preview limited)".into(),
+    let prefix = display_prefix(text);
+    let prefix_truncated = prefix.len() != text.len();
+    let (mut rows, mut width, layout_truncated) = plain_rows(f, prefix, max_w, 2048);
+    if layout_truncated || prefix_truncated {
+        let marker = "… (preview limited)";
+        let marker_w: f32 = marker.chars().map(|c| f.advance(c)).sum::<f32>() * 15. / f.em;
+        width = width.max(marker_w.ceil());
+        let note = vec![SpanPiece {
+            text: marker.into(),
             style: SpanStyle::Normal,
             url: None,
             x: 0.,
             w: 0.,
-        });
+        }];
+        if layout_truncated || rows.len() >= 2048 {
+            if let Some(last) = rows.last_mut() {
+                *last = note;
+            } else {
+                rows.push(note);
+            }
+        } else {
+            rows.push(note);
+        }
     }
     Block {
         kind,
@@ -427,5 +440,47 @@ mod tests {
         assert!(blocks.iter().all(|b| b.raw_code.is_none()));
         let plain = build_plain_block(&mut f, Kind::Details, &"a".repeat(80_000), 0.);
         assert!(plain.rows.len() <= 2048);
+        assert_eq!(
+            plain.row_texts().last().as_deref(),
+            Some("… (preview limited)")
+        );
+    }
+    #[test]
+    fn plain_block_marks_display_prefix_truncation_under_row_cap() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let many_lines = "x\n".repeat(1100);
+        let blk = build_plain_block(&mut f, Kind::Details, &many_lines, 0.);
+        assert!(blk.rows.len() < 2048);
+        assert_eq!(
+            blk.row_texts().last().as_deref(),
+            Some("… (preview limited)")
+        );
+
+        let over_64k = "a".repeat(70_000);
+        let blk_bytes = build_plain_block(&mut f, Kind::Details, &over_64k, 0.);
+        assert!(blk_bytes.rows.len() < 2048);
+        assert_eq!(
+            blk_bytes.row_texts().last().as_deref(),
+            Some("… (preview limited)")
+        );
+    }
+    #[test]
+    fn code_rows_does_not_append_phantom_row_on_trailing_newline() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let (rows, truncated) = code_rows(&mut f, "a\nb\n", 434., 10);
+        assert!(!truncated);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&"a\nb\n"[rows[0].clone()], "a");
+        assert_eq!(&"a\nb\n"[rows[1].clone()], "b");
+
+        let (empty, _) = code_rows(&mut f, "", 434., 10);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(&""[empty[0].clone()], "");
+
+        let (single_nl, _) = code_rows(&mut f, "\n", 434., 10);
+        assert_eq!(single_nl.len(), 1);
+        assert_eq!(&"\n"[single_nl[0].clone()], "");
     }
 }

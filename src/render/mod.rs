@@ -257,6 +257,10 @@ pub fn label_kind(
     let scale = size / f.em;
     let iy = y.round() as i32;
     for c in text.chars() {
+        if c == '\t' {
+            x += scale * f.advance_kind('\t', kind);
+            continue;
+        }
         let mut ix = x.floor() as i32;
         let mut sub = ((x - ix as f32) * 4.).round() as u8;
         if sub == 4 {
@@ -504,8 +508,10 @@ impl Layout {
         } else {
             0.
         };
-        let approval_h = if !ui.picker.open && ui.chat.approval.is_some() {
-            42.
+        let approval_h = if !ui.picker.open
+            && let Some(req) = ui.chat.approval.as_ref()
+        {
+            widgets::approval_height(f, req, Bounds::new(show, e).w, ui.approval_expanded)
         } else {
             0.
         };
@@ -723,16 +729,91 @@ mod tests {
         let mut ui = Ui::new(style, now);
         ui.insert(now, "check disk space");
         ui.submitted(now);
-        ui.chat.approval = Some(Approval {
-            title: "Run command".into(),
-            detail: "df -h".into(),
-        });
+        ui.set_approval_prompt("Run command".into(), "df -h".into(), None);
         let b = layout.draw(&mut p, &mut f, &ui, now);
         assert!(b.h + TOP <= HEIGHT as f32);
         let (x, y, w, h) = b.approve_rect.unwrap();
         assert_eq!(b.hit(x + w / 2., y + h / 2.), Hit::Approve);
+        let (x, y, w, h) = b.approve_always_rect.unwrap();
+        assert_eq!(b.hit(x + w / 2., y + h / 2.), Hit::ApproveAlways);
         let (x, y, w, h) = b.deny_rect.unwrap();
         assert_eq!(b.hit(x + w / 2., y + h / 2.), Hit::Deny);
+    }
+    #[test]
+    fn long_approval_detail_expands_and_keeps_rects_valid() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "inspect files");
+        ui.submitted(now);
+        ui.set_approval_prompt(
+            "Run command".into(),
+            format!("echo {}", "payload ".repeat(25)),
+            Some(120),
+        );
+        let b = layout.draw(&mut p, &mut f, &ui, now);
+        assert!(b.approval_h > 42.);
+        assert!(b.h + TOP <= HEIGHT as f32);
+        let (tx, ty, tw, th) = b.approval_text_rect.unwrap();
+        assert_eq!(b.hit(tx + tw / 2., ty + th / 2.), Hit::ApprovalDetail);
+        ui.approval_expanded = true;
+        let expanded = layout.draw(&mut p, &mut f, &ui, now);
+        assert!(expanded.approval_h > b.approval_h);
+        assert!(expanded.h + TOP <= HEIGHT as f32);
+        for (rect, hit) in [
+            (expanded.approve_rect.unwrap(), Hit::Approve),
+            (expanded.approve_always_rect.unwrap(), Hit::ApproveAlways),
+            (expanded.deny_rect.unwrap(), Hit::Deny),
+        ] {
+            assert_eq!(
+                expanded.hit(rect.0 + rect.2 / 2., rect.1 + rect.3 / 2.),
+                hit
+            );
+        }
+    }
+    #[test]
+    fn label_kind_tab_draws_no_ink_and_matches_four_spaces() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let brush = paint([255, 255, 255], 1.);
+        let mut p_tab = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        label_kind(
+            &mut p_tab,
+            &mut f,
+            "\t",
+            (10., 30.),
+            15.,
+            FaceKind::Regular,
+            &brush,
+        );
+        assert!(p_tab.pixels().iter().all(|px| px.alpha() == 0));
+
+        let mut p_a = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut p_b = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        label_kind(
+            &mut p_a,
+            &mut f,
+            "a\tb",
+            (10., 30.),
+            15.,
+            FaceKind::Mono,
+            &brush,
+        );
+        label_kind(
+            &mut p_b,
+            &mut f,
+            "a    b",
+            (10., 30.),
+            15.,
+            FaceKind::Mono,
+            &brush,
+        );
+        assert_eq!(p_a.data(), p_b.data());
     }
     #[test]
     fn throttled_stream_requests_another_frame() {
