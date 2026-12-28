@@ -814,6 +814,10 @@ pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
     let Some(req) = ui.chat.approval.as_ref() else {
         return;
     };
+    b.approval_text_rect = None;
+    b.approve_rect = None;
+    b.approve_always_rect = None;
+    b.deny_rect = None;
     if a <= 0. {
         return;
     }
@@ -823,7 +827,7 @@ pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
     let bar_y = field_top - 8. - bar_h;
     let x = b.x + 12.;
     let w = b.w - 24.;
-    if w < 200. {
+    if w < 200. || bar_y < TOP + 58. {
         return;
     }
     let pill = round(x, bar_y, w, bar_h, 12.);
@@ -1024,6 +1028,9 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
     let chip_h = 26.;
     // Keep a clear 10px gap above the composer input well (and approval bar).
     let chip_y = TOP + b.h - 12. - b.field_h - b.approval_h - 10. - chip_h;
+    if chip_y < TOP + 58. {
+        return;
+    }
     let max_chip_w = (b.w - 28.).clamp(112., 360.);
     let (chip_w, text, meta, show_thumb) = match &ui.attachment {
         Attachment::None => return,

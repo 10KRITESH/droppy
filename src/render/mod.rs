@@ -540,12 +540,7 @@ impl Layout {
             && !quick_open
             && let Some(req) = ui.chat.approval.as_ref()
         {
-            widgets::approval_height(
-                f,
-                req,
-                Bounds::with_panel_width(show, e, panel_w).w,
-                ui.approval_expanded,
-            )
+            widgets::approval_height(f, req, panel_w, ui.approval_expanded)
         } else {
             0.
         };
@@ -575,9 +570,10 @@ impl Layout {
         if !ui.picker.open && !quick_open {
             b.field_h = 44. + (rows - 1) as f32 * ROW;
         }
-        b.h +=
-            ((resize.at(now) * 232. + b.field_h - 44. + chip_h + approval_h).min(232.) * show * e)
-                .round();
+        let min_extra = b.field_h - 44. + chip_h + approval_h;
+        let max_transcript_extra = (232. - min_extra).max(0.);
+        let transcript_extra = (resize.at(now) * 232.).min(max_transcript_extra);
+        b.h += ((transcript_extra + min_extra).min(232.) * show * e).round();
         b.menu = ui.picker.open;
         b.quick_menu = quick_open;
         b.header_busy = ui.notice.is_some();
@@ -695,7 +691,7 @@ impl Layout {
         }
         let chip_alpha = a * ((e - 0.55) / 0.33).clamp(0., 1.);
         widgets::attachment_chip(p, f, ui, &mut b, chip_alpha);
-        widgets::approval(p, f, ui, &mut b, chip_alpha);
+        widgets::approval(p, f, ui, &mut b, chat_alpha);
         self.draft(p, f, ui, b, a, e);
         b
     }
@@ -808,6 +804,27 @@ mod tests {
         assert_eq!(b.hit(x + w / 2., y + h / 2.), Hit::ApproveAlways);
         let (x, y, w, h) = b.deny_rect.unwrap();
         assert_eq!(b.hit(x + w / 2., y + h / 2.), Hit::Deny);
+    }
+    #[test]
+    fn approval_bar_never_overlaps_header_while_expanding() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let style = Style::load();
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "check disk space");
+        ui.submitted(now);
+        ui.set_approval_prompt("Run command".into(), "df -h".into(), None);
+        // Halfway through expand animation the approval bar must stay hidden instead of drawing over the header.
+        let mid = layout.draw(&mut p, &mut f, &ui, now + Duration::from_millis(120));
+        assert!(mid.approve_rect.is_none());
+        assert!(mid.deny_rect.is_none());
+        // Once settled, the bar sits cleanly below the header.
+        let settled = layout.draw(&mut p, &mut f, &ui, now + Duration::from_millis(600));
+        let (_, y, _, _) = settled.approve_rect.unwrap();
+        assert!(y >= TOP + 58.);
     }
     #[test]
     fn long_approval_detail_expands_and_keeps_rects_valid() {
