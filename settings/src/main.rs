@@ -7,6 +7,7 @@ mod pages;
 mod persistence;
 mod preview;
 mod prompts;
+mod providers;
 mod theme;
 mod wallpaper;
 
@@ -191,6 +192,7 @@ enum Page {
     Appearance,
     General,
     Accessibility,
+    Providers,
     Capture,
     Prompts,
     Privacy,
@@ -204,7 +206,7 @@ use Page::*;
 // Grouped with quiet spatial breaks instead of uppercase eyebrow labels.
 const NAV_SECTIONS: [&[Page]; 3] = [
     &[Appearance, General, Accessibility],
-    &[Capture, Prompts, Privacy],
+    &[Providers, Capture, Prompts, Privacy],
     &[Notifications, Keys, Diagnostics],
 ];
 
@@ -225,6 +227,11 @@ impl Page {
                 "Accessibility",
                 IconName::Accessibility,
                 "reduce motion animation speed high contrast opaque",
+            ),
+            Providers => (
+                "Providers",
+                IconName::Cpu,
+                "provider backend agy opencode codex claude ollama local lm studio openai openrouter groq deepseek mistral gemini anthropic api key keyring secret-tool endpoint model url env fallback test connection",
             ),
             Capture => (
                 "Screenshots",
@@ -283,6 +290,7 @@ struct Settings {
     preview_error: Option<String>,
     overlay_status: Option<OverlayStatus>,
     checking_overlay: bool,
+    providers: providers::ProvidersState,
     diag: diagnostics::DiagnosticsState,
     reset_confirm: bool,
     pending: Option<Task<()>>,
@@ -353,6 +361,8 @@ impl Settings {
                 .into_rgba8(),
         );
         let root_focus = cx.focus_handle();
+        let providers =
+            providers::ProvidersState::new(&saved.provider, window, cx, &mut subscriptions);
         let mut this = Self {
             page: Page::Appearance,
             draft: saved.clone(),
@@ -376,6 +386,7 @@ impl Settings {
             preview_error: None,
             overlay_status: None,
             checking_overlay: false,
+            providers,
             diag: diagnostics::DiagnosticsState::default(),
             reset_confirm: false,
             pending: None,
@@ -444,6 +455,7 @@ impl Settings {
             let value = id.read_from(&self.draft);
             self.sliders[id as usize].update(cx, |s, cx| s.set_value(value, window, cx));
         }
+        self.sync_provider_inputs(window, cx);
         self.refresh(cx);
     }
 
@@ -499,7 +511,11 @@ impl Settings {
     }
 
     fn apply(&mut self, cx: &mut Context<Self>) {
-        if self.saving || self.load_error.is_some() || self.draft == self.saved {
+        if self.saving
+            || self.load_error.is_some()
+            || self.draft == self.saved
+            || self.draft.provider.valid().is_err()
+        {
             return;
         }
         let next = self.draft.clone();
@@ -523,11 +539,13 @@ impl Settings {
                     Ok((next, true)) => {
                         s.saved = next;
                         s.last_slider_undo = None;
+                        s.providers.last_field_undo = None;
                         "Saved and applied".into()
                     }
                     Ok((next, false)) => {
                         s.saved = next;
                         s.last_slider_undo = None;
+                        s.providers.last_field_undo = None;
                         "Saved — restart Dropy to apply".into()
                     }
                     Err(e) => format!("Couldn’t save · {e}"),
@@ -600,6 +618,13 @@ impl Settings {
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         if page == Page::Diagnostics && !s.diag.loaded {
                             s.refresh_diagnostics(cx);
+                        }
+                        if page == Page::Providers
+                            && s.draft.provider.active.supports_key()
+                            && s.providers.key_configured.is_none()
+                            && !s.providers.checking_key
+                        {
+                            s.check_key_status(cx);
                         }
                         if page == Page::Privacy {
                             s.check_overlay(cx);
@@ -759,10 +784,15 @@ impl Render for Settings {
         let (title, _, _) = self.page.info();
         let dirty = self.saved != self.draft;
         let can_undo = !self.history.is_empty();
-        let is_error = self.load_error.is_some() || self.message.starts_with("Couldn’t");
+        let provider_error = self.draft.provider.valid().err();
+        let is_error = self.load_error.is_some()
+            || provider_error.is_some()
+            || self.message.starts_with("Couldn’t");
 
         let status = if let Some(reason) = self.load_error {
             reason.to_string()
+        } else if let Some(err) = provider_error {
+            err.to_string()
         } else if self.saving {
             "Saving…".into()
         } else if dirty && !self.message.starts_with("Couldn’t") {
@@ -857,7 +887,12 @@ impl Render for Settings {
                     .small()
                     .label("Apply")
                     .tooltip("Save and reload (Ctrl+S)")
-                    .disabled(!dirty || self.saving || self.load_error.is_some())
+                    .disabled(
+                        !dirty
+                            || self.saving
+                            || self.load_error.is_some()
+                            || provider_error.is_some(),
+                    )
                     .on_click(cx.listener(|s, _, _, cx| s.apply(cx))),
             );
 

@@ -322,7 +322,9 @@ fn startup_auto_approve_default_cleared_on_image_turn() {
     assert!(app.ui.auto_approve);
     app.conversation = Some("prior-auto".into());
     app.set_approval(false);
-    app.job = Some(crate::agy::Job::launch(std::process::Command::new("cat")).unwrap());
+    app.job = Some(crate::backend::Session::Agy(Box::new(
+        crate::agy::Job::launch(std::process::Command::new("cat")).unwrap(),
+    )));
     app.warmed = true;
     app.ui.insert(now, "describe");
     app.ui.attachment = Attachment::Ready(crate::capture::Screenshot {
@@ -389,7 +391,9 @@ fn image_turn_after_toggled_off_auto_approve_clears_conversation() {
     app.conversation = Some("prior-auto".into());
     app.set_approval(false);
     // Simulate an idle safe-mode job already warmed with the prior conversation.
-    app.job = Some(crate::agy::Job::launch(std::process::Command::new("cat")).unwrap());
+    app.job = Some(crate::backend::Session::Agy(Box::new(
+        crate::agy::Job::launch(std::process::Command::new("cat")).unwrap(),
+    )));
     app.warmed = true;
     app.ui.insert(now, "describe");
     app.ui.attachment = Attachment::Ready(crate::capture::Screenshot {
@@ -412,7 +416,9 @@ fn tool_interruption_marks_turn_uncertain() {
     let mut app = crate::app::App::new(Ui::new(Style::load(), now));
     app.ui.insert(now, "run tool");
     app.ui.submitted(now);
-    app.job = Some(crate::agy::Job::launch(std::process::Command::new("cat")).unwrap());
+    app.job = Some(crate::backend::Session::Agy(Box::new(
+        crate::agy::Job::launch(std::process::Command::new("cat")).unwrap(),
+    )));
     app.ui.chat.had_tool = true;
     app.ui.answered_uncertain("Interrupted after tool".into());
     assert!(app.ui.chat.uncertain && !app.ui.chat.error && !app.ui.retry());
@@ -423,7 +429,9 @@ fn invalid_reload_revokes_existing_job() {
     let now = Instant::now();
     let mut app = crate::app::App::new(Ui::new(Style::load(), now));
     app.set_approval(true);
-    app.job = Some(crate::agy::Job::launch(std::process::Command::new("cat")).unwrap());
+    app.job = Some(crate::backend::Session::Agy(Box::new(
+        crate::agy::Job::launch(std::process::Command::new("cat")).unwrap(),
+    )));
     app.ui.insert(now, "synthetic");
     app.ui.submitted(now);
     let tmp = tempfile::tempdir().unwrap();

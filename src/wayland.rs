@@ -374,14 +374,8 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 nfds += 1;
             }
             if let Some(job) = &st.app.job {
-                fds[nfds] = PollFd::new(&job.output, PollFlags::IN);
-                nfds += 1;
-                if let Some(ref err) = job.err {
-                    fds[nfds] = PollFd::new(err, PollFlags::IN);
-                    nfds += 1;
-                }
-                if job.pending() {
-                    fds[nfds] = PollFd::new(&job.input, PollFlags::OUT);
+                for (fd, flags) in job.poll_fds().into_iter().flatten() {
+                    fds[nfds] = PollFd::from_borrowed_fd(fd, flags);
                     nfds += 1;
                 }
             }

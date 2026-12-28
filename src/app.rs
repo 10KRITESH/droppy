@@ -13,7 +13,7 @@ pub struct App {
     pub stream: String,
     pub stream_changed: bool,
     pub stream_dirty: bool,
-    pub job: Option<crate::agy::Job>,
+    pub job: Option<crate::backend::Session>,
     pub stopping: Option<crate::worker::Worker<()>>,
     deferred: Option<Option<crate::capture::Screenshot>>,
     had_auto_approve: bool,
@@ -99,6 +99,8 @@ impl App {
         config: Option<crate::config::Config>,
         reason: Option<&'static str>,
     ) {
+        let next_config = config.clone().unwrap_or_default();
+        let provider_changed = next_config.provider != self.config.provider;
         if config.is_none() {
             let had_deferred = self.deferred.is_some();
             if self.ui.auto_approve || had_deferred {
@@ -117,21 +119,57 @@ impl App {
             }
             self.dirty = true;
         }
-        self.config = config.unwrap_or_default();
+        let prev_provider = std::mem::replace(&mut self.config, next_config).provider;
+        if provider_changed {
+            if self.ui.chat.waiting {
+                self.config.provider = prev_provider;
+                if reason.is_none() {
+                    self.ui.notify("Provider change applies on next chat");
+                }
+                self.dirty = true;
+            } else {
+                self.reset_provider_session();
+            }
+        }
         self.apply_permission_timeout();
         self.apply_ui_prefs();
+    }
+
+    pub fn reset_provider_session(&mut self) {
+        self.abandon_session();
+        self.stream.clear();
+        self.ui.picker.open = false;
+        self.dirty = true;
     }
 
     pub fn apply_ui_prefs(&mut self) {
         self.ui.show_tool_activity = self.config.show_tool_activity;
         self.ui.auto_scroll = self.config.auto_scroll;
         self.ui.show_attachment_size = self.config.show_attachment_size;
+        self.ui.provider_kind = self.config.provider.active;
+        self.ui.provider_local = self.config.provider.is_local();
+        self.ui.provider_model = self
+            .config
+            .provider
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|m| {
+                let trimmed = m.trim_end_matches('/');
+                trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned()
+            })
+            .filter(|s| !s.is_empty());
+        if !self.config.provider.active.supports_approvals() {
+            self.ui.auto_approve = false;
+            self.had_auto_approve = false;
+        }
     }
 
     pub fn active_grant_count(&self) -> usize {
         self.job
             .as_ref()
-            .map_or(0, crate::agy::Job::always_allow_count)
+            .map_or(0, crate::backend::Session::always_allow_count)
     }
 
     pub fn revoke_grants(&mut self) {
@@ -152,6 +190,11 @@ impl App {
     }
 
     pub fn set_approval(&mut self, enabled: bool) {
+        if enabled && !self.config.provider.active.supports_approvals() {
+            self.ui.auto_approve = false;
+            self.had_auto_approve = false;
+            return;
+        }
         if self.ui.auto_approve != enabled {
             self.stop_job_async();
             self.warmed = false;
@@ -168,7 +211,8 @@ impl App {
 
     pub fn ensure_session(&mut self) -> Result<()> {
         if self.job.is_none() {
-            let mut job = crate::agy::Job::start(
+            let mut job = crate::backend::Session::start(
+                &self.config.provider,
                 &self.ui.picker.active.id,
                 self.conversation.as_deref(),
                 self.ui.auto_approve,
@@ -185,7 +229,7 @@ impl App {
             || self
                 .job
                 .as_ref()
-                .is_some_and(crate::agy::Job::has_always_allow)
+                .is_some_and(crate::backend::Session::has_always_allow)
     }
     // A killed local client cannot confirm remote cancellation. Never resume that ID.
     fn abandon_session(&mut self) {
@@ -283,7 +327,7 @@ impl App {
     }
     fn send_turn(&mut self, shot: Option<crate::capture::Screenshot>) {
         let result = self.ensure_session().and_then(|()| {
-            let job = self.job.as_mut().context("AGY session unavailable")?;
+            let job = self.job.as_mut().context("Session unavailable")?;
             let base_prompt = self.context.prompt(&self.ui.chat.question);
             if let Some(mut shot) = shot {
                 let prompt = if let Some(ref win) = shot.window_label {
@@ -461,6 +505,11 @@ impl App {
         if self.ui.chat.waiting {
             return;
         }
+        if self.config.provider.active != crate::config::ProviderKind::Agy {
+            self.ui.notify("Model is set in Settings → Providers");
+            self.dirty = true;
+            return;
+        }
         self.ui.set_expanded(Instant::now(), true);
         self.ui.picker.open = true;
         self.ui.picker.right = false;
@@ -615,7 +664,9 @@ mod tests {
         let mut app = App::new(Ui::new(Style::load(), now));
         app.conversation = Some("prior-grant".into());
         app.had_always_allow = true;
-        app.job = Some(crate::agy::Job::launch(std::process::Command::new("cat")).unwrap());
+        app.job = Some(crate::backend::Session::Agy(Box::new(
+            crate::agy::Job::launch(std::process::Command::new("cat")).unwrap(),
+        )));
         app.warmed = true;
         app.ui.insert(now, "describe");
         app.ui.attachment = Attachment::Ready(crate::capture::Screenshot {
@@ -643,5 +694,65 @@ mod tests {
         empty.apply_events(vec![Event::Refused]);
         assert_eq!(empty.ui.chat.answer, "The model refused this request.");
         assert!(!empty.ui.chat.waiting);
+    }
+    #[test]
+    fn switching_provider_while_idle_clears_session_conversation_and_grants() {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::load(), now));
+        app.conversation = Some("prior-agy".into());
+        app.had_always_allow = true;
+        app.had_auto_approve = true;
+        app.ui.auto_approve = true;
+        app.warmed = true;
+        app.stream = "partial".into();
+        app.job = Some(crate::backend::Session::Agy(Box::new(
+            crate::agy::Job::launch(std::process::Command::new("cat")).unwrap(),
+        )));
+        let mut next = crate::config::Config::default();
+        next.provider.active = crate::config::ProviderKind::Ollama;
+        next.provider.model = Some("ollama/qwen3:4b-instruct".into());
+        app.reload_config(Some(next));
+        assert!(app.job.is_none());
+        assert!(app.conversation.is_none());
+        assert!(!app.had_always_allow);
+        assert!(!app.had_auto_approve);
+        assert!(!app.ui.auto_approve);
+        assert!(!app.warmed);
+        assert!(app.stream.is_empty());
+        assert_eq!(app.ui.provider_kind, crate::config::ProviderKind::Ollama);
+        assert!(app.ui.provider_local);
+        assert_eq!(app.ui.provider_model.as_deref(), Some("qwen3:4b-instruct"));
+
+        // Switching while a turn is active is deferred and does not mutate provider mid-turn.
+        app.conversation = Some("ollama-turn".into());
+        app.ui.insert(now, "hello");
+        app.ui.submitted(now);
+        app.reload_config(Some(crate::config::Config::default()));
+        assert_eq!(
+            app.config.provider.active,
+            crate::config::ProviderKind::Ollama
+        );
+        assert_eq!(app.conversation.as_deref(), Some("ollama-turn"));
+        assert_eq!(
+            app.ui.notice.map(|(msg, _)| msg),
+            Some("Provider change applies on next chat")
+        );
+    }
+    #[test]
+    fn non_agy_provider_ignores_set_approval_true() {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::load(), now));
+        app.config.provider.active = crate::config::ProviderKind::Ollama;
+        app.apply_ui_prefs();
+        app.set_approval(true);
+        assert!(!app.ui.auto_approve);
+        assert!(!app.had_auto_approve);
+        assert!(!app.ui.approval_available());
+        app.open_picker();
+        assert!(!app.ui.picker.open);
+        assert_eq!(
+            app.ui.notice.map(|(msg, _)| msg),
+            Some("Model is set in Settings → Providers")
+        );
     }
 }

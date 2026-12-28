@@ -61,7 +61,7 @@ fn app_dir() -> Result<PathBuf> {
         .context("Missing Dropy agent definition. Set DROPY_DIR to the installation root.")
 }
 
-fn filter_env(cmd: &mut Command) {
+pub(crate) fn filter_env(cmd: &mut Command) {
     cmd.env_clear();
     for (k, v) in std::env::vars_os() {
         if let Some(name) = k.to_str()

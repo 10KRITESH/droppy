@@ -1,0 +1,746 @@
+// Streaming CLI backend for OpenCode, Codex, and Claude.
+// Never passes auto-approve/yolo flags.
+use super::{EventTx, TURN_TIMEOUT};
+use crate::{
+    agy::Event,
+    config::{ProviderConfig, ProviderKind, validate_provider_model},
+};
+use anyhow::{Context, Result, bail};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{OFlags, fcntl_setfl},
+};
+use serde_json::Value;
+use std::{
+    io::{self, Read, Write},
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REPLY_BYTES: usize = 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 4096;
+
+pub(crate) fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+pub fn find_binary(name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return None;
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = Path::new(&home);
+        for rel in [".local/bin", ".npm-global/bin"] {
+            let candidate = home.join(rel).join(name);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn build_command(
+    provider: &ProviderConfig,
+    bin_path: &Path,
+    prompt: &str,
+    session_id: Option<&str>,
+) -> Result<(Command, Option<String>)> {
+    let model = provider
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(m) = model {
+        validate_provider_model(m).map_err(|e| anyhow::anyhow!(e))?;
+    }
+
+    let mut cmd = Command::new(bin_path);
+    crate::agy::filter_env(&mut cmd);
+    if provider.env_fallback
+        && let Some(var) = provider.active.env_var_name()
+        && let Some(val) = std::env::var_os(var)
+        && !val.is_empty()
+    {
+        cmd.env(var, val);
+    }
+
+    let stdin_prompt = match provider.active {
+        ProviderKind::OpenCode => {
+            cmd.args(["run", "--format", "json", "--archived"]);
+            if let Some(m) = model {
+                cmd.args(["--model", m]);
+            }
+            if let Some(sid) = session_id {
+                if !is_valid_session_id(sid) {
+                    bail!("Invalid OpenCode session ID");
+                }
+                cmd.args(["--session", sid]);
+            }
+            cmd.arg("--").arg(prompt);
+            None
+        }
+        ProviderKind::Codex => {
+            cmd.args([
+                "exec",
+                "--json",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+            ]);
+            if let Some(m) = model {
+                cmd.args(["--model", m]);
+            }
+            cmd.arg("-");
+            Some(prompt.to_owned())
+        }
+        ProviderKind::Claude => {
+            cmd.args(["-p", "--output-format", "stream-json", "--verbose"]);
+            if let Some(m) = model {
+                cmd.args(["--model", m]);
+            }
+            Some(prompt.to_owned())
+        }
+        _ => bail!(
+            "{} is not a streaming CLI provider",
+            provider.active.label()
+        ),
+    };
+
+    Ok((cmd, stdin_prompt))
+}
+
+fn sanitize_err(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(240)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn parse_opencode_line(line: &str) -> Vec<Event> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(sid) = val
+        .get("sessionID")
+        .or_else(|| val.get("sessionId"))
+        .or_else(|| val.get("session_id"))
+        .and_then(Value::as_str)
+        && is_valid_session_id(sid)
+    {
+        out.push(Event::Conversation(sid.to_owned()));
+    }
+    match val.get("type").and_then(Value::as_str).unwrap_or("") {
+        "text" => {
+            if let Some(text) = val
+                .pointer("/part/text")
+                .or_else(|| val.get("text"))
+                .and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                out.push(Event::Delta(text.to_owned()));
+            }
+        }
+        "tool_use" | "tool" | "tool_call" => out.push(Event::Tool),
+        "error" => {
+            let msg = val
+                .pointer("/error/data/message")
+                .or_else(|| val.pointer("/error/message"))
+                .or_else(|| val.get("error"))
+                .or_else(|| val.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("OpenCode error");
+            out.push(Event::Failed(sanitize_err(msg)));
+        }
+        _ => {}
+    }
+    out
+}
+
+pub(crate) fn parse_codex_line(line: &str) -> Vec<Event> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match val.get("type").and_then(Value::as_str).unwrap_or("") {
+        "thread.started" => {
+            if let Some(id) = val.get("thread_id").and_then(Value::as_str)
+                && is_valid_session_id(id)
+            {
+                out.push(Event::Conversation(id.to_owned()));
+            }
+        }
+        "item.started" => {
+            let kind = val
+                .pointer("/item/type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if matches!(kind, "command_execution" | "mcp_tool_call" | "file_change") {
+                out.push(Event::Tool);
+            }
+        }
+        "item.completed" => {
+            let kind = val
+                .pointer("/item/type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match kind {
+                "agent_message" => {
+                    if let Some(text) = val.pointer("/item/text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        out.push(Event::Delta(text.to_owned()));
+                    }
+                }
+                "command_execution" | "mcp_tool_call" | "file_change" => {
+                    out.push(Event::Tool);
+                }
+                _ => {}
+            }
+        }
+        "turn.failed" => {
+            let msg = val
+                .pointer("/error/message")
+                .or_else(|| val.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Codex turn failed");
+            out.push(Event::Failed(sanitize_err(msg)));
+        }
+        "error" => {
+            let msg = val
+                .get("message")
+                .or_else(|| val.pointer("/error/message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Codex error");
+            out.push(Event::Failed(sanitize_err(msg)));
+        }
+        "turn.completed" => out.push(Event::Done),
+        _ => {}
+    }
+    out
+}
+
+pub(crate) fn parse_claude_line(line: &str, saw_delta: &mut bool) -> Vec<Event> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    match val.get("type").and_then(Value::as_str).unwrap_or("") {
+        "system" => {
+            if let Some(id) = val.get("session_id").and_then(Value::as_str)
+                && is_valid_session_id(id)
+            {
+                out.push(Event::Conversation(id.to_owned()));
+            }
+        }
+        "assistant" => {
+            if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
+                for block in blocks {
+                    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text" => {
+                            if let Some(text) = block.get("text").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                *saw_delta = true;
+                                out.push(Event::Delta(text.to_owned()));
+                            }
+                        }
+                        "tool_use" => out.push(Event::Tool),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "stream_event" => {
+            if let Some(text) = val.pointer("/event/delta/text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                *saw_delta = true;
+                out.push(Event::Delta(text.to_owned()));
+            }
+        }
+        "result" => {
+            let is_error = val
+                .get("is_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || val.get("subtype").and_then(Value::as_str) == Some("error");
+            if is_error {
+                let msg = val
+                    .get("result")
+                    .or_else(|| val.get("error"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Claude error");
+                out.push(Event::Failed(sanitize_err(msg)));
+            } else {
+                if !*saw_delta
+                    && let Some(text) = val.get("result").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    *saw_delta = true;
+                    out.push(Event::Delta(text.to_owned()));
+                }
+                out.push(Event::Done);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn write_prompt_stdin(
+    child: &mut Child,
+    prompt: &str,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<()> {
+    let mut stdin = child.stdin.take().context("Missing CLI stdin")?;
+    fcntl_setfl(&stdin, OFlags::NONBLOCK)?;
+    let bytes = prompt.as_bytes();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Request cancelled");
+        }
+        if Instant::now() >= deadline {
+            bail!("Timed out sending prompt to CLI");
+        }
+        match stdin.write(&bytes[offset..]) {
+            Ok(0) => bail!("CLI closed stdin unexpectedly"),
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    drop(stdin);
+    Ok(())
+}
+
+pub(crate) fn stream_turn(
+    provider: &ProviderConfig,
+    prompt: &str,
+    session_id: Option<&str>,
+    cancel: &AtomicBool,
+    tx: &EventTx,
+) -> Result<()> {
+    let bin_name = provider
+        .active
+        .binary_name()
+        .context("Missing CLI binary name")?;
+    let bin_path = find_binary(bin_name)
+        .with_context(|| format!("{} binary ({bin_name}) not found", provider.active.label()))?;
+    let (mut cmd, stdin_prompt) = build_command(provider, &bin_path, prompt, session_id)?;
+    cmd.process_group(0)
+        .stdin(if stdin_prompt.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to launch {}", provider.active.label()))?;
+    let deadline = Instant::now() + TURN_TIMEOUT;
+    if let Some(ref text) = stdin_prompt
+        && let Err(e) = write_prompt_stdin(&mut child, text, cancel, deadline)
+    {
+        crate::agy::terminate_group(child, true);
+        return Err(e);
+    }
+
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            crate::agy::terminate_group(child, true);
+            bail!("Missing CLI stdout");
+        }
+    };
+    let mut stderr = child.stderr.take();
+    if let Err(e) = fcntl_setfl(&stdout, OFlags::NONBLOCK) {
+        crate::agy::terminate_group(child, true);
+        return Err(e.into());
+    }
+    if let Some(ref e) = stderr {
+        let _ = fcntl_setfl(e, OFlags::NONBLOCK);
+    }
+
+    let mut line_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut last_conv: Option<String> = None;
+    let mut saw_delta = false;
+    let mut saw_done = false;
+    let mut saw_error = false;
+    let mut emitted_bytes = 0usize;
+
+    let mut handle_line = |raw_line: &str| -> bool {
+        let parsed = match provider.active {
+            ProviderKind::OpenCode => parse_opencode_line(raw_line),
+            ProviderKind::Codex => parse_codex_line(raw_line),
+            ProviderKind::Claude => parse_claude_line(raw_line, &mut saw_delta),
+            _ => Vec::new(),
+        };
+        for ev in parsed {
+            match ev {
+                Event::Conversation(id) => {
+                    if last_conv.as_deref() != Some(&id) {
+                        last_conv = Some(id.clone());
+                        if !tx.send(Event::Conversation(id)) {
+                            return false;
+                        }
+                    }
+                }
+                Event::Delta(text) => {
+                    saw_delta = true;
+                    emitted_bytes = emitted_bytes.saturating_add(text.len());
+                    if emitted_bytes > MAX_REPLY_BYTES {
+                        saw_error = true;
+                        tx.send(Event::Failed("Provider reply exceeded 1 MiB limit".into()));
+                        return false;
+                    }
+                    if !tx.send(Event::Delta(text)) {
+                        return false;
+                    }
+                }
+                Event::Tool => {
+                    if !tx.send(Event::Tool) {
+                        return false;
+                    }
+                }
+                Event::Done => {
+                    saw_done = true;
+                }
+                Event::Failed(msg) => {
+                    saw_error = true;
+                    tx.send(Event::Failed(msg));
+                    return false;
+                }
+                other => {
+                    if !tx.send(other) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    loop {
+        crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, true);
+        if cancel.load(Ordering::Relaxed) {
+            crate::agy::terminate_group(child, true);
+            tx.send(Event::Cancelled);
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            crate::agy::terminate_group(child, true);
+            bail!("{} timed out", provider.active.label());
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let ts = Timespec::try_from(rem.min(Duration::from_millis(40))).ok();
+        let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
+        match poll(&mut fds, ts.as_ref()) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => {
+                crate::agy::terminate_group(child, true);
+                return Err(e.into());
+            }
+            Ok(0) => continue,
+            Ok(_) => {}
+        }
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    if !line_buf.is_empty() {
+                        let tail = String::from_utf8_lossy(&line_buf).into_owned();
+                        line_buf.clear();
+                        let _ = handle_line(&tail);
+                    }
+                    crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, true);
+                    let status = loop {
+                        match child.try_wait() {
+                            Ok(Some(s)) => break s,
+                            Ok(None)
+                                if !cancel.load(Ordering::Relaxed) && Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            _ => {
+                                crate::agy::terminate_group(child, true);
+                                if cancel.load(Ordering::Relaxed) {
+                                    tx.send(Event::Cancelled);
+                                    return Ok(());
+                                }
+                                bail!("{} timed out waiting to exit", provider.active.label());
+                            }
+                        }
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        tx.send(Event::Cancelled);
+                        return Ok(());
+                    }
+                    if saw_error {
+                        return Ok(());
+                    }
+                    if !status.success() {
+                        let err = sanitize_err(&String::from_utf8_lossy(&err_buf));
+                        tx.send(Event::Failed(if err.is_empty() {
+                            format!("{} exited with {status}", provider.active.label())
+                        } else {
+                            err
+                        }));
+                        return Ok(());
+                    }
+                    if saw_done || saw_delta {
+                        tx.send(Event::Done);
+                    } else {
+                        let err = sanitize_err(&String::from_utf8_lossy(&err_buf));
+                        tx.send(Event::Failed(if err.is_empty() {
+                            format!("{} returned no response", provider.active.label())
+                        } else {
+                            err
+                        }));
+                    }
+                    return Ok(());
+                }
+                Ok(n) => {
+                    for part in chunk[..n].split_inclusive(|b| *b == b'\n') {
+                        if line_buf.len().saturating_add(part.len()) > MAX_LINE_BYTES {
+                            crate::agy::terminate_group(child, true);
+                            bail!("Oversized CLI event line");
+                        }
+                        line_buf.extend_from_slice(part);
+                        if part.ends_with(b"\n") {
+                            let line = String::from_utf8_lossy(&line_buf).into_owned();
+                            line_buf.clear();
+                            if line_buf.capacity() > 64 * 1024 {
+                                line_buf.shrink_to(4096);
+                            }
+                            if !handle_line(&line) {
+                                crate::agy::terminate_group(child, true);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    crate::agy::terminate_group(child, true);
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FORBIDDEN_FLAGS: &[&str] = &[
+        "--auto",
+        "--yolo",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-skip-permissions",
+    ];
+
+    fn args_of(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn command_builders_never_pass_auto_approve_or_yolo() {
+        for kind in [
+            ProviderKind::OpenCode,
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+        ] {
+            let cfg = ProviderConfig {
+                active: kind,
+                model: Some("test-model".into()),
+                ..Default::default()
+            };
+            let (cmd, stdin) =
+                build_command(&cfg, Path::new("/bin/echo"), "--yolo hello", Some("sess_1"))
+                    .unwrap();
+            let args = args_of(&cmd);
+            for flag in FORBIDDEN_FLAGS {
+                assert!(
+                    !args.iter().any(|a| a == flag),
+                    "forbidden flag {flag} in {args:?}"
+                );
+            }
+            match kind {
+                ProviderKind::OpenCode => {
+                    assert!(stdin.is_none());
+                    assert!(args.windows(2).any(|w| w == ["--session", "sess_1"]));
+                    assert!(args.windows(2).any(|w| w == ["--", "--yolo hello"]));
+                }
+                ProviderKind::Codex => {
+                    assert_eq!(stdin.as_deref(), Some("--yolo hello"));
+                    assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+                    assert!(args.contains(&"--ephemeral".to_owned()));
+                    assert_eq!(args.last().map(String::as_str), Some("-"));
+                }
+                ProviderKind::Claude => {
+                    assert_eq!(stdin.as_deref(), Some("--yolo hello"));
+                    assert!(args.contains(&"-p".to_owned()));
+                    assert!(
+                        args.windows(2)
+                            .any(|w| w == ["--output-format", "stream-json"])
+                    );
+                    assert!(args.contains(&"--verbose".to_owned()));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_flag_injection_in_model_and_session() {
+        let bad_model = ProviderConfig {
+            active: ProviderKind::Codex,
+            model: Some("--dangerously-bypass-approvals-and-sandbox".into()),
+            ..Default::default()
+        };
+        assert!(build_command(&bad_model, Path::new("/bin/echo"), "hi", None).is_err());
+
+        let oc = ProviderConfig {
+            active: ProviderKind::OpenCode,
+            ..Default::default()
+        };
+        assert!(build_command(&oc, Path::new("/bin/echo"), "hi", Some("--auto")).is_err());
+    }
+
+    #[test]
+    fn opencode_jsonl_parser() {
+        assert_eq!(
+            parse_opencode_line(r#"{"type":"text","sessionID":"ses_abc","part":{"text":"Hello"}}"#),
+            vec![
+                Event::Conversation("ses_abc".into()),
+                Event::Delta("Hello".into())
+            ]
+        );
+        assert_eq!(
+            parse_opencode_line(r#"{"type":"tool_use","part":{"tool":"bash"}}"#),
+            vec![Event::Tool]
+        );
+        assert_eq!(
+            parse_opencode_line(r#"{"type":"error","error":{"message":"boom"}}"#),
+            vec![Event::Failed("boom".into())]
+        );
+        assert!(parse_opencode_line("not json").is_empty());
+    }
+
+    #[test]
+    fn codex_jsonl_parser() {
+        assert_eq!(
+            parse_codex_line(r#"{"type":"thread.started","thread_id":"thr_1"}"#),
+            vec![Event::Conversation("thr_1".into())]
+        );
+        assert_eq!(
+            parse_codex_line(
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"Done text"}}"#
+            ),
+            vec![Event::Delta("Done text".into())]
+        );
+        assert_eq!(
+            parse_codex_line(r#"{"type":"item.completed","item":{"type":"command_execution"}}"#),
+            vec![Event::Tool]
+        );
+        assert_eq!(
+            parse_codex_line(r#"{"type":"turn.failed","error":{"message":"quota"}}"#),
+            vec![Event::Failed("quota".into())]
+        );
+        assert_eq!(
+            parse_codex_line(r#"{"type":"turn.completed"}"#),
+            vec![Event::Done]
+        );
+    }
+
+    #[test]
+    fn claude_jsonl_parser() {
+        let mut saw_delta = false;
+        assert_eq!(
+            parse_claude_line(r#"{"type":"system","session_id":"cl_1"}"#, &mut saw_delta),
+            vec![Event::Conversation("cl_1".into())]
+        );
+        assert_eq!(
+            parse_claude_line(
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use"},{"type":"text","text":"Hi"}]}}"#,
+                &mut saw_delta
+            ),
+            vec![Event::Tool, Event::Delta("Hi".into())]
+        );
+        assert!(saw_delta);
+        assert_eq!(
+            parse_claude_line(
+                r#"{"type":"result","subtype":"success","result":"Hi"}"#,
+                &mut saw_delta
+            ),
+            vec![Event::Done]
+        );
+        let mut saw_none = false;
+        assert_eq!(
+            parse_claude_line(
+                r#"{"type":"result","subtype":"success","result":"Final"}"#,
+                &mut saw_none
+            ),
+            vec![Event::Delta("Final".into()), Event::Done]
+        );
+        assert_eq!(
+            parse_claude_line(
+                r#"{"type":"result","is_error":true,"result":"unauthorized"}"#,
+                &mut saw_none
+            ),
+            vec![Event::Failed("unauthorized".into())]
+        );
+    }
+}

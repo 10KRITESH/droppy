@@ -578,6 +578,7 @@ impl Layout {
         b.quick_menu = quick_open;
         b.header_busy = ui.notice.is_some();
         b.auto_approve = ui.auto_approve;
+        b.badge_visible &= ui.provider_kind.supports_approvals();
         b.refreshing = ui.refreshing;
         if b.menu {
             b.family_count = ui

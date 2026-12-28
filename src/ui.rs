@@ -639,6 +639,9 @@ pub struct Ui {
     pub quick_prompts: Vec<crate::config::QuickPrompt>,
     pub attachment: Attachment,
     pub auto_approve: bool,
+    pub provider_kind: crate::config::ProviderKind,
+    pub provider_local: bool,
+    pub provider_model: Option<String>,
     pub show_tool_activity: bool,
     pub auto_scroll: bool,
     pub show_attachment_size: bool,
@@ -678,6 +681,9 @@ impl Ui {
             hovered_url: None,
             attachment: Attachment::None,
             auto_approve: false,
+            provider_kind: crate::config::ProviderKind::Agy,
+            provider_local: false,
+            provider_model: None,
             show_tool_activity: true,
             auto_scroll: true,
             show_attachment_size: true,
@@ -707,7 +713,8 @@ impl Ui {
         }
     }
     pub fn approval_available(&self) -> bool {
-        self.expanded()
+        self.provider_kind.supports_approvals()
+            && self.expanded()
             && !self.closing()
             && !self.chat.waiting
             && !matches!(self.attachment, Attachment::Ready(_))
@@ -1035,5 +1042,14 @@ mod tests {
         }
         assert!(typed.undo());
         assert_eq!(typed.text, "");
+    }
+    #[test]
+    fn non_agy_disables_approval_availability() {
+        let now = Instant::now();
+        let mut ui = Ui::new(Style::load(), now);
+        ui.set_expanded(now, true);
+        assert!(ui.approval_available());
+        ui.provider_kind = crate::config::ProviderKind::Ollama;
+        assert!(!ui.approval_available());
     }
 }

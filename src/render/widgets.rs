@@ -345,14 +345,33 @@ pub fn header(
     if t > 0. {
         let m = &ui.picker.active;
         let x = b.x + 56.;
-        let notice_w = (b.w - 286.).max(80.);
+        let supports_approvals = ui.provider_kind.supports_approvals();
+        let badge_w = b.badge_width();
+        let badge_x = right - 92. - badge_w;
+        let local_pill_w = if !supports_approvals && ui.provider_local {
+            text_width(f, "Local", 11.5) + 14.
+        } else {
+            0.
+        };
+        let right_edge = if supports_approvals {
+            badge_x - 16.
+        } else if ui.provider_local {
+            right - 92. - local_pill_w - 12.
+        } else {
+            right - 92.
+        };
+        let notice_w = if supports_approvals {
+            (b.w - 286.).max(80.)
+        } else {
+            (right_edge - x).max(80.)
+        };
         if let Some((message, _)) = ui.notice {
             let (text, _) = fitted(f, message, 13., notice_w);
             label(p, f, &text, x, cy + 4., 13., &paint(s.blue, t));
         } else if let Some(url) = &ui.hovered_url {
             let (text, _) = fitted(f, url, 12.5, notice_w);
             label(p, f, &text, x, cy + 4., 12.5, &paint(s.blue, t * 0.9));
-        } else {
+        } else if ui.provider_kind == crate::config::ProviderKind::Agy {
             let hc = match cache.as_mut() {
                 Some(c) if c.id == m.id && c.family == m.family && c.effort == m.effort => c,
                 _ => {
@@ -412,44 +431,78 @@ pub fn header(
                     &paint(s.ink, t * 0.68),
                 );
             }
-        }
-        let badge_w = b.badge_width();
-        let badge_x = right - 92. - badge_w;
-        let pill = round(badge_x - 8., cy - 13., badge_w + 6., 26., 10.);
-        if ui.hover == Hit::AutoApprove && ui.approval_available() {
-            fill(p, &pill, &paint(s.ink, t * 0.085));
-        } else if ui.auto_approve {
-            stroke(p, &pill, &paint(s.warning(), t * 0.28), 1.);
-        }
-        if ui.auto_approve {
-            let auto = paint(s.warning(), t * 0.95);
-            let mut bolt = PathBuilder::new();
-            bolt.move_to(badge_x + 7., cy - 7.);
-            bolt.line_to(badge_x, cy + 1.);
-            bolt.line_to(badge_x + 4., cy + 1.);
-            bolt.line_to(badge_x + 2., cy + 7.);
-            bolt.line_to(badge_x + 10., cy - 2.);
-            bolt.line_to(badge_x + 6., cy - 2.);
-            bolt.close();
-            if let Some(path) = bolt.finish() {
-                fill(p, &path, &auto);
-            }
-            label(p, f, "Auto-approve", badge_x + 15., cy + 4., 12.5, &auto);
         } else {
-            let safe = paint(s.ink, t * if s.material.is_some() { 0.8 } else { 0.5 });
-            let mut shield = PathBuilder::new();
-            let sx = badge_x + 4.;
-            shield.move_to(sx + 5., cy - 6.5);
-            shield.line_to(sx + 10., cy - 4.5);
-            shield.line_to(sx + 9.5, cy + 1.5);
-            shield.line_to(sx + 5., cy + 6.5);
-            shield.line_to(sx + 0.5, cy + 1.5);
-            shield.line_to(sx, cy - 4.5);
-            shield.close();
-            if let Some(path) = shield.finish() {
-                stroke(p, &path, &safe, 1.3);
+            let max_w = (right_edge - x).max(60.);
+            let (provider_name, name_w) = fitted(f, ui.provider_kind.label(), -15.5, max_w);
+            label(p, f, &provider_name, x, cy + 5., -15.5, &paint(s.ink, t));
+            if let Some(model) = ui.provider_model.as_deref() {
+                let model_budget = (max_w - name_w).max(0.);
+                if model_budget > 28. {
+                    let suffix = format!("  {model}");
+                    let (model_label, _) = fitted(f, &suffix, 13.5, model_budget);
+                    label(
+                        p,
+                        f,
+                        &model_label,
+                        x + name_w,
+                        cy + 5.,
+                        13.5,
+                        &paint(s.ink, t * 0.62),
+                    );
+                }
             }
-            label(p, f, "Safe mode", sx + 16., cy + 4., 12.5, &safe);
+        }
+        if supports_approvals {
+            let pill = round(badge_x - 8., cy - 13., badge_w + 6., 26., 10.);
+            if ui.hover == Hit::AutoApprove && ui.approval_available() {
+                fill(p, &pill, &paint(s.ink, t * 0.085));
+            } else if ui.auto_approve {
+                stroke(p, &pill, &paint(s.warning(), t * 0.28), 1.);
+            }
+            if ui.auto_approve {
+                let auto = paint(s.warning(), t * 0.95);
+                let mut bolt = PathBuilder::new();
+                bolt.move_to(badge_x + 7., cy - 7.);
+                bolt.line_to(badge_x, cy + 1.);
+                bolt.line_to(badge_x + 4., cy + 1.);
+                bolt.line_to(badge_x + 2., cy + 7.);
+                bolt.line_to(badge_x + 10., cy - 2.);
+                bolt.line_to(badge_x + 6., cy - 2.);
+                bolt.close();
+                if let Some(path) = bolt.finish() {
+                    fill(p, &path, &auto);
+                }
+                label(p, f, "Auto-approve", badge_x + 15., cy + 4., 12.5, &auto);
+            } else {
+                let safe = paint(s.ink, t * if s.material.is_some() { 0.8 } else { 0.5 });
+                let mut shield = PathBuilder::new();
+                let sx = badge_x + 4.;
+                shield.move_to(sx + 5., cy - 6.5);
+                shield.line_to(sx + 10., cy - 4.5);
+                shield.line_to(sx + 9.5, cy + 1.5);
+                shield.line_to(sx + 5., cy + 6.5);
+                shield.line_to(sx + 0.5, cy + 1.5);
+                shield.line_to(sx, cy - 4.5);
+                shield.close();
+                if let Some(path) = shield.finish() {
+                    stroke(p, &path, &safe, 1.3);
+                }
+                label(p, f, "Safe mode", sx + 16., cy + 4., 12.5, &safe);
+            }
+        } else if ui.provider_local {
+            let pill_x = right - 92. - local_pill_w;
+            let pill = round(pill_x, cy - 11., local_pill_w, 22., 9.);
+            fill(p, &pill, &paint(s.ink, t * 0.075));
+            stroke(p, &pill, &paint(s.ink, t * 0.14), 1.);
+            label(
+                p,
+                f,
+                "Local",
+                pill_x + 7.,
+                cy + 4.,
+                11.5,
+                &paint(s.ink, t * 0.68),
+            );
         }
         // Subtle hairline divider separating the header from the transcript.
         if e > 0.85 {

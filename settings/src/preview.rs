@@ -1,6 +1,9 @@
 //! Only the sibling overlay knows how to render chat. It receives appearance
 //! data on stdin and returns a single synthetic PNG, never a screen capture.
-use crate::{config::Appearance, wallpaper::preview_bg};
+use crate::{
+    config::{Appearance, ProviderConfig},
+    wallpaper::preview_bg,
+};
 use anyhow::{Context, Result, bail, ensure};
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage, imageops};
@@ -14,15 +17,20 @@ use std::{
 
 const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STATUS_BYTES: usize = 4096;
+const MAX_MODELS_BYTES: usize = 64 * 1024;
+const MAX_TEST_BYTES: usize = 8 * 1024;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(5);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+const OLLAMA_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
+const TEST_PROVIDER_TIMEOUT: Duration = Duration::from_secs(8);
+const KEYRING_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn overlay() -> Result<Command> {
     let path = std::env::current_exe()?.with_file_name("toggle");
     Ok(Command::new(path))
 }
 
-fn run_overlay(
+pub(crate) fn run_overlay(
     args: &[&str],
     stdin_data: Option<&[u8]>,
     max_bytes: usize,
@@ -82,7 +90,7 @@ fn run_overlay(
     ensure!(bytes.len() <= max_bytes, "Overlay response too large");
     ensure!(
         status.success(),
-        "Update the local Dropy launcher to enable previews"
+        "Update the local Dropy launcher to enable this action"
     );
     Ok(bytes)
 }
@@ -150,6 +158,123 @@ pub fn open_overlay() -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct ActionResult {
+    ok: bool,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(serde::Deserialize)]
+struct KeyStatusResult {
+    configured: bool,
+}
+
+#[derive(serde::Serialize)]
+struct KeyNameReq<'a> {
+    key_name: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct KeyStoreReq<'a> {
+    key_name: &'a str,
+    secret: &'a str,
+}
+
+fn zero_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+}
+
+#[derive(serde::Deserialize)]
+struct OllamaModelsResult {
+    ok: bool,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    message: String,
+}
+
+fn parse_ollama_models(bytes: &[u8]) -> Result<Vec<String>> {
+    let res = serde_json::from_slice::<OllamaModelsResult>(bytes)
+        .context("Invalid model list response from toggle")?;
+    ensure!(
+        res.ok,
+        "{}",
+        if res.message.is_empty() {
+            "Could not list Ollama models"
+        } else {
+            &res.message
+        }
+    );
+    Ok(res.models)
+}
+
+pub fn ollama_models(endpoint: Option<&str>) -> Result<Vec<String>> {
+    let input = serde_json::to_vec(&endpoint.unwrap_or(""))?;
+    let bytes = run_overlay(
+        &["--ollama-models"],
+        Some(&input),
+        MAX_MODELS_BYTES,
+        OLLAMA_MODELS_TIMEOUT,
+    )?;
+    parse_ollama_models(&bytes)
+}
+
+pub fn test_provider(provider: &ProviderConfig) -> Result<(bool, String)> {
+    let input = serde_json::to_vec(provider)?;
+    let bytes = run_overlay(
+        &["--test-provider"],
+        Some(&input),
+        MAX_TEST_BYTES,
+        TEST_PROVIDER_TIMEOUT,
+    )?;
+    let res = serde_json::from_slice::<ActionResult>(&bytes)
+        .context("Invalid provider test response from toggle")?;
+    Ok((res.ok, res.message))
+}
+
+pub fn key_status(key_name: &str) -> Result<bool> {
+    let input = serde_json::to_vec(&KeyNameReq { key_name })?;
+    let bytes = run_overlay(
+        &["--key-status"],
+        Some(&input),
+        MAX_STATUS_BYTES,
+        KEYRING_TIMEOUT,
+    )?;
+    let res = serde_json::from_slice::<KeyStatusResult>(&bytes)
+        .context("Invalid key status response from toggle")?;
+    Ok(res.configured)
+}
+
+pub fn key_store(key_name: &str, secret: &str) -> Result<(bool, String)> {
+    let mut input = serde_json::to_vec(&KeyStoreReq { key_name, secret })?;
+    let result = run_overlay(
+        &["--key-store"],
+        Some(&input),
+        MAX_STATUS_BYTES,
+        KEYRING_TIMEOUT,
+    );
+    zero_bytes(&mut input);
+    let bytes = result?;
+    let res = serde_json::from_slice::<ActionResult>(&bytes)
+        .context("Invalid key store response from toggle")?;
+    Ok((res.ok, res.message))
+}
+
+pub fn key_clear(key_name: &str) -> Result<(bool, String)> {
+    let input = serde_json::to_vec(&KeyNameReq { key_name })?;
+    let bytes = run_overlay(
+        &["--key-clear"],
+        Some(&input),
+        MAX_STATUS_BYTES,
+        KEYRING_TIMEOUT,
+    )?;
+    let res = serde_json::from_slice::<ActionResult>(&bytes)
+        .context("Invalid key clear response from toggle")?;
+    Ok((res.ok, res.message))
+}
+
 pub fn texture(mut rgba: RgbaImage) -> Arc<RenderImage> {
     for pixel in rgba.pixels_mut() {
         pixel.0.swap(0, 2);
@@ -205,6 +330,16 @@ fn composite(bg: &RgbaImage, layer: &RgbaImage, blur: u8) -> RgbaImage {
 mod tests {
     use super::*;
     use crate::wallpaper::wallpaper;
+
+    #[test]
+    fn parses_ollama_models_envelope() {
+        let ok = parse_ollama_models(br#"{"ok":true,"models":["qwen3:4b-instruct"]}"#).unwrap();
+        assert_eq!(ok, vec!["qwen3:4b-instruct"]);
+        let err = parse_ollama_models(br#"{"ok":false,"models":[],"message":"offline"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("offline"));
+    }
 
     #[test]
     fn blur_stays_inside_overlay() {

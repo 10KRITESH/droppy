@@ -191,10 +191,311 @@ impl Appearance {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    #[default]
+    Agy,
+    OpenCode,
+    Codex,
+    Claude,
+    Ollama,
+    #[serde(rename = "openai-compat")]
+    OpenAiCompat,
+    Anthropic,
+}
+
+impl ProviderKind {
+    // Consumed by the standalone dropy-settings crate via #[path].
+    #[allow(dead_code)]
+    pub const ALL: [Self; 7] = [
+        Self::Agy,
+        Self::OpenCode,
+        Self::Codex,
+        Self::Claude,
+        Self::Ollama,
+        Self::OpenAiCompat,
+        Self::Anthropic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agy => "AGY",
+            Self::OpenCode => "OpenCode",
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+            Self::Ollama => "Ollama",
+            Self::OpenAiCompat => "OpenAI-compat",
+            Self::Anthropic => "Anthropic",
+        }
+    }
+
+    pub fn default_endpoint(self) -> Option<&'static str> {
+        match self {
+            Self::Ollama => Some("http://127.0.0.1:11434"),
+            Self::OpenAiCompat => Some("https://api.openai.com"),
+            Self::Anthropic => Some("https://api.anthropic.com"),
+            _ => None,
+        }
+    }
+
+    pub fn default_key_name(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAiCompat => Some("openai"),
+            Self::Anthropic => Some("anthropic"),
+            Self::Ollama => Some("ollama"),
+            _ => None,
+        }
+    }
+
+    pub fn env_var_name(self) -> Option<&'static str> {
+        match self {
+            Self::Codex | Self::OpenAiCompat => Some("OPENAI_API_KEY"),
+            Self::Claude | Self::Anthropic => Some("ANTHROPIC_API_KEY"),
+            _ => None,
+        }
+    }
+
+    pub fn binary_name(self) -> Option<&'static str> {
+        match self {
+            Self::Agy => Some("agy"),
+            Self::OpenCode => Some("opencode"),
+            Self::Codex => Some("codex"),
+            Self::Claude => Some("claude"),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn needs_endpoint(self) -> bool {
+        matches!(self, Self::Ollama | Self::OpenAiCompat | Self::Anthropic)
+    }
+
+    #[allow(dead_code)]
+    pub fn supports_key(self) -> bool {
+        matches!(self, Self::Ollama | Self::OpenAiCompat | Self::Anthropic)
+    }
+
+    #[allow(dead_code)]
+    pub fn supports_tools(self) -> bool {
+        matches!(
+            self,
+            Self::Agy | Self::OpenCode | Self::Codex | Self::Claude
+        )
+    }
+
+    pub fn supports_approvals(self) -> bool {
+        matches!(self, Self::Agy)
+    }
+
+    pub fn supports_images(self) -> bool {
+        matches!(
+            self,
+            Self::Agy | Self::Ollama | Self::OpenAiCompat | Self::Anthropic
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn is_local_default(self) -> bool {
+        matches!(self, Self::Ollama)
+    }
+}
+
+fn split_host_port(authority: &str) -> Result<(&str, Option<u16>), &'static str> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Invalid endpoint authority");
+    }
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once(']') else {
+            return Err("Invalid IPv6 host");
+        };
+        let port = if after.is_empty() {
+            None
+        } else {
+            Some(after.strip_prefix(':').ok_or("Invalid endpoint port")?)
+        };
+        (h, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
+        return Err("Missing endpoint host");
+    }
+    let port = match port_str {
+        Some(p) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("Invalid endpoint port");
+            }
+            let n: u16 = p.parse().map_err(|_| "Invalid endpoint port")?;
+            if n == 0 {
+                return Err("Invalid endpoint port");
+            }
+            Some(n)
+        }
+        None => None,
+    };
+    Ok((host, port))
+}
+
+pub fn is_loopback_endpoint(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    matches!(
+        split_host_port(authority),
+        Ok(("127.0.0.1" | "localhost" | "::1", _))
+    )
+}
+
+pub fn validate_endpoint_url(url: &str) -> Result<String, &'static str> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return Err("Endpoint must be 1..=256 characters");
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b <= b' ' || b == 0x7f || b == b'\\' || b == b'?' || b == b'#')
+    {
+        return Err("Endpoint contains invalid characters");
+    }
+    let (is_http, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (false, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (true, r)
+    } else {
+        return Err("Endpoint must start with https:// or loopback http://");
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (rest, None),
+    };
+    let (host, _) = split_host_port(authority)?;
+    let is_ipv6 = authority.starts_with('[');
+    if is_ipv6 {
+        if !host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+            return Err("Invalid IPv6 host");
+        }
+    } else if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err("Invalid endpoint host");
+    }
+    if is_http && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err("HTTP endpoints must use localhost, 127.0.0.1, or [::1]; use HTTPS remotely");
+    }
+    if let Some(p) = path
+        && p.bytes()
+            .any(|b| !b.is_ascii_alphanumeric() && !b"/-_.~".contains(&b))
+    {
+        return Err("Invalid endpoint path");
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+pub fn validate_provider_model(model: &str) -> Result<(), &'static str> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("Model ID must be 1..=128 characters");
+    }
+    if trimmed.starts_with('-') || trimmed.contains("..") {
+        return Err("Invalid model ID");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-' | b'#'))
+    {
+        return Err("Model ID contains unsupported characters");
+    }
+    Ok(())
+}
+
+pub fn validate_key_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.len() > 64 {
+        return Err("Key name must be 1..=64 characters");
+    }
+    if name.starts_with('-') || name.starts_with('.') {
+        return Err("Invalid key name");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("Key name contains unsupported characters");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub active: ProviderKind,
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    /// Keyring entry identifier only — never store raw API keys in config.toml.
+    pub key_name: Option<String>,
+    /// Opt-in fallback to the provider's single standard env var when keyring is unset.
+    pub env_fallback: bool,
+}
+
+impl ProviderConfig {
+    pub fn effective_endpoint(&self) -> Option<String> {
+        if let Some(ep) = self
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(ep.trim_end_matches('/').to_owned());
+        }
+        self.active.default_endpoint().map(str::to_owned)
+    }
+
+    pub fn effective_key_name(&self) -> Option<&str> {
+        self.key_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.active.default_key_name())
+    }
+
+    pub fn is_local(&self) -> bool {
+        match self.active {
+            ProviderKind::Ollama => self
+                .effective_endpoint()
+                .is_none_or(|ep| is_loopback_endpoint(&ep)),
+            ProviderKind::OpenAiCompat | ProviderKind::Anthropic => self
+                .effective_endpoint()
+                .is_some_and(|ep| is_loopback_endpoint(&ep)),
+            _ => false,
+        }
+    }
+
+    pub fn valid(&self) -> Result<(), &'static str> {
+        if let Some(ref ep) = self.endpoint {
+            validate_endpoint_url(ep)?;
+        }
+        if let Some(ref m) = self.model {
+            validate_provider_model(m)?;
+        }
+        if let Some(ref k) = self.key_name {
+            validate_key_name(k)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub appearance: Option<Appearance>,
+    pub provider: ProviderConfig,
     pub start_expanded: bool,
     pub new_chat_on_open: bool,
     pub confirm_quit_active: bool,
@@ -235,6 +536,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             appearance: None,
+            provider: ProviderConfig::default(),
             start_expanded: false,
             new_chat_on_open: false,
             confirm_quit_active: false,
@@ -317,6 +619,7 @@ impl Config {
         if cfg.appearance.as_ref().is_some_and(|a| !a.valid()) {
             return Err("Invalid appearance; safe mode enabled");
         }
+        cfg.provider.valid()?;
         if !(60..=95).contains(&cfg.jpeg_quality) {
             return Err("jpeg_quality must be 60..=95; safe mode enabled");
         }
@@ -509,5 +812,51 @@ mod tests {
             fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
             assert_eq!(Config::load_from(&path).is_some(), valid);
         }
+    }
+
+    #[test]
+    fn validates_provider_config() {
+        let def = Config::parse("").unwrap();
+        assert_eq!(def.provider.active, ProviderKind::Agy);
+        assert!(!def.provider.env_fallback);
+        assert!(def.provider.valid().is_ok());
+
+        for good in [
+            "[provider]\nactive='ollama'\nendpoint='http://127.0.0.1:11434'\nmodel='qwen3:4b-instruct'",
+            "[provider]\nactive='ollama'\nendpoint='http://localhost:11434/'",
+            "[provider]\nactive='ollama'\nendpoint='http://[::1]:11434'",
+            "[provider]\nactive='openai-compat'\nendpoint='https://openrouter.ai/api'\nmodel='openai/gpt-4o-mini'\nkey_name='openrouter_main'\nenv_fallback=true",
+            "[provider]\nactive='opencode'\nmodel='anthropic/claude-sonnet-4#high'",
+            "[provider]\nactive='anthropic'\nendpoint='https://api.anthropic.com'\nmodel='claude-sonnet-4-20250514'",
+        ] {
+            assert!(Config::parse(good).is_ok(), "expected ok for: {good}");
+        }
+
+        for bad in [
+            "[provider]\nendpoint='http://api.openai.com'",
+            "[provider]\nendpoint='http://10.0.0.5:11434'",
+            "[provider]\nendpoint='https://user:pass@api.openai.com'",
+            "[provider]\nendpoint='https://api.openai.com?key=secret'",
+            "[provider]\nendpoint='https://api.openai.com#frag'",
+            "[provider]\nendpoint='file:///etc/passwd'",
+            "[provider]\nendpoint='https://api.openai.com:0'",
+            "[provider]\nmodel='--dangerously-skip-permissions'",
+            "[provider]\nmodel='../secret'",
+            "[provider]\nmodel='bad model'",
+            "[provider]\nkey_name='../bad'",
+            "[provider]\nkey_name='-flag'",
+            "[provider]\nkey_name='sk-secret value'",
+            "[provider]\nactive='unknown'",
+            "[provider]\napi_key='sk-plain'",
+        ] {
+            assert!(Config::parse(bad).is_err(), "expected error for: {bad}");
+        }
+
+        let ollama = Config::parse("[provider]\nactive='ollama'").unwrap();
+        assert!(ollama.provider.is_local());
+        let remote =
+            Config::parse("[provider]\nactive='openai-compat'\nendpoint='https://api.openai.com'")
+                .unwrap();
+        assert!(!remote.provider.is_local());
     }
 }

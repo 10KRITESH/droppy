@@ -1,0 +1,1264 @@
+use super::*;
+use crate::{
+    config::{
+        ProviderConfig, ProviderKind, validate_endpoint_url, validate_key_name,
+        validate_provider_model,
+    },
+    pages::{divider, row_item},
+};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderField {
+    Endpoint,
+    Model,
+    KeyName,
+}
+
+pub(crate) struct ProvidersState {
+    pub endpoint: Entity<InputState>,
+    pub model: Entity<InputState>,
+    pub key_name: Entity<InputState>,
+    pub api_key: Entity<InputState>,
+    pub key_configured: Option<bool>,
+    pub key_status_for: Option<String>,
+    pub checking_key: bool,
+    pub key_busy: bool,
+    pub key_message: Option<(bool, String)>,
+    pub ollama_models: Vec<String>,
+    pub detecting_models: bool,
+    pub models_error: Option<String>,
+    pub testing: bool,
+    pub test_result: Option<(bool, String)>,
+    pub syncing_inputs: bool,
+    pub last_field_undo: Option<ProviderField>,
+    pub binary_paths: Vec<(&'static str, Option<String>)>,
+}
+
+fn model_placeholder(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Ollama => "e.g. qwen3:4b-instruct",
+        ProviderKind::OpenAiCompat => "e.g. gpt-4o-mini",
+        ProviderKind::Anthropic => "e.g. claude-sonnet-4-20250514",
+        _ => "Default CLI model",
+    }
+}
+
+fn capability_tag(kind: ProviderKind) -> &'static str {
+    if kind.is_local_default() {
+        "Local"
+    } else if kind.supports_approvals() {
+        "Approvals"
+    } else if kind.binary_name().is_some() {
+        "CLI"
+    } else {
+        "API"
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.mode() & 0o111 != 0)
+}
+
+fn resolve_executable(name: &str) -> Option<PathBuf> {
+    if name == "agy"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let local = PathBuf::from(home).join(".local/bin/agy");
+        if is_executable_file(&local) {
+            return Some(local);
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn scan_binaries() -> Vec<(&'static str, Option<String>)> {
+    ProviderKind::ALL
+        .iter()
+        .filter_map(|k| k.binary_name())
+        .map(|bin| {
+            (
+                bin,
+                resolve_executable(bin).map(|p| p.display().to_string()),
+            )
+        })
+        .collect()
+}
+
+fn optional_trimmed(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn capability_cell(cx: &App, label: &'static str, supported: bool) -> Div {
+    let theme = cx.theme();
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .py_3()
+        .px_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if supported {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .child(if supported { "Yes" } else { "No" }),
+        )
+}
+
+impl ProvidersState {
+    pub(crate) fn new(
+        initial: &ProviderConfig,
+        window: &mut Window,
+        cx: &mut Context<Settings>,
+        subscriptions: &mut Vec<Subscription>,
+    ) -> Self {
+        let ep_val = initial.endpoint.clone().unwrap_or_default();
+        let ep_ph = initial.active.default_endpoint().unwrap_or("https://...");
+        let endpoint = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(ep_ph);
+            if !ep_val.is_empty() {
+                s.set_value(ep_val, window, cx);
+            }
+            s
+        });
+
+        let model_val = initial.model.clone().unwrap_or_default();
+        let model_ph = model_placeholder(initial.active);
+        let model = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(model_ph);
+            if !model_val.is_empty() {
+                s.set_value(model_val, window, cx);
+            }
+            s
+        });
+
+        let key_val = initial.key_name.clone().unwrap_or_default();
+        let key_ph = initial.active.default_key_name().unwrap_or("Key name");
+        let key_name = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(key_ph);
+            if !key_val.is_empty() {
+                s.set_value(key_val, window, cx);
+            }
+            s
+        });
+
+        let api_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste API key")
+        });
+
+        subscriptions.push(
+            cx.subscribe(
+                &endpoint,
+                |this, entity, event: &InputEvent, cx| match event {
+                    InputEvent::Change => {
+                        if this.providers.syncing_inputs {
+                            return;
+                        }
+                        let next = optional_trimmed(&entity.read(cx).value());
+                        if next != this.draft.provider.endpoint {
+                            if this.providers.last_field_undo != Some(ProviderField::Endpoint) {
+                                this.push_undo();
+                                this.providers.last_field_undo = Some(ProviderField::Endpoint);
+                            }
+                            this.draft.provider.endpoint = next;
+                            this.providers.test_result = None;
+                            this.providers.models_error = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::Blur
+                        if this.providers.last_field_undo == Some(ProviderField::Endpoint) =>
+                    {
+                        this.providers.last_field_undo = None;
+                    }
+                    _ => {}
+                },
+            ),
+        );
+
+        subscriptions.push(cx.subscribe(
+            &model,
+            |this, entity, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    if this.providers.syncing_inputs {
+                        return;
+                    }
+                    let next = optional_trimmed(&entity.read(cx).value());
+                    if next != this.draft.provider.model {
+                        if this.providers.last_field_undo != Some(ProviderField::Model) {
+                            this.push_undo();
+                            this.providers.last_field_undo = Some(ProviderField::Model);
+                        }
+                        this.draft.provider.model = next;
+                        this.providers.test_result = None;
+                    }
+                    cx.notify();
+                }
+                InputEvent::Blur
+                    if this.providers.last_field_undo == Some(ProviderField::Model) =>
+                {
+                    this.providers.last_field_undo = None;
+                }
+                _ => {}
+            },
+        ));
+
+        subscriptions.push(
+            cx.subscribe(
+                &key_name,
+                |this, entity, event: &InputEvent, cx| match event {
+                    InputEvent::Change => {
+                        if this.providers.syncing_inputs {
+                            return;
+                        }
+                        let next = optional_trimmed(&entity.read(cx).value());
+                        if next != this.draft.provider.key_name {
+                            if this.providers.last_field_undo != Some(ProviderField::KeyName) {
+                                this.push_undo();
+                                this.providers.last_field_undo = Some(ProviderField::KeyName);
+                            }
+                            this.draft.provider.key_name = next;
+                            this.providers.key_configured = None;
+                            this.providers.key_status_for = None;
+                            this.providers.key_message = None;
+                            this.providers.test_result = None;
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::Blur => {
+                        if this.providers.last_field_undo == Some(ProviderField::KeyName) {
+                            this.providers.last_field_undo = None;
+                        }
+                        if this.draft.provider.active.supports_key()
+                            && let Some(name) = this.draft.provider.effective_key_name()
+                            && validate_key_name(name).is_ok()
+                            && this.providers.key_status_for.as_deref() != Some(name)
+                        {
+                            this.check_key_status(cx);
+                        }
+                    }
+                    _ => {}
+                },
+            ),
+        );
+
+        subscriptions.push(cx.subscribe(&api_key, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+
+        Self {
+            endpoint,
+            model,
+            key_name,
+            api_key,
+            key_configured: None,
+            key_status_for: None,
+            checking_key: false,
+            key_busy: false,
+            key_message: None,
+            ollama_models: Vec::new(),
+            detecting_models: false,
+            models_error: None,
+            testing: false,
+            test_result: None,
+            syncing_inputs: false,
+            last_field_undo: None,
+            binary_paths: scan_binaries(),
+        }
+    }
+
+    fn binary_path(&self, name: &str) -> Option<&str> {
+        self.binary_paths
+            .iter()
+            .find(|(bin, _)| *bin == name)
+            .and_then(|(_, path)| path.as_deref())
+    }
+}
+
+impl Settings {
+    pub(crate) fn sync_provider_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.draft.provider.clone();
+        self.providers.syncing_inputs = true;
+        self.providers.last_field_undo = None;
+
+        let ep_val = cfg.endpoint.unwrap_or_default();
+        let ep_ph = cfg.active.default_endpoint().unwrap_or("https://...");
+        self.providers.endpoint.update(cx, |s, cx| {
+            s.set_placeholder(ep_ph, window, cx);
+            s.set_value(ep_val, window, cx);
+        });
+
+        let model_val = cfg.model.unwrap_or_default();
+        let model_ph = model_placeholder(cfg.active);
+        self.providers.model.update(cx, |s, cx| {
+            s.set_placeholder(model_ph, window, cx);
+            s.set_value(model_val, window, cx);
+        });
+
+        let key_val = cfg.key_name.unwrap_or_default();
+        let key_ph = cfg.active.default_key_name().unwrap_or("Key name");
+        self.providers.key_name.update(cx, |s, cx| {
+            s.set_placeholder(key_ph, window, cx);
+            s.set_value(key_val, window, cx);
+        });
+
+        self.providers.api_key.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+
+        self.providers.syncing_inputs = false;
+
+        if self.providers.key_status_for.as_deref() != self.draft.provider.effective_key_name() {
+            self.providers.key_configured = None;
+            self.providers.key_status_for = None;
+            self.providers.key_message = None;
+        }
+    }
+
+    fn select_provider(&mut self, kind: ProviderKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft.provider.active == kind {
+            return;
+        }
+        self.push_undo();
+        self.draft.provider = ProviderConfig {
+            active: kind,
+            endpoint: None,
+            model: None,
+            key_name: None,
+            env_fallback: false,
+        };
+        self.providers.test_result = None;
+        self.providers.ollama_models.clear();
+        self.providers.models_error = None;
+        self.providers.key_configured = None;
+        self.providers.key_status_for = None;
+        self.providers.key_message = None;
+        self.sync_provider_inputs(window, cx);
+        if kind.supports_key() {
+            self.check_key_status(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn check_key_status(&mut self, cx: &mut Context<Self>) {
+        if !self.draft.provider.active.supports_key() || self.providers.checking_key {
+            return;
+        }
+        let Some(name) = self.draft.provider.effective_key_name().map(str::to_owned) else {
+            return;
+        };
+        if validate_key_name(&name).is_err() {
+            self.providers.key_configured = None;
+            self.providers.key_status_for = None;
+            return;
+        }
+        self.providers.checking_key = true;
+        let query_name = name.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { preview::key_status(&query_name) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.providers.checking_key = false;
+                if s.draft.provider.effective_key_name() != Some(name.as_str()) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(configured) => {
+                        s.providers.key_configured = Some(configured);
+                        s.providers.key_status_for = Some(name);
+                    }
+                    Err(err) => {
+                        s.providers.key_configured = None;
+                        s.providers.key_status_for = None;
+                        s.providers.key_message = Some((false, err.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_provider_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.providers.key_busy {
+            return;
+        }
+        let Some(key_name) = self.draft.provider.effective_key_name().map(str::to_owned) else {
+            return;
+        };
+        if let Err(err) = validate_key_name(&key_name) {
+            self.providers.key_message = Some((false, err.into()));
+            cx.notify();
+            return;
+        }
+        let mut raw_bytes = self
+            .providers
+            .api_key
+            .read(cx)
+            .value()
+            .to_string()
+            .into_bytes();
+        let trimmed = String::from_utf8_lossy(&raw_bytes).trim().to_owned();
+        raw_bytes.fill(0);
+        std::hint::black_box(&raw_bytes);
+        if trimmed.is_empty() {
+            return;
+        }
+        self.providers.key_busy = true;
+        self.providers.key_message = None;
+        let store_name = key_name.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut secret = trimmed.into_bytes();
+                    let out = match std::str::from_utf8(&secret) {
+                        Ok(s) => preview::key_store(&store_name, s),
+                        Err(_) => Err(anyhow::anyhow!("API key must be valid UTF-8")),
+                    };
+                    secret.fill(0);
+                    std::hint::black_box(&secret);
+                    out
+                })
+                .await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                s.providers.key_busy = false;
+                match result {
+                    Ok((true, msg)) => {
+                        s.providers
+                            .api_key
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        if s.draft.provider.effective_key_name() == Some(key_name.as_str()) {
+                            s.providers.key_configured = Some(true);
+                            s.providers.key_status_for = Some(key_name);
+                        }
+                        s.providers.key_message = Some((
+                            true,
+                            if msg.is_empty() {
+                                "Saved to OS keyring".into()
+                            } else {
+                                msg
+                            },
+                        ));
+                    }
+                    Ok((false, msg)) => {
+                        s.providers.key_message = Some((
+                            false,
+                            if msg.is_empty() {
+                                "Couldn’t store key".into()
+                            } else {
+                                msg
+                            },
+                        ));
+                    }
+                    Err(err) => {
+                        s.providers.key_message = Some((false, err.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_provider_key(&mut self, cx: &mut Context<Self>) {
+        if self.providers.key_busy {
+            return;
+        }
+        let Some(key_name) = self.draft.provider.effective_key_name().map(str::to_owned) else {
+            return;
+        };
+        if let Err(err) = validate_key_name(&key_name) {
+            self.providers.key_message = Some((false, err.into()));
+            cx.notify();
+            return;
+        }
+        self.providers.key_busy = true;
+        self.providers.key_message = None;
+        let clear_name = key_name.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { preview::key_clear(&clear_name) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.providers.key_busy = false;
+                match result {
+                    Ok((true, msg)) => {
+                        if s.draft.provider.effective_key_name() == Some(key_name.as_str()) {
+                            s.providers.key_configured = Some(false);
+                            s.providers.key_status_for = Some(key_name);
+                        }
+                        s.providers.key_message = Some((
+                            true,
+                            if msg.is_empty() {
+                                "Removed from OS keyring".into()
+                            } else {
+                                msg
+                            },
+                        ));
+                    }
+                    Ok((false, msg)) => {
+                        s.providers.key_message = Some((
+                            false,
+                            if msg.is_empty() {
+                                "Couldn’t clear key".into()
+                            } else {
+                                msg
+                            },
+                        ));
+                    }
+                    Err(err) => {
+                        s.providers.key_message = Some((false, err.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn detect_ollama_models(&mut self, cx: &mut Context<Self>) {
+        if self.providers.detecting_models {
+            return;
+        }
+        let endpoint = self.draft.provider.effective_endpoint();
+        if let Some(ep) = endpoint.as_deref()
+            && let Err(err) = validate_endpoint_url(ep)
+        {
+            self.providers.models_error = Some(err.into());
+            cx.notify();
+            return;
+        }
+        self.providers.detecting_models = true;
+        self.providers.models_error = None;
+        let endpoint_check = endpoint.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { preview::ollama_models(endpoint.as_deref()) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.providers.detecting_models = false;
+                if s.draft.provider.active != ProviderKind::Ollama
+                    || s.draft.provider.effective_endpoint() != endpoint_check
+                {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(models) => {
+                        if models.is_empty() {
+                            s.providers.models_error =
+                                Some("No models found on this Ollama endpoint.".into());
+                        }
+                        s.providers.ollama_models = models;
+                    }
+                    Err(err) => {
+                        s.providers.ollama_models.clear();
+                        s.providers.models_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn test_provider_connection(&mut self, cx: &mut Context<Self>) {
+        if self.providers.testing {
+            return;
+        }
+        if let Err(err) = self.draft.provider.valid() {
+            self.providers.test_result = Some((false, err.into()));
+            cx.notify();
+            return;
+        }
+        if self.draft.provider.active.needs_endpoint()
+            && let Some(ep) = self.draft.provider.effective_endpoint()
+            && let Err(err) = validate_endpoint_url(&ep)
+        {
+            self.providers.test_result = Some((false, err.into()));
+            cx.notify();
+            return;
+        }
+        let snapshot = self.draft.provider.clone();
+        let snapshot_check = snapshot.clone();
+        self.providers.testing = true;
+        self.providers.test_result = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { preview::test_provider(&snapshot) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.providers.testing = false;
+                if s.draft.provider != snapshot_check {
+                    cx.notify();
+                    return;
+                }
+                s.providers.test_result = Some(match result {
+                    Ok((ok, msg)) => (
+                        ok,
+                        if msg.is_empty() {
+                            if ok {
+                                "Connection succeeded".into()
+                            } else {
+                                "Connection failed".into()
+                            }
+                        } else {
+                            msg
+                        },
+                    ),
+                    Err(err) => (false, err.to_string()),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn providers_page(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let cfg = &self.draft.provider;
+        let active = cfg.active;
+
+        let endpoint_error = cfg
+            .endpoint
+            .as_deref()
+            .and_then(|ep| validate_endpoint_url(ep).err());
+        let model_error = cfg
+            .model
+            .as_deref()
+            .and_then(|m| validate_provider_model(m).err());
+        let key_name_error = cfg
+            .key_name
+            .as_deref()
+            .and_then(|k| validate_key_name(k).err());
+        let effective_key_error = cfg
+            .effective_key_name()
+            .and_then(|k| validate_key_name(k).err());
+
+        // 1. Provider picker
+        let mut picker = h_flex().gap_2().flex_wrap();
+        for (idx, kind) in ProviderKind::ALL.into_iter().enumerate() {
+            let selected = active == kind;
+            picker = picker.child(
+                h_flex()
+                    .id(("provider-kind", idx))
+                    .gap_2()
+                    .h_9()
+                    .px_3()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .when(selected, |d| {
+                        d.bg(theme.accent)
+                            .border_color(theme.primary)
+                            .text_color(theme.foreground)
+                    })
+                    .when(!selected, |d| {
+                        d.bg(theme.group_box)
+                            .border_color(theme.border)
+                            .text_color(theme.muted_foreground)
+                            .hover(|d| {
+                                d.bg(theme.muted)
+                                    .border_color(theme.foreground.opacity(0.25))
+                                    .text_color(theme.foreground)
+                            })
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+                            .child(kind.label()),
+                    )
+                    .child(
+                        Tag::secondary()
+                            .outline()
+                            .small()
+                            .child(capability_tag(kind)),
+                    )
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        s.select_provider(kind, window, cx);
+                    })),
+            );
+        }
+
+        // 2. Connection card
+        let mut conn = surface_group(cx);
+        if let Some(bin) = active.binary_name() {
+            let found = self.providers.binary_path(bin);
+            let status_tag = if found.is_some() {
+                Tag::success().outline().small().child("Installed")
+            } else {
+                Tag::warning().outline().small().child("Missing")
+            };
+            let desc = if let Some(path) = found {
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .overflow_hidden()
+                    .truncate()
+                    .child(path.to_owned())
+            } else {
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Install {bin} and make sure it is on PATH."))
+            };
+            conn = conn.child(
+                h_flex()
+                    .justify_between()
+                    .min_h_12()
+                    .px_4()
+                    .py_2p5()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.foreground)
+                                    .child(format!("{bin} binary")),
+                            )
+                            .child(desc),
+                    )
+                    .child(status_tag),
+            );
+        } else {
+            conn = conn.child(row_item(
+                cx,
+                "Transport",
+                Some("Calls the configured HTTP endpoint directly."),
+                Tag::secondary().outline().small().child("HTTP"),
+            ));
+        }
+
+        if active.needs_endpoint() {
+            let default_ep = active.default_endpoint().unwrap_or("https://...");
+            conn = conn.child(divider(cx)).child(
+                v_flex()
+                    .px_4()
+                    .py_2p5()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child("Endpoint URL"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("Blank uses {default_ep}.")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(rems(19.))
+                                    .flex_none()
+                                    .child(Input::new(&self.providers.endpoint).cleanable(true)),
+                            ),
+                    )
+                    .when_some(endpoint_error, |d, err| {
+                        d.child(div().text_xs().text_color(theme.danger).child(err))
+                    }),
+            );
+        }
+
+        conn = conn.child(divider(cx));
+        if active == ProviderKind::Agy {
+            let active_model = self
+                .overlay_status
+                .as_ref()
+                .and_then(|s| s.model.as_deref());
+            let desc = if active_model.is_some() {
+                "Change models inside Dropy with Ctrl+M."
+            } else {
+                "AGY uses the in-overlay Ctrl+M model picker."
+            };
+            let right = match active_model {
+                Some(m) => div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(m.to_owned()),
+                None => div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Ctrl+M"),
+            };
+            conn = conn.child(row_item(cx, "Model", Some(desc), right));
+        } else {
+            let mut model_section = v_flex()
+                .px_4()
+                .py_2p5()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child("Model"),
+                                )
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                    if active == ProviderKind::Ollama {
+                                        "Model name pulled in Ollama."
+                                    } else {
+                                        "Optional override for the provider default."
+                                    },
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_none()
+                                .child(
+                                    div()
+                                        .w(rems(13.5))
+                                        .child(Input::new(&self.providers.model).cleanable(true)),
+                                )
+                                .when(active == ProviderKind::Ollama, |d| {
+                                    d.child(
+                                        Button::new("detect-ollama-models")
+                                            .outline()
+                                            .small()
+                                            .label(if self.providers.detecting_models {
+                                                "Detecting…"
+                                            } else {
+                                                "Detect models"
+                                            })
+                                            .disabled(
+                                                self.providers.detecting_models
+                                                    || endpoint_error.is_some(),
+                                            )
+                                            .on_click(cx.listener(|s, _, _, cx| {
+                                                s.detect_ollama_models(cx);
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+                .when_some(model_error, |d, err| {
+                    d.child(div().text_xs().text_color(theme.danger).child(err))
+                });
+
+            if active == ProviderKind::Ollama && !self.providers.ollama_models.is_empty() {
+                let current_model = cfg.model.as_deref().unwrap_or("");
+                let mut pills = h_flex().gap_1p5().flex_wrap().pt_1();
+                for (idx, name) in self.providers.ollama_models.iter().enumerate() {
+                    let chosen = current_model == name;
+                    let model_owned = name.clone();
+                    pills = pills.child(
+                        Button::new(("ollama-model", idx))
+                            .xsmall()
+                            .label(name.clone())
+                            .when(chosen, |b| b.primary())
+                            .when(!chosen, |b| b.outline())
+                            .on_click(cx.listener(move |s, _, window, cx| {
+                                if s.draft.provider.model.as_deref() == Some(model_owned.as_str()) {
+                                    return;
+                                }
+                                s.push_undo();
+                                s.draft.provider.model = Some(model_owned.clone());
+                                s.providers.syncing_inputs = true;
+                                s.providers.model.update(cx, |input, cx| {
+                                    input.set_value(model_owned.clone(), window, cx);
+                                });
+                                s.providers.syncing_inputs = false;
+                                s.providers.test_result = None;
+                                cx.notify();
+                            })),
+                    );
+                }
+                model_section = model_section.child(pills);
+            }
+            if active == ProviderKind::Ollama
+                && let Some(err) = &self.providers.models_error
+            {
+                model_section = model_section
+                    .child(div().text_xs().text_color(theme.warning).child(err.clone()));
+            }
+            conn = conn.child(model_section);
+        }
+
+        // 3. Credentials / API key + Env fallback
+        let has_creds = active.supports_key() || active.env_var_name().is_some();
+        let creds_section = has_creds.then(|| {
+            let mut card = surface_group(cx);
+            let mut added_row = false;
+
+            if active.supports_key() {
+                added_row = true;
+                let default_key = active.default_key_name().unwrap_or("key");
+                let has_secret_input = !self.providers.api_key.read(cx).value().trim().is_empty();
+                let key_status_tag = if self.providers.checking_key {
+                    Tag::secondary().outline().small().child("Checking…")
+                } else {
+                    match self.providers.key_configured {
+                        Some(true) => Tag::success().outline().small().child("Configured"),
+                        Some(false) => Tag::secondary().outline().small().child("Not set"),
+                        None => Tag::secondary().outline().small().child("Unknown"),
+                    }
+                };
+                let key_busy = self.providers.key_busy || self.providers.checking_key;
+                let can_save = has_secret_input && effective_key_error.is_none() && !key_busy;
+                let can_clear = effective_key_error.is_none()
+                    && !key_busy
+                    && self.providers.key_configured != Some(false);
+
+                card = card
+                    .child(
+                        v_flex()
+                            .px_4()
+                            .py_2p5()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.foreground)
+                                                    .child("Keyring entry"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!(
+                                                        "Entry identifier only (blank uses {default_key})."
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .flex_none()
+                                            .child(
+                                                div().w(rems(11.)).child(
+                                                    Input::new(&self.providers.key_name)
+                                                        .cleanable(true),
+                                                ),
+                                            )
+                                            .child(key_status_tag)
+                                            .child(
+                                                Button::new("refresh-key-status")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(Icon::new(IconName::RefreshCw).small())
+                                                    .accessibility_label("Check keyring status")
+                                                    .tooltip("Check status")
+                                                    .disabled(
+                                                        self.providers.checking_key
+                                                            || effective_key_error.is_some(),
+                                                    )
+                                                    .on_click(cx.listener(|s, _, _, cx| {
+                                                        s.check_key_status(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .when_some(key_name_error, |d, err| {
+                                d.child(div().text_xs().text_color(theme.danger).child(err))
+                            }),
+                    )
+                    .child(divider(cx))
+                    .child(
+                        v_flex()
+                            .px_4()
+                            .py_2p5()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_1().child(
+                                            Input::new(&self.providers.api_key)
+                                                .mask_toggle(),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("save-provider-key")
+                                            .outline()
+                                            .small()
+                                            .label(if self.providers.key_busy {
+                                                "Saving…"
+                                            } else {
+                                                "Save key"
+                                            })
+                                            .disabled(!can_save)
+                                            .on_click(cx.listener(|s, _, window, cx| {
+                                                s.save_provider_key(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("clear-provider-key")
+                                            .ghost()
+                                            .small()
+                                            .label("Clear key")
+                                            .disabled(!can_clear)
+                                            .on_click(cx.listener(|s, _, _, cx| {
+                                                s.clear_provider_key(cx);
+                                            })),
+                                    ),
+                            )
+                            .child(hint(
+                                cx,
+                                "Stored in your OS keyring via secret-tool. Never written to config.toml.",
+                            ))
+                            .when_some(self.providers.key_message.as_ref(), |d, (ok, msg)| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if *ok {
+                                            theme.success
+                                        } else {
+                                            theme.danger
+                                        })
+                                        .child(msg.clone()),
+                                )
+                            }),
+                    );
+            }
+
+            if let Some(env_var) = active.env_var_name() {
+                if added_row {
+                    card = card.child(divider(cx));
+                }
+                let desc = if active.supports_key() {
+                    format!("If no keyring entry is set, read {env_var} from the environment.")
+                } else {
+                    format!(
+                        "Allow reading {env_var} from the environment when invoking {}.",
+                        active.binary_name().unwrap_or(active.label())
+                    )
+                };
+                card = card.child(
+                    h_flex()
+                        .justify_between()
+                        .min_h_12()
+                        .px_4()
+                        .py_2p5()
+                        .gap_4()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child("Environment fallback"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(desc),
+                                ),
+                        )
+                        .child(
+                            Switch::new("provider-env-fallback")
+                                .accessibility_label("Environment fallback")
+                                .checked(cfg.env_fallback)
+                                .on_change(cx.listener(|s, v: &bool, _, cx| {
+                                    s.push_undo();
+                                    s.draft.provider.env_fallback = *v;
+                                    s.providers.test_result = None;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+
+            v_flex()
+                .gap_2()
+                .child(section_title(cx, if active.supports_key() { "API key" } else { "Authentication" }))
+                .child(card)
+        });
+
+        // 4. Test connection bar
+        let invalid_config = cfg.valid().is_err();
+        let test_card = surface_group(cx).child(
+            v_flex()
+                .px_4()
+                .py_2p5()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child("Test connection"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Checks the current draft settings without saving."),
+                                ),
+                        )
+                        .child(
+                            Button::new("test-provider")
+                                .outline()
+                                .small()
+                                .label(if self.providers.testing {
+                                    "Testing…"
+                                } else {
+                                    "Test connection"
+                                })
+                                .disabled(self.providers.testing || invalid_config)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.test_provider_connection(cx);
+                                })),
+                        ),
+                )
+                .when_some(self.providers.test_result.as_ref(), |d, (ok, msg)| {
+                    d.child(
+                        h_flex()
+                            .gap_2()
+                            .child(if *ok {
+                                Tag::success().outline().small().child("Connected")
+                            } else {
+                                Tag::danger().outline().small().child("Failed")
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(if *ok { theme.foreground } else { theme.danger })
+                                    .child(msg.clone()),
+                            ),
+                    )
+                }),
+        );
+
+        // 5. Capabilities honest summary strip
+        let vsep = || div().w(px(1.)).self_stretch().bg(theme.border);
+        let caps = surface_group(cx).child(
+            h_flex()
+                .child(capability_cell(cx, "Tools", active.supports_tools()))
+                .child(vsep())
+                .child(capability_cell(
+                    cx,
+                    "Approvals",
+                    active.supports_approvals(),
+                ))
+                .child(vsep())
+                .child(capability_cell(cx, "Images", active.supports_images()))
+                .child(vsep())
+                .child(capability_cell(cx, "Local", cfg.is_local())),
+        );
+
+        v_flex()
+            .gap_5()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section_title(cx, "Provider"))
+                    .child(picker),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section_title(cx, "Connection"))
+                    .child(conn),
+            )
+            .when_some(creds_section, |d, section| d.child(section))
+            .child(test_card)
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section_title(cx, "Capabilities"))
+                    .child(caps),
+            )
+    }
+}

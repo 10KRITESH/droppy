@@ -209,6 +209,7 @@ impl Settings {
         let theme = cx.theme();
         match self.page {
             Page::Appearance => self.appearance_page(a, cx),
+            Page::Providers => self.providers_page(cx),
             Page::General => v_flex()
                 .gap_5()
                 .child(self.profiles_section(cx))

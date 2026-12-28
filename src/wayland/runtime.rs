@@ -191,7 +191,10 @@ impl State {
             return;
         };
         self.app.flush_stream();
-        let b = self.layout.draw(canvas, face, &self.app.ui, now);
+        let mut b = self.layout.draw(canvas, face, &self.app.ui, now);
+        if !self.app.ui.provider_kind.supports_approvals() {
+            b.badge_visible = false;
+        }
         let copy_rect = self.layout.last_damage.union(self.buffer_damage[i]);
         self.buffer_damage[i] = self.layout.last_damage;
         crate::render::bgra_rect(
@@ -299,7 +302,10 @@ impl State {
             timeout,
             copied_due,
             background_due,
-            self.app.job.as_ref().and_then(crate::agy::Job::timeout),
+            self.app
+                .job
+                .as_ref()
+                .and_then(crate::backend::Session::timeout),
         ]
         .into_iter()
         .flatten()
@@ -341,6 +347,14 @@ impl State {
                 .ui
                 .quick_picker_idx
                 .min(self.app.ui.quick_prompts.len() - 1);
+        }
+        if cfg.provider != self.app.config.provider {
+            if self.app.ui.chat.waiting {
+                self.app.ui.notify("Provider change applies on next chat");
+            } else {
+                self.app.config.provider = cfg.provider;
+                self.app.reset_provider_session();
+            }
         }
         self.app.apply_permission_timeout();
         self.app.apply_ui_prefs();
