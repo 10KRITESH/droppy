@@ -724,7 +724,7 @@ impl State {
                 self.confirm_quit_until = None;
                 self.done = true;
             } else {
-                self.confirm_quit_until = Some(now + Duration::from_secs(4));
+                self.confirm_quit_until = Some(now + crate::ui::NOTICE_DURATION);
                 self.app.ui.notify("Task running — press again to quit");
                 self.app.dirty = true;
             }

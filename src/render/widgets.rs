@@ -1,11 +1,12 @@
 use super::{fill, fitted, label, line, mix, paint, rect, round, stroke};
 use crate::{
     font::Font,
-    ui::{Approval, Bounds, Hit, PICKER_DIVIDER_X, TOP, Ui},
+    ui::{Approval, Bounds, Hit, QUICK_VISIBLE, TOP, Ui},
 };
 use tiny_skia::{PathBuilder, Pixmap};
 
 pub struct HeaderCache {
+    text_budget: f32,
     id: String,
     family: String,
     effort: String,
@@ -21,26 +22,27 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
     let x = b.x;
     let left = x + 16.;
     let right = x + b.w - 16.;
+    let divider = x + b.picker_divider();
+    let family_end = divider - 11.;
+    let level_start = divider + 11.;
     let t = TOP + 87.;
     let dim = paint(s.ink, a * 0.62);
     let ink = paint(s.ink, a);
     let accent = paint(s.blue, a);
-    rect(p, left, TOP + 56., b.w - 32., 1., &paint(s.ink, a * 0.10));
     label(p, f, "Model", left + 9., t - 10., -12.5, &dim);
-    label(p, f, "Reasoning", x + 343., t - 10., -12.5, &dim);
+    let refresh = if ui.refreshing {
+        "Refreshing…"
+    } else {
+        "Refresh"
+    };
+    let refresh_x = right - text_width(f, refresh, 12.5);
+    let heading = fitted(f, "Reasoning", -12.5, refresh_x - level_start - 15.).0;
+    label(p, f, &heading, level_start + 7., t - 10., -12.5, &dim);
     label(
         p,
         f,
-        if ui.refreshing {
-            "Refreshing…"
-        } else {
-            "Refresh"
-        },
-        if ui.refreshing {
-            right - 76.
-        } else {
-            right - 52.
-        },
+        refresh,
+        refresh_x,
         t - 10.,
         12.5,
         if ui.refreshing {
@@ -70,7 +72,7 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
     let bottom = TOP + b.h - 15.;
     rect(
         p,
-        x + PICKER_DIVIDER_X,
+        divider,
         t + 3.,
         1.,
         (bottom - t - 6.).max(0.),
@@ -92,14 +94,14 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
         if selected || hot {
             fill(
                 p,
-                &round(left, y, 298., 34., 10.),
+                &round(left, y, family_end - left, 34., 10.),
                 &paint(
                     if selected { s.blue } else { s.ink },
                     a * if selected { 0.16 } else { 0.075 },
                 ),
             );
         }
-        let name = fitted(f, &g[0].family, 14.5, 238.).0;
+        let name = fitted(f, &g[0].family, 14.5, family_end - left - 38.).0;
         label(
             p,
             f,
@@ -113,9 +115,9 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
             line(
                 p,
                 &[
-                    (x + 294., y + 13.),
-                    (x + 298., y + 17.),
-                    (x + 294., y + 21.),
+                    (family_end - 20., y + 13.),
+                    (family_end - 16., y + 17.),
+                    (family_end - 20., y + 21.),
                 ],
                 1.5,
                 if selected { &accent } else { &dim },
@@ -127,7 +129,7 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
         let pos = m.first as f32 / (m.groups.len() - crate::models::VISIBLE) as f32;
         rect(
             p,
-            x + 318.,
+            divider - 7.,
             t + (212. - h) * pos,
             2.,
             h,
@@ -150,7 +152,7 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
         if hot || checked {
             fill(
                 p,
-                &round(x + 336., y, 168., 34., 10.),
+                &round(level_start, y, right - level_start, 34., 10.),
                 &paint(
                     if checked { s.blue } else { s.ink },
                     a * if checked { 0.14 } else { 0.08 },
@@ -165,7 +167,7 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
             } else {
                 &choice.effort
             },
-            x + 346.,
+            level_start + 10.,
             y + 22.,
             14.5,
             if checked { &accent } else { &ink },
@@ -185,9 +187,8 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
     }
 }
 
-pub const QUICK_VISIBLE: usize = 6;
 
-pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
+pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
     use crate::config::PromptAttach;
     if ui.quick_prompts.is_empty() || a <= 0. {
         return;
@@ -203,7 +204,6 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
     let dim = paint(s.ink, a * 0.60);
     let ink = paint(s.ink, a);
     let accent = paint(s.blue, a);
-    rect(p, left, TOP + 56., b.w - 32., 1., &paint(s.ink, a * 0.10));
     label(p, f, "Quick Prompts", left + 9., t - 10., -12.5, &dim);
 
     let len = ui.quick_prompts.len();
@@ -228,12 +228,17 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
         if y + 33. > rows_bottom {
             break;
         }
+        b.quick_rows[slot] = Some((i, y, row_w));
         let selected = i == idx;
-        if selected {
+        if selected || ui.hover == Hit::QuickPrompt(i) {
             fill(
                 p,
                 &round(left, y, row_w, 34., 10.),
-                &paint(s.blue, a * 0.16),
+                &if selected {
+                    paint(s.blue, a * 0.16)
+                } else {
+                    paint(s.ink, a * 0.075)
+                },
             );
         }
         let badge = match qp.attach {
@@ -330,7 +335,7 @@ pub fn header(
     p: &mut Pixmap,
     f: &mut Font,
     ui: &Ui,
-    b: Bounds,
+    b: &mut Bounds,
     a: f32,
     e: f32,
     cache: &mut Option<HeaderCache>,
@@ -338,10 +343,21 @@ pub fn header(
     let s = &ui.style;
     let cy = TOP + 30.;
     let right = b.x + b.w;
-    let target_w = s.panel_width.clamp(420., 580.);
+    b.model_end = Some(0.);
+    let target_w = s.panel_width.clamp(420., 580.).round();
     let w_start = 374. + (target_w - 374.) * 0.38;
     let w_span = ((target_w - 374.) * 0.48).max(1.);
     let t = a * ((e - 0.44) / 0.56).clamp(0., 1.) * ((b.w - w_start) / w_span).clamp(0., 1.);
+    if ui.chat.approval.is_some() && e < 0.44 {
+        let dot_a = a * ((0.44 - e) / 0.44).clamp(0., 1.);
+        let dx = right - 95.;
+        if let Some(halo) = PathBuilder::from_circle(dx, cy, 8.) {
+            fill(p, &halo, &paint(s.warning(), dot_a * 0.22));
+        }
+        if let Some(dot) = PathBuilder::from_circle(dx, cy, 4.) {
+            fill(p, &dot, &paint(s.warning(), dot_a));
+        }
+    }
     if t > 0. {
         let m = &ui.picker.active;
         let x = b.x + 56.;
@@ -369,6 +385,23 @@ pub fn header(
         if let Some((message, _)) = ui.notice {
             let (text, _) = fitted(f, message, 13., notice_w);
             label(p, f, &text, x, cy + 4., 13., &paint(s.blue, t));
+        } else if ui.chat.approval.is_some() {
+            let hint = if ui.hover == Hit::ApproveAlways || ui.approval_focus == Hit::ApproveAlways
+            {
+                if notice_w < 210. {
+                    "This session only"
+                } else {
+                    "Exact command · this session only"
+                }
+            } else if ui.approval_focus != Hit::None {
+                "Enter to confirm · Esc to edit"
+            } else if notice_w < 185. {
+                "Approval · Tab"
+            } else {
+                "Approval · Tab to choose"
+            };
+            let (text, _) = fitted(f, hint, 12.5, notice_w);
+            label(p, f, &text, x, cy + 4., 12.5, &paint(s.warning(), t));
         } else if ui.hover == Hit::Sandbox && ui.sandbox_available() {
             let (msg, color) = if ui.sandbox {
                 ("Sandbox on · click to disable", s.blue)
@@ -385,26 +418,44 @@ pub fn header(
             };
             let (text, _) = fitted(f, msg, 12.5, notice_w);
             label(p, f, &text, x, cy + 4., 12.5, &paint(color, t * 0.95));
+        } else if ui.hover == Hit::AutoApprove && supports_approvals && !ui.approval_available() {
+            let msg = if ui.chat.waiting {
+                "Unavailable while responding"
+            } else if ui.turn > 0 && !ui.auto_approve {
+                "Safe mode locked · Ctrl+N for new chat"
+            } else if matches!(ui.attachment, crate::ui::Attachment::Ready(_)) {
+                "Unavailable with screenshot attached"
+            } else {
+                "Safe mode unavailable"
+            };
+            let (text, _) = fitted(f, msg, 12.5, notice_w);
+            label(p, f, &text, x, cy + 4., 12.5, &paint(s.warning(), t * 0.95));
         } else if let Some(url) = &ui.hovered_url {
             let (text, _) = fitted(f, url, 12.5, notice_w);
             label(p, f, &text, x, cy + 4., 12.5, &paint(s.blue, t * 0.9));
         } else if ui.provider_kind == crate::config::ProviderKind::Agy {
+            // Reserve the chevron and the end of the hover background before fitting text.
+            let text_budget = (right_edge - x - 31.).max(0.);
             let hc = match cache.as_mut() {
-                Some(c) if c.id == m.id && c.family == m.family && c.effort == m.effort => c,
+                Some(c)
+                    if c.text_budget == text_budget
+                        && c.id == m.id
+                        && c.family == m.family
+                        && c.effort == m.effort =>
+                {
+                    c
+                }
                 _ => {
-                    let (name, name_w) = fitted(
-                        f,
-                        m.title(),
-                        -15.5,
-                        if m.effort.is_empty() { 178. } else { 136. },
-                    );
                     let effort_src = if m.effort.is_empty() {
                         String::new()
                     } else {
                         format!("  {}", m.effort)
                     };
-                    let (effort_label, effort_w) = fitted(f, &effort_src, 14., 62.);
+                    let (effort_label, effort_w) =
+                        fitted(f, &effort_src, 14., 62_f32.min(text_budget * 0.5));
+                    let (name, name_w) = fitted(f, m.title(), -15.5, text_budget - effort_w);
                     *cache = Some(HeaderCache {
+                        text_budget,
                         id: m.id.clone(),
                         family: m.family.clone(),
                         effort: m.effort.clone(),
@@ -417,6 +468,7 @@ pub fn header(
                 }
             };
             let (w, ew) = (hc.name_w, hc.effort_w);
+            b.model_end = Some((56. + w + ew + 31.).min(right_edge - b.x));
             if ui.hover == Hit::Model || ui.picker.open {
                 fill(
                     p,
@@ -452,11 +504,12 @@ pub fn header(
             let max_w = (right_edge - x).max(60.);
             let (provider_name, name_w) = fitted(f, ui.provider_kind.label(), -15.5, max_w);
             label(p, f, &provider_name, x, cy + 5., -15.5, &paint(s.ink, t));
+            let mut end = 56. + name_w;
             if let Some(model) = ui.provider_model.as_deref() {
                 let model_budget = (max_w - name_w).max(0.);
                 if model_budget > 28. {
                     let suffix = format!("  {model}");
-                    let (model_label, _) = fitted(f, &suffix, 13.5, model_budget);
+                    let (model_label, model_w) = fitted(f, &suffix, 13.5, model_budget);
                     label(
                         p,
                         f,
@@ -466,8 +519,10 @@ pub fn header(
                         13.5,
                         &paint(s.ink, t * 0.62),
                     );
+                    end += model_w;
                 }
             }
+            b.model_end = Some((end + 7.).min(right_edge - b.x));
         }
         if supports_approvals {
             let draw_chip = |p: &mut Pixmap,
@@ -818,6 +873,18 @@ pub fn capture_button(p: &mut Pixmap, ui: &Ui, b: Bounds, cy: f32, a: f32) {
     }
 }
 
+fn accent_button(accent: [u8; 3], hot: bool, hover_mix: f32) -> ([u8; 3], [u8; 3]) {
+    let [r, g, b] = accent.map(u32::from);
+    let bright = (299 * r + 587 * g + 114 * b) / 1000 >= 150;
+    let fg = if bright { [14, 16, 20] } else { [255; 3] };
+    let bg = if hot {
+        mix(accent, if bright { [0; 3] } else { [255; 3] }, hover_mix)
+    } else {
+        accent
+    };
+    (bg, fg)
+}
+
 const APPROVAL_ALLOW_W: f32 = 58.;
 const APPROVAL_ALWAYS_W: f32 = 96.;
 const APPROVAL_DENY_W: f32 = 54.;
@@ -844,7 +911,8 @@ fn approval_text_limit(bar_w: f32) -> f32 {
 }
 
 const COMPACT_APPROVAL_LINES: usize = 2;
-const EXPANDED_APPROVAL_LINES: usize = 6;
+// Leave the sixth row for page position and any upstream truncation warning.
+const EXPANDED_APPROVAL_LINES: usize = 5;
 
 fn truncation_marker(truncated_chars: Option<usize>) -> String {
     match truncated_chars {
@@ -885,7 +953,7 @@ fn fit_with_suffix(f: &mut Font, text: &str, size: f32, limit: f32, suffix: &str
     }
 }
 
-fn take_line(f: &mut Font, text: &str, size: f32, limit: f32) -> (String, String) {
+fn take_line<'a>(f: &mut Font, text: &'a str, size: f32, limit: f32) -> (&'a str, &'a str) {
     let scale = size.abs() / f.em;
     let strong = size < 0.;
     let mut used = 0.;
@@ -903,14 +971,12 @@ fn take_line(f: &mut Font, text: &str, size: f32, limit: f32) -> (String, String
         }
     }
     if fit_end >= text.len() {
-        return (text.to_string(), String::new());
+        return (text, "");
     }
     let split_at = last_space
         .filter(|&sp| sp > 0 && sp >= fit_end / 2)
         .unwrap_or(fit_end);
-    let line1 = text[..split_at].trim_end().to_string();
-    let rest = text[split_at..].trim_start().to_string();
-    (line1, rest)
+    text.split_at(split_at)
 }
 
 pub struct ApprovalLines {
@@ -931,16 +997,12 @@ pub fn layout_approval_text(
         format!("{} · {}", req.title, req.detail)
     };
     let mut lines = Vec::new();
-    let mut rest = full;
+    let mut rest = full.as_str();
     let mut overflowed = false;
     while !rest.is_empty() && lines.len() < max_lines {
-        let (line, next) = take_line(f, &rest, 12.5, limit);
-        lines.push(line);
-        if next.is_empty() {
-            rest.clear();
-            break;
-        }
-        rest = next;
+        let (line, next) = take_line(f, rest, 12.5, limit);
+        lines.push(line.trim_end().to_owned());
+        rest = next.trim_start();
     }
     if !rest.is_empty() {
         overflowed = true;
@@ -986,21 +1048,47 @@ pub fn layout_approval_text(
     }
 }
 
-pub fn approval_height(f: &mut Font, req: &Approval, bar_w: f32, expanded: bool) -> f32 {
-    if bar_w - 24. < 200. {
-        return 42.;
+// Cache by request identity and panel width. Never page through the compact
+// preview: its last line may have been shortened to fit the warning marker.
+pub struct ApprovalLayout {
+    id: u64,
+    width: f32,
+    compact: ApprovalLines,
+    review: Vec<String>,
+}
+
+impl ApprovalLayout {
+    pub fn matches(&self, req: &Approval, width: f32) -> bool {
+        self.id == req.id && self.width == width
     }
-    let limit = approval_text_limit(bar_w);
-    let max_lines = if expanded {
-        EXPANDED_APPROVAL_LINES
-    } else {
-        COMPACT_APPROVAL_LINES
-    };
-    let count = layout_approval_text(f, req, limit, max_lines).lines.len();
-    if count <= 1 {
-        42.
-    } else {
-        20. + count as f32 * 18.
+
+    pub fn new(f: &mut Font, req: &Approval, width: f32) -> Self {
+        let limit = approval_text_limit(width);
+        let compact = layout_approval_text(f, req, limit, COMPACT_APPROVAL_LINES);
+        let mut review = Vec::new();
+        if compact.marker.is_some() {
+            let full = if req.detail.is_empty() {
+                req.title.clone()
+            } else {
+                format!("{} · {}", req.title, req.detail)
+            };
+            let mut rest = full.as_str();
+            while !rest.is_empty() {
+                let (line, next) = take_line(f, rest, 12.5, limit);
+                review.push(line.trim_end().to_owned());
+                rest = next.trim_start();
+            }
+        }
+        Self { id: req.id, width, compact, review }
+    }
+
+    pub fn height(&self, expanded: bool) -> f32 {
+        let count = if expanded && !self.review.is_empty() {
+            self.review.len().min(EXPANDED_APPROVAL_LINES) + 1
+        } else {
+            self.compact.lines.len()
+        };
+        if count <= 1 { 42. } else { 20. + count as f32 * 18. }
     }
 }
 
@@ -1028,7 +1116,7 @@ fn draw_approval_line(
     }
 }
 
-pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
+pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32, layout: &ApprovalLayout) {
     let Some(req) = ui.chat.approval.as_ref() else {
         return;
     };
@@ -1049,13 +1137,19 @@ pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
         return;
     }
     let pill = round(x, bar_y, w, bar_h, 12.);
+    // Keep windows behind the overlay from showing through the decision itself.
     fill(p, &pill, &paint(mix(s.surface, s.ink, 0.085), a));
     stroke(p, &pill, &paint(s.warning(), a * 0.30), 1.);
     let allow_w = APPROVAL_ALLOW_W;
     let always_w = APPROVAL_ALWAYS_W;
     let deny_w = APPROVAL_DENY_W;
     let btn_h = 24.;
-    let btn_y = bar_y + (bar_h - btn_h) / 2.;
+    b.approval_id = Some(req.id);
+    b.approval_focus = ui.approval_focus;
+    b.approval_pages = layout.review.len().div_ceil(EXPANDED_APPROVAL_LINES);
+    let reviewing = ui.approval_expanded && b.approval_pages > 0;
+    let content_h = if reviewing { bar_h - 18. } else { bar_h };
+    let btn_y = bar_y + (content_h - btn_h) / 2.;
     let show_always = w >= 300.;
     let allow_x = x + w - 8. - allow_w;
     let always_x = allow_x - 6. - always_w;
@@ -1066,40 +1160,24 @@ pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
     };
     let text_x = x + 12.;
     let limit = (deny_x - 10. - text_x).max(40.);
-    let max_lines = if ui.approval_expanded {
-        EXPANDED_APPROVAL_LINES
-    } else {
-        COMPACT_APPROVAL_LINES
-    };
-    let lines = layout_approval_text(f, req, limit, max_lines);
-    let last_idx = lines.lines.len().saturating_sub(1);
-    if lines.lines.len() >= 2 && bar_h >= 46. {
-        for (i, text) in lines.lines.iter().enumerate() {
-            let line_marker = (i == last_idx).then_some(lines.marker.as_deref()).flatten();
-            draw_approval_line(
-                p,
-                f,
-                text,
-                line_marker,
-                (text_x, bar_y + 18. + i as f32 * 18.),
-                a,
-                s,
-            );
+    let (lines, marker) = if reviewing {
+        let page = ui.approval_page.min(b.approval_pages - 1);
+        let start = page * EXPANDED_APPROVAL_LINES;
+        let end = (start + EXPANDED_APPROVAL_LINES).min(layout.review.len());
+        let mut hint = format!("Page {}/{} · PgUp/PgDn", page + 1, b.approval_pages);
+        if let Some(count) = req.truncated_chars {
+            hint.push_str(&format!(" · [truncated {count} chars]"));
         }
-    } else if lines.lines.len() >= 2 {
-        let marker = lines.marker.as_deref().unwrap_or("… [truncated]");
-        let one = fit_with_suffix(f, &lines.lines[0], 12.5, limit, marker);
-        draw_approval_line(p, f, &one, Some(marker), (text_x, bar_y + 21.), a, s);
+        let (hint, _) = fitted(f, &hint, 11.5, w - 24.);
+        label(p, f, &hint, text_x, bar_y + bar_h - 7., 11.5, &paint(s.warning(), a));
+        (&layout.review[start..end], None)
     } else {
-        draw_approval_line(
-            p,
-            f,
-            &lines.lines[0],
-            lines.marker.as_deref(),
-            (text_x, bar_y + 21.),
-            a,
-            s,
-        );
+        (layout.compact.lines.as_slice(), layout.compact.marker.as_deref())
+    };
+    for (i, text) in lines.iter().enumerate() {
+        let line_marker = (i + 1 == lines.len()).then_some(marker).flatten();
+        let baseline = if bar_h < 46. { 21. } else { 18. + i as f32 * 18. };
+        draw_approval_line(p, f, text, line_marker, (text_x, bar_y + baseline), a, s);
     }
     b.approval_text_rect = Some((text_x - 4., bar_y + 2., limit + 8., bar_h - 4.));
     let deny_path = round(deny_x, btn_y, deny_w, btn_h, 8.);
@@ -1141,19 +1219,9 @@ pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
         );
         b.approve_always_rect = Some((always_x, btn_y, always_w, btn_h));
     }
+    let (allow_bg, allow_fg) = accent_button(s.blue, ui.hover == Hit::Approve, 0.14);
     let allow_path = round(allow_x, btn_y, allow_w, btn_h, 8.);
-    fill(
-        p,
-        &allow_path,
-        &paint(
-            mix(
-                [24, 134, 255],
-                [255; 3],
-                if ui.hover == Hit::Approve { 0.14 } else { 0. },
-            ),
-            a,
-        ),
-    );
+    fill(p, &allow_path, &paint(allow_bg, a));
     let (allow_label, allow_w_text) = fitted(f, "Allow", 12.5, allow_w - 10.);
     label(
         p,
@@ -1162,10 +1230,19 @@ pub fn approval(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
         allow_x + (allow_w - allow_w_text) / 2.,
         btn_y + 16.5,
         12.5,
-        &paint([255; 3], a),
+        &paint(allow_fg, a),
     );
     b.approve_rect = Some((allow_x, btn_y, allow_w, btn_h));
     b.deny_rect = Some((deny_x, btn_y, deny_w, btn_h));
+    let focus = match ui.approval_focus {
+        Hit::Approve => b.approve_rect,
+        Hit::ApproveAlways => b.approve_always_rect,
+        Hit::Deny => b.deny_rect,
+        _ => None,
+    };
+    if let Some((x, y, w, h)) = focus {
+        stroke(p, &round(x - 2., y - 2., w + 4., h + 4., 10.), &paint(s.ink, a), 1.5);
+    }
 }
 
 pub fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
@@ -1174,10 +1251,10 @@ pub fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
     let active = !ui.draft.text.trim().is_empty() || ui.chat.waiting || ui.retry();
     let hot = ui.hover == Hit::Send;
     let down = hot && ui.pressed == Hit::Send;
-    let shade = if active {
-        mix([24, 134, 255], [255; 3], if hot { 0.16 } else { 0. })
+    let (shade, fg_rgb) = if active {
+        accent_button(ui.style.blue, hot, 0.16)
     } else {
-        ui.style.ink
+        (ui.style.ink, ui.style.ink)
     };
     if let Some(circle) = PathBuilder::from_circle(x, y, if down { 14. } else { 16. }) {
         fill(
@@ -1186,10 +1263,7 @@ pub fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
             &paint(shade, a * if active { 1. } else { 0.12 }),
         );
     }
-    let ink = paint(
-        if active { [255; 3] } else { ui.style.ink },
-        a * if active { 1. } else { 0.55 },
-    );
+    let ink = paint(fg_rgb, a * if active { 1. } else { 0.55 });
     if ui.chat.waiting {
         fill(p, &round(x - 5., y - 5., 10., 10., 2.3), &ink);
     } else if ui.retry() {
@@ -1239,6 +1313,7 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
     use tiny_skia::PremultipliedColorU8;
 
     b.chip_rect = None;
+    b.chip_clear_rect = None;
     if !ui.attachment.visible() || a <= 0. {
         return;
     }
@@ -1398,12 +1473,138 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
         );
     }
     b.chip_rect = Some((chip_x, chip_y, chip_w, chip_h));
+    b.chip_clear_rect = Some((chip_x + chip_w - 24., chip_y, 24., chip_h));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn long_model_header_refits_when_width_or_badge_changes() {
+        use crate::ui::{HEIGHT, Style, WIDTH};
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut ui = Ui::new(Style::load(), std::time::Instant::now());
+        ui.picker.active.family = "Long model name ".repeat(6);
+        ui.picker.active.effort = "Medium".into();
+        ui.hover = Hit::Model;
+        let mut cache = None;
+        for (width, auto) in [(580., false), (420., false), (420., true), (580., true)] {
+            ui.style.panel_width = width;
+            ui.auto_approve = auto;
+            let mut b = Bounds::with_panel_width(1., 1., width);
+            b.auto_approve = auto;
+            header(&mut p, &mut f, &ui, &mut b, 1., 1., &mut cache);
+            let hc = cache.as_ref().unwrap();
+            let right = 56. + hc.name_w + hc.effort_w + 31.;
+            let lock = width - 130. - b.badge_width();
+            assert!(right <= lock - 10.);
+            assert_eq!(b.model_end, Some(right));
+            assert!(hc.name.ends_with('…'));
+        }
+    }
+    #[test]
+    fn short_model_header_sets_tight_model_end() {
+        use crate::ui::{HEIGHT, Style, WIDTH};
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut ui = Ui::new(Style::load(), std::time::Instant::now());
+        ui.picker.active.family = "Fast".into();
+        ui.picker.active.effort.clear();
+        let mut cache = None;
+        let mut b = Bounds::with_panel_width(1., 1., 520.);
+        header(&mut p, &mut f, &ui, &mut b, 1., 1., &mut cache);
+        let end = b.model_end.unwrap();
+        assert!(end > 56. && end < 160., "unexpected model_end: {end}");
+        assert_eq!(b.hit(b.x + end - 5., TOP + 30.), Hit::Model);
+        assert_ne!(b.hit(b.x + end + 20., TOP + 30.), Hit::Model);
+    }
+    #[test]
+    fn accent_button_uses_configured_blue_with_readable_contrast() {
+        use crate::ui::{HEIGHT, Style, WIDTH};
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let now = std::time::Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        style.blue = [210, 90, 40];
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "hi");
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let b = Bounds::with_panel_width(1., 1., 520.);
+        send(&mut p, &ui, b, 1.);
+        let px = p.pixel((b.x + b.w - 34.) as u32, (TOP + b.h - 22.) as u32).unwrap();
+        assert_eq!([px.red(), px.green(), px.blue()], [210, 90, 40]);
+
+        let (bright_bg, bright_fg) = accent_button([200, 230, 255], false, 0.14);
+        assert_eq!(bright_bg, [200, 230, 255]);
+        assert!(bright_fg[0] < 40);
+        let (dark_bg, dark_fg) = accent_button([30, 90, 200], false, 0.14);
+        assert_eq!(dark_bg, [30, 90, 200]);
+        assert_eq!(dark_fg, [255; 3]);
+
+        ui.set_approval_prompt("Run command".into(), "ls".into(), None);
+        let layout = ApprovalLayout::new(&mut f, ui.chat.approval.as_ref().unwrap(), 520.);
+        let mut ab = Bounds::with_panel_width(1., 1., 520.);
+        ab.approval_h = layout.height(false);
+        ab.h += ab.approval_h;
+        p.fill(tiny_skia::Color::TRANSPARENT);
+        approval(&mut p, &mut f, &ui, &mut ab, 1., &layout);
+        let (ax, ay, _, ah) = ab.approve_rect.unwrap();
+        let apx = p.pixel((ax + 3.) as u32, (ay + ah / 2.) as u32).unwrap();
+        assert_eq!([apx.red(), apx.green(), apx.blue()], [210, 90, 40]);
+    }
+    #[test]
+    fn collapsed_header_shows_approval_indicator_dot() {
+        use crate::ui::{HEIGHT, Style, WIDTH};
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut ui = Ui::new(Style::load(), std::time::Instant::now());
+        let mut cache = None;
+        let mut b = Bounds::with_panel_width(1., 0., 520.);
+        let mut p_idle = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        header(&mut p_idle, &mut f, &ui, &mut b, 1., 0., &mut cache);
+        ui.set_approval_prompt("Run command".into(), "ls".into(), None);
+        let mut p_pending = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        header(&mut p_pending, &mut f, &ui, &mut b, 1., 0., &mut cache);
+        let px = (b.x + b.w - 95.) as u32;
+        let py = (TOP + 30.) as u32;
+        assert_ne!(p_idle.pixel(px, py), p_pending.pixel(px, py));
+        assert_eq!(p_pending.pixel(px, py).unwrap().alpha(), 255);
+    }
+    #[test]
+    fn approval_always_hint_and_attachment_clear_rect() {
+        use crate::ui::{Attachment, HEIGHT, Style, WIDTH};
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut ui = Ui::new(Style::load(), std::time::Instant::now());
+        ui.set_approval_prompt("Run command".into(), "ls".into(), None);
+        let mut cache = None;
+        let mut b = Bounds::with_panel_width(1., 1., 520.);
+        let mut p_default = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        header(&mut p_default, &mut f, &ui, &mut b, 1., 1., &mut cache);
+        ui.hover = Hit::ApproveAlways;
+        let mut p_hint = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        header(&mut p_hint, &mut f, &ui, &mut b, 1., 1., &mut cache);
+        assert_ne!(p_default.data(), p_hint.data());
+
+        ui.chat.approval = None;
+        ui.hover = Hit::None;
+        ui.attachment = Attachment::Failed;
+        let mut cb = Bounds::with_panel_width(1., 1., 520.);
+        cb.chip_h = 42.;
+        cb.h += 42.;
+        let mut p_chip = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        attachment_chip(&mut p_chip, &mut f, &ui, &mut cb, 1.);
+        let (rx, ry, rw, rh) = cb.chip_rect.unwrap();
+        let (cx, cy, cw, ch) = cb.chip_clear_rect.unwrap();
+        assert!(cw < rw / 3.);
+        assert_ne!(cb.hit(rx + 12., ry + rh / 2.), Hit::ClearAttachment);
+        assert_eq!(cb.hit(cx + cw / 2., cy + ch / 2.), Hit::ClearAttachment);
+    }
     #[test]
     fn approval_text_keeps_truncation_marker_visible() {
         let data = crate::font::load().unwrap();
@@ -1419,7 +1620,7 @@ mod tests {
         let s = layout_approval_text(&mut f, &short, limit, COMPACT_APPROVAL_LINES);
         assert_eq!(s.lines.len(), 1);
         assert!(s.marker.is_none());
-        assert_eq!(approval_height(&mut f, &short, 520., false), 42.);
+        assert_eq!(ApprovalLayout::new(&mut f, &short, 520.).height(false), 42.);
 
         let long_marked = Approval {
             id: 2,
@@ -1437,8 +1638,8 @@ mod tests {
         );
         assert!(text_width(&mut f, &m.lines[0], 12.5) <= limit + 0.01);
         assert!(text_width(&mut f, &m.lines[1], 12.5) <= limit + 0.01);
-        assert_eq!(approval_height(&mut f, &long_marked, 520., false), 56.);
-        assert!(approval_height(&mut f, &long_marked, 520., true) > 56.);
+        assert_eq!(ApprovalLayout::new(&mut f, &long_marked, 520.).height(false), 56.);
+        assert!(ApprovalLayout::new(&mut f, &long_marked, 520.).height(true) > 56.);
 
         let long_unmarked = Approval {
             id: 3,

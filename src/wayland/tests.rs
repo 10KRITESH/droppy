@@ -469,6 +469,20 @@ fn approval_requires_visible_stable_badge_and_fresh_chat() {
     st.click(true);
     st.click(false);
     assert!(st.app.ui.auto_approve);
+    assert_eq!(
+        st.app.ui.notice.map(|(msg, _)| msg),
+        Some("Auto-approve on — restarts backend")
+    );
+    st.click(true);
+    st.click(false);
+    assert!(!st.app.ui.auto_approve);
+    assert_eq!(
+        st.app.ui.notice.map(|(msg, _)| msg),
+        Some("Safe mode on — restarts backend")
+    );
+    st.click(true);
+    st.click(false);
+    assert!(st.app.ui.auto_approve);
     st.app.ui.reset_chat(Style::load());
     assert!(!st.app.ui.auto_approve);
     st.app.ui.insert(now, "synthetic");
@@ -615,7 +629,7 @@ fn confirm_quit_active_requires_two_presses_when_waiting() {
     st.press(16);
     assert!(st.done);
 
-    // Waiting requires a second press within 4s (Ctrl+Q).
+    // Waiting requires a second press within NOTICE_DURATION (Ctrl+Q).
     st.done = false;
     st.app.ui.insert(now, "long task");
     st.app.ui.submitted(now);
@@ -634,7 +648,7 @@ fn confirm_quit_active_requires_two_presses_when_waiting() {
     st.confirm_quit_until = None;
     st.request_quit(now);
     assert!(!st.done);
-    st.request_quit(now + Duration::from_secs(5));
+    st.request_quit(now + crate::ui::NOTICE_DURATION);
     assert!(!st.done);
     st.bounds = Bounds::new(1., 1.);
     st.motion((st.bounds.x + st.bounds.w - 29.) as f64, (TOP + 30.) as f64);
@@ -943,4 +957,376 @@ fn arrows_browse_prompts_at_row_edges_and_restore_draft() {
     st.app.ui.reset_chat(Style::load());
     arrow(&mut st, 103);
     assert!(st.app.ui.draft.text.is_empty());
+}
+
+#[test]
+fn quick_prompt_click_inserts_without_autosend_and_ignores_approval() {
+    use crate::capture::CaptureRequest;
+    use crate::config::{PromptAttach, QuickPrompt};
+
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let data = font::load().unwrap();
+    let mut face = font::Font::new(&data).unwrap();
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut st = State::new(Ui::new(style, now));
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+    st.keyboard = Some(xkb::State::new(&map));
+
+    st.app.config.quick_prompts = vec![
+        QuickPrompt {
+            name: "Explain".into(),
+            prompt: "Explain this.".into(),
+            attach: PromptAttach::Full,
+        },
+        QuickPrompt {
+            name: "Inspect".into(),
+            prompt: "Inspect region.".into(),
+            attach: PromptAttach::Region,
+        },
+    ];
+    st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
+    st.press(25);
+    assert!(st.app.ui.quick_picker_open);
+    st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+    let (idx, top, row_w) = st.bounds.quick_rows[1].expect("second quick prompt row drawn");
+    assert_eq!(idx, 1);
+    let (x, y) = (st.bounds.x + 16. + row_w * 0.5, top + 17.);
+    st.motion(x as f64, y as f64);
+    st.click(true);
+    st.click(false);
+    assert!(!st.app.ui.quick_picker_open);
+    assert_eq!(st.app.ui.draft.text, "Inspect region.");
+    assert!(!st.app.ui.chat.waiting);
+    assert_eq!(st.app.ui.turn, 0);
+    assert!(matches!(st.pending_capture, Some(CaptureRequest::Region)));
+
+    // Reopen, draw, then simulate an approval arriving while the picker is open.
+    st.pending_capture = None;
+    st.app.ui.draft = Draft::default();
+    st.press(25);
+    assert!(st.app.ui.quick_picker_open);
+    st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+    let (idx0, top0, row_w0) = st.bounds.quick_rows[0].expect("first quick prompt row drawn");
+    assert_eq!(idx0, 0);
+    st.app.ui.chat.approval = Some(Approval {
+        id: 1,
+        title: "Run command".into(),
+        detail: "ls".into(),
+        truncated_chars: None,
+    });
+    let (x0, y0) = (st.bounds.x + 16. + row_w0 * 0.5, top0 + 17.);
+    st.motion(x0 as f64, y0 as f64);
+    st.click(true);
+    st.click(false);
+    assert!(st.app.ui.quick_picker_open);
+    assert!(st.app.ui.draft.text.is_empty());
+    assert!(st.pending_capture.is_none());
+    assert!(st.app.ui.chat.approval.is_some());
+}
+
+#[test]
+fn approval_keyboard_navigation_paging_and_ctrl_p_guard() {
+    use crate::agy::PermissionDecision;
+    use crate::config::{PromptAttach, QuickPrompt};
+
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let data = font::load().unwrap();
+    let mut face = font::Font::new(&data).unwrap();
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut st = State::new(Ui::new(style, now));
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+    st.keyboard = Some(xkb::State::new(&map));
+    st.app.config.quick_prompts = vec![QuickPrompt {
+        name: "Explain".into(),
+        prompt: "Explain this.".into(),
+        attach: PromptAttach::None,
+    }];
+
+    st.app.ui.insert(now, "run check");
+    st.app.ui.submitted(now);
+    st.app
+        .ui
+        .set_approval_prompt("Run command".into(), "df -h".into(), None);
+    st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+    assert!(st.bounds.approve_always_rect.is_some());
+
+    // Ctrl+P must not open Quick Prompts while an approval is pending.
+    st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
+    st.press(25);
+    assert!(!st.app.ui.quick_picker_open);
+    st.keyboard.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+
+    // Tab focuses Deny first, swallows plain typing, and cycles left-to-right.
+    st.press(15);
+    assert_eq!(st.app.ui.approval_focus, Hit::Deny);
+    st.press(30);
+    assert!(st.app.ui.draft.text.is_empty());
+    st.press(15);
+    assert_eq!(st.app.ui.approval_focus, Hit::ApproveAlways);
+    st.press(15);
+    assert_eq!(st.app.ui.approval_focus, Hit::Approve);
+    st.press(15);
+    assert_eq!(st.app.ui.approval_focus, Hit::Deny);
+
+    // Shift+Tab cycles backward; Left/Right move between buttons.
+    st.keyboard.as_mut().unwrap().update_mask(1, 0, 0, 0, 0, 0);
+    st.press(15);
+    assert_eq!(st.app.ui.approval_focus, Hit::Approve);
+    st.keyboard.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+    st.press(105);
+    assert_eq!(st.app.ui.approval_focus, Hit::ApproveAlways);
+    st.press(105);
+    assert_eq!(st.app.ui.approval_focus, Hit::Deny);
+    st.press(106);
+    assert_eq!(st.app.ui.approval_focus, Hit::ApproveAlways);
+
+    // Ctrl+Return must not confirm a focused approval button.
+    st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
+    st.press(28);
+    assert!(st.app.ui.chat.approval.is_some());
+    assert_eq!(st.last_permission_decision, None);
+    st.keyboard.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+
+    // Escape clears button focus without hiding the overlay or cancelling.
+    st.press(1);
+    assert_eq!(st.app.ui.approval_focus, Hit::None);
+    assert!(!st.app.ui.closing());
+    assert!(st.app.ui.chat.approval.is_some());
+
+    // When Always allow is hidden, Tab skips straight between Deny and Allow.
+    st.bounds.approve_always_rect = None;
+    st.press(15);
+    assert_eq!(st.app.ui.approval_focus, Hit::Deny);
+    st.press(15);
+    assert_eq!(st.app.ui.approval_focus, Hit::Approve);
+    st.press(1);
+
+    // Enter/Space on each focused button sends the exact permission decision.
+    for (tabs, confirm_key, expected) in [
+        (1, 28, PermissionDecision::Deny),
+        (2, 57, PermissionDecision::AlwaysAllow),
+        (3, 28, PermissionDecision::Allow),
+    ] {
+        st.last_permission_decision = None;
+        st.app
+            .ui
+            .set_approval_prompt("Run command".into(), "ls -la".into(), None);
+        st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+        for _ in 0..tabs {
+            st.press(15);
+        }
+        st.press(confirm_key);
+        assert_eq!(st.last_permission_decision, Some(expected));
+        assert!(st.app.ui.chat.approval.is_none());
+        assert_eq!(st.app.ui.approval_focus, Hit::None);
+    }
+
+    // Stale bounds.approval_id prevents confirming a newly arrived request.
+    st.last_permission_decision = None;
+    st.app
+        .ui
+        .set_approval_prompt("Run command".into(), "echo ok".into(), None);
+    st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+    let old_id = st.bounds.approval_id.unwrap();
+    st.press(15);
+    assert_eq!(st.app.ui.approval_focus, Hit::Deny);
+    st.app.ui.chat.approval = Some(Approval {
+        id: old_id + 1,
+        title: "Run command".into(),
+        detail: "echo new".into(),
+        truncated_chars: None,
+    });
+    st.press(28);
+    assert_eq!(st.last_permission_decision, None);
+    assert_eq!(st.app.ui.approval_focus, Hit::None);
+    assert_eq!(
+        st.app.ui.chat.approval.as_ref().map(|a| a.id),
+        Some(old_id + 1)
+    );
+
+    // PgDn/PgUp expand overflowed review text and clamp approval_page.
+    let long_detail = "segment_value_for_wrapping ".repeat(120);
+    st.app
+        .ui
+        .set_approval_prompt("Run command".into(), long_detail, Some(50));
+    st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+    let pages = st.bounds.approval_pages;
+    assert!(pages >= 2, "expected multi-page approval review, got {pages}");
+    assert!(!st.app.ui.approval_expanded);
+    st.press(109);
+    assert!(st.app.ui.approval_expanded);
+    assert_eq!(st.app.ui.approval_page, 0);
+    st.press(109);
+    assert_eq!(st.app.ui.approval_page, 1);
+    for _ in 0..pages + 2 {
+        st.press(109);
+    }
+    assert_eq!(st.app.ui.approval_page, pages - 1);
+    st.press(104);
+    assert_eq!(st.app.ui.approval_page, pages - 2);
+    for _ in 0..pages + 2 {
+        st.press(104);
+    }
+    assert_eq!(st.app.ui.approval_page, 0);
+}
+
+#[test]
+fn retry_after_error_keeps_newly_attached_screenshot() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let data = font::load().unwrap();
+    let mut face = font::Font::new(&data).unwrap();
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut st = State::new(Ui::new(style, now));
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+    st.keyboard = Some(xkb::State::new(&map));
+
+    st.app.ui.insert(now, "failed prompt");
+    st.app.ui.submitted(now);
+    st.app.ui.answered("boom".into(), true);
+    let turn_before = st.app.ui.turn;
+    assert!(st.app.ui.retry());
+
+    let shot = Attachment::Ready(crate::capture::Screenshot {
+        jpeg_b64: "synthetic".into(),
+        window_label: None,
+        thumb: vec![1; crate::capture::THUMB_W * crate::capture::THUMB_H * 4]
+            .into_boxed_slice(),
+        dims: (0, 0),
+        jpeg_bytes: 0,
+    });
+
+    // Enter on empty draft after error restores question without discarding attachment.
+    st.app.ui.attachment = shot;
+    st.press(28);
+    assert_eq!(st.app.ui.draft.text, "failed prompt");
+    assert!(matches!(st.app.ui.attachment, Attachment::Ready(_)));
+    assert!(!st.app.ui.chat.waiting);
+    assert_eq!(st.app.ui.turn, turn_before);
+
+    // Clicking Send on empty draft after error also restores question and keeps attachment.
+    st.app.ui.draft = Draft::default();
+    assert!(st.app.ui.retry());
+    st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+    let (x, y) = (st.bounds.x + st.bounds.w - 34., TOP + st.bounds.h - 34.);
+    st.motion(x as f64, y as f64);
+    st.click(true);
+    st.click(false);
+    assert_eq!(st.app.ui.draft.text, "failed prompt");
+    assert!(matches!(st.app.ui.attachment, Attachment::Ready(_)));
+    assert!(!st.app.ui.chat.waiting);
+    assert_eq!(st.app.ui.turn, turn_before);
+}
+
+#[test]
+fn sync_hover_updates_when_layout_moves_under_stationary_pointer() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.app.ui.set_expanded(now, true);
+    st.bounds = Bounds::new(1., 1.);
+    st.bounds.h = 200.;
+    st.pointer = (st.bounds.x + 120., TOP + 100.);
+    assert_eq!(st.app.ui.hover, Hit::None);
+
+    // Link appears directly beneath the stationary pointer after redraw.
+    st.app.dirty = false;
+    st.layout.link_targets.push(crate::render::LinkTarget {
+        x: st.bounds.x + 100.,
+        y: TOP + 90.,
+        w: 80.,
+        h: 24.,
+        url: std::sync::Arc::from("https://example.com"),
+    });
+    assert!(st.sync_hover());
+    assert_eq!(st.app.ui.hover, Hit::Link(0));
+    assert_eq!(
+        st.app.ui.hovered_url.as_deref(),
+        Some("https://example.com")
+    );
+    assert!(st.app.dirty);
+
+    // Second sync with unchanged layout is a no-op (does not re-dirty).
+    st.app.dirty = false;
+    assert!(!st.sync_hover());
+    assert!(!st.app.dirty);
+
+    // Link disappears beneath the pointer -> hover returns to the transcript and URL clears.
+    st.layout.link_targets.clear();
+    assert!(st.sync_hover());
+    assert_eq!(st.app.ui.hover, Hit::Transcript);
+    assert!(st.app.ui.hovered_url.is_none());
+    assert!(st.app.dirty);
+}
+
+#[test]
+fn copy_shortcut_text_includes_errors_on_ctrl_shift_c() {
+    let now = Instant::now();
+    let mut ui = Ui::new(Style::load(), now);
+    assert_eq!(input::copy_shortcut_text(&ui, false), None);
+    assert_eq!(input::copy_shortcut_text(&ui, true), None);
+
+    ui.insert(now, "hello");
+    ui.submitted(now);
+    ui.answered("boom details".into(), true);
+    assert_eq!(input::copy_shortcut_text(&ui, true), Some("boom details"));
+    assert_eq!(input::copy_shortcut_text(&ui, false), None);
+
+    ui.insert(now, "draft");
+    ui.draft.anchor = 0;
+    assert_eq!(input::copy_shortcut_text(&ui, false), Some("draft"));
+    assert_eq!(input::copy_shortcut_text(&ui, true), Some("boom details"));
+
+    ui.answered("ok reply".into(), false);
+    ui.draft.anchor = ui.draft.cursor;
+    assert_eq!(input::copy_shortcut_text(&ui, false), Some("ok reply"));
+    assert_eq!(input::copy_shortcut_text(&ui, true), Some("ok reply"));
+}
+
+#[test]
+fn quick_picker_scroll_and_keys_use_ui_snapshot() {
+    use crate::config::{PromptAttach, QuickPrompt};
+
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+    st.keyboard = Some(xkb::State::new(&map));
+
+    let qp = |name: &str| QuickPrompt {
+        name: name.into(),
+        prompt: format!("{name} prompt"),
+        attach: PromptAttach::None,
+    };
+    st.app.ui.quick_prompts = vec![qp("One"), qp("Two")];
+    st.app.config.quick_prompts = vec![qp("A"), qp("B"), qp("C"), qp("D")];
+    st.app.ui.quick_picker_open = true;
+    st.app.ui.quick_picker_idx = 1;
+
+    // Down arrow and scroll wrap against ui.quick_prompts.len() (2), not config (4).
+    st.press(108);
+    assert_eq!(st.app.ui.quick_picker_idx, 0);
+    st.scroll(-1);
+    assert_eq!(st.app.ui.quick_picker_idx, 1);
+    st.scroll(1);
+    assert_eq!(st.app.ui.quick_picker_idx, 0);
+
+    // Empty ui.quick_prompts closes picker cleanly even if config is non-empty.
+    st.app.ui.quick_prompts.clear();
+    st.scroll(1);
+    assert!(st.app.ui.quick_picker_open);
+    st.press(108);
+    assert!(!st.app.ui.quick_picker_open);
+    assert_eq!(st.app.ui.quick_picker_idx, 0);
 }

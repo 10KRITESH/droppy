@@ -7,8 +7,9 @@ pub const WIDTH: u32 = 608;
 pub const HEIGHT: u32 = 402;
 pub const TOP: f32 = 13.;
 pub const ROW: f32 = 23.;
-pub const PICKER_DIVIDER_X: f32 = 325.;
+pub const QUICK_VISIBLE: usize = 6;
 pub const MAX_ANSWER_CHARS: usize = 1024 * 1024 + 128;
+pub const NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub fn sanitize_into(dst: &mut String, message: &str, max_chars: usize) {
     dst.clear();
@@ -67,6 +68,7 @@ pub enum Hit {
     Link(usize),
     Transcript,
     Model,
+    QuickPrompt(usize),
     Family(usize),
     Level(usize),
     Refresh,
@@ -80,13 +82,19 @@ pub struct Bounds {
     pub field_h: f32,
     pub chip_h: f32,
     pub chip_rect: Option<(f32, f32, f32, f32)>,
+    pub chip_clear_rect: Option<(f32, f32, f32, f32)>,
+    pub model_end: Option<f32>,
     pub approval_h: f32,
+    pub approval_id: Option<u64>,
+    pub approval_focus: Hit,
+    pub approval_pages: usize,
     pub approval_text_rect: Option<(f32, f32, f32, f32)>,
     pub approve_rect: Option<(f32, f32, f32, f32)>,
     pub approve_always_rect: Option<(f32, f32, f32, f32)>,
     pub deny_rect: Option<(f32, f32, f32, f32)>,
     pub menu: bool,
     pub quick_menu: bool,
+    pub quick_rows: [Option<(usize, f32, f32)>; QUICK_VISIBLE],
     pub header_busy: bool,
     pub auto_approve: bool,
     pub badge_visible: bool,
@@ -100,7 +108,7 @@ impl Bounds {
         Self::with_panel_width(show, expand, 520.)
     }
     pub fn with_panel_width(show: f32, expand: f32, panel_width: f32) -> Self {
-        let target_w = panel_width.clamp(420., 580.);
+        let target_w = panel_width.clamp(420., 580.).round();
         let w = ((374. + (target_w - 374.) * expand) * (0.25 + 0.75 * show)).round();
         let h = ((60. + 56. * expand) * (0.38 + 0.62 * show)).round();
         Self {
@@ -110,13 +118,19 @@ impl Bounds {
             field_h: 44.,
             chip_h: 0.,
             chip_rect: None,
+            chip_clear_rect: None,
+            model_end: None,
             approval_h: 0.,
+            approval_id: None,
+            approval_focus: Hit::None,
+            approval_pages: 0,
             approval_text_rect: None,
             approve_rect: None,
             approve_always_rect: None,
             deny_rect: None,
             menu: false,
             quick_menu: false,
+            quick_rows: [None; QUICK_VISIBLE],
             header_busy: false,
             auto_approve: false,
             badge_visible: show == 1. && expand == 1.,
@@ -125,6 +139,9 @@ impl Bounds {
             level_count: 0,
             details: None,
         }
+    }
+    pub fn picker_divider(self) -> f32 {
+        (self.w * 0.625).round().min(self.w - 190.)
     }
     pub fn badge_width(self) -> f32 {
         if self.auto_approve { 112. } else { 96. }
@@ -135,10 +152,10 @@ impl Bounds {
             return Hit::None;
         }
         if (y - TOP - 30.).abs() <= 17. {
-            if (right - 29.).abs() <= 17. {
+            if (right - 30.).abs() <= 17. {
                 return Hit::Close;
             }
-            if (right - 67.).abs() <= 17. {
+            if (right - 65.).abs() <= 17. {
                 return Hit::Expand;
             }
             if self.badge_visible && (y - TOP - 30.).abs() <= 13. {
@@ -151,9 +168,16 @@ impl Bounds {
                 }
             }
         }
+        let model_end = self.model_end.unwrap_or_else(|| {
+            if self.badge_visible {
+                (self.w - 140. - self.badge_width()).min(288.)
+            } else {
+                288.
+            }
+        });
         if !self.header_busy
             && y <= TOP + 54.
-            && (x - self.x < 50. || (self.h > 95. && x - self.x < 288.))
+            && (x - self.x < 50. || (self.h > 95. && x - self.x < model_end))
         {
             return Hit::Model;
         }
@@ -169,7 +193,7 @@ impl Bounds {
                 let index = (row / 36.) as usize;
                 let row_y = TOP + 87. + 36. * index as f32;
                 if row_y + 33. <= TOP + self.h - 15. {
-                    if x - self.x < PICKER_DIVIDER_X {
+                    if x - self.x < self.picker_divider() {
                         if index < self.family_count {
                             return Hit::Family(index);
                         }
@@ -181,9 +205,15 @@ impl Bounds {
             return Hit::Transcript;
         }
         if self.quick_menu {
+            let left = self.x + 16.;
+            for (index, top, width) in self.quick_rows.into_iter().flatten() {
+                if (left..left + width).contains(&x) && (top..top + 34.).contains(&y) {
+                    return Hit::QuickPrompt(index);
+                }
+            }
             return Hit::Transcript;
         }
-        if let Some((cx, cy, cw, ch)) = self.chip_rect
+        if let Some((cx, cy, cw, ch)) = self.chip_clear_rect
             && x >= cx
             && x <= cx + cw
             && y >= cy
@@ -610,6 +640,7 @@ pub struct Chat {
     pub error: bool,
     pub had_tool: bool,
     pub uncertain: bool,
+    pub stopped: bool,
     pub scroll: isize,
     pub manual_scroll: bool,
     pub follow_tail: bool,
@@ -660,6 +691,8 @@ pub struct Ui {
     pub started: Option<Instant>,
     pub chat: Chat,
     pub approval_expanded: bool,
+    pub approval_page: usize,
+    pub approval_focus: Hit,
     approval_seq: u64,
     pub history: Vec<Chat>,
     prompts: std::collections::VecDeque<String>,
@@ -707,6 +740,8 @@ impl Ui {
             started: None,
             details: false,
             approval_expanded: false,
+            approval_page: 0,
+            approval_focus: Hit::None,
             approval_seq: 0,
             revision: 0,
             turn: 0,
@@ -719,7 +754,7 @@ impl Ui {
     }
     pub fn notify(&mut self, message: &'static str) {
         let now = Instant::now();
-        self.notice = Some((message, now + std::time::Duration::from_secs(3)));
+        self.notice = Some((message, now + NOTICE_DURATION));
         if !self.closing() {
             self.set_expanded(now, true);
         }
@@ -746,6 +781,14 @@ impl Ui {
     ) {
         self.approval_seq = self.approval_seq.wrapping_add(1);
         self.approval_expanded = false;
+        self.approval_page = 0;
+        self.approval_focus = Hit::None;
+        // A decision must never be hidden behind a picker or a collapsed draft.
+        // Expanding a hidden overlay does not map it or steal desktop focus.
+        self.picker.open = false;
+        self.quick_picker_open = false;
+        self.pressed = Hit::None;
+        self.set_expanded(Instant::now(), true);
         self.chat.approval = Some(Approval {
             id: self.approval_seq,
             title,
@@ -764,6 +807,8 @@ impl Ui {
         self.quick_picker_idx = 0;
         self.chat = Chat::default();
         self.approval_expanded = false;
+        self.approval_page = 0;
+        self.approval_focus = Hit::None;
         self.history.clear();
         self.prompts.clear();
         self.browsing = None;
@@ -787,6 +832,7 @@ impl Ui {
         self.show.go(now, 1., 340. * self.style.speed);
     }
     pub fn close(&mut self, now: Instant) {
+        self.approval_focus = Hit::None;
         self.attachment = Attachment::None;
         self.hovered_url = None;
         self.pressed = Hit::None;
@@ -879,6 +925,8 @@ impl Ui {
             ..Default::default()
         };
         self.approval_expanded = false;
+        self.approval_page = 0;
+        self.approval_focus = Hit::None;
         self.quick_picker_open = false;
         self.quick_picker_idx = 0;
         self.set_expanded(now, true);
@@ -890,8 +938,11 @@ impl Ui {
         self.started = None;
         self.chat.error = error;
         self.chat.uncertain = false;
+        self.chat.stopped = false;
         self.chat.approval = None;
         self.approval_expanded = false;
+        self.approval_page = 0;
+        self.approval_focus = Hit::None;
         if self.chat.manual_scroll {
             self.chat.follow_tail = false;
         } else if self.auto_scroll {
@@ -1000,6 +1051,8 @@ mod tests {
             Bounds::with_panel_width(1., 1., 520.).w,
             Bounds::new(1., 1.).w
         );
+        assert_eq!(Bounds::with_panel_width(1., 1., 499.6).w, 500.);
+        assert_eq!(Bounds::with_panel_width(1., 0.5, 499.6).w, Bounds::with_panel_width(1., 0.5, 500.).w);
 
         let now = Instant::now();
         let mut ui = Ui::new(solid, now);
@@ -1053,11 +1106,23 @@ mod tests {
     fn hit_test() {
         for e in [0., 1.] {
             let mut b = Bounds::new(1., e);
-            assert_eq!(b.hit(b.x + b.w - 29., TOP + 30.), Hit::Close);
-            assert_eq!(b.hit(b.x + b.w - 67., TOP + 30.), Hit::Expand);
+            assert_eq!(b.hit(b.x + b.w - 30., TOP + 30.), Hit::Close);
+            assert_eq!(b.hit(b.x + b.w - 65., TOP + 30.), Hit::Expand);
+            assert_eq!(b.hit(b.x + b.w - 13., TOP + 30.), Hit::Close);
+            assert_eq!(b.hit(b.x + b.w - 48., TOP + 30.), Hit::Expand);
+            assert_eq!(b.hit(b.x + b.w - 82., TOP + 30.), Hit::Expand);
             assert_eq!(b.hit(0., TOP + 20.), Hit::None);
             if e == 1. {
                 assert_eq!(b.hit(b.x + b.w - 150., TOP + 30.), Hit::AutoApprove);
+                b.model_end = Some(140.);
+                assert_eq!(b.hit(b.x + 25., TOP + 30.), Hit::Model);
+                assert_eq!(b.hit(b.x + 120., TOP + 30.), Hit::Model);
+                assert_ne!(b.hit(b.x + 180., TOP + 30.), Hit::Model);
+                b.model_end = None;
+                b.chip_rect = Some((b.x + 14., 80., 200., 26.));
+                b.chip_clear_rect = Some((b.x + 190., 80., 24., 26.));
+                assert_ne!(b.hit(b.x + 60., 93.), Hit::ClearAttachment);
+                assert_eq!(b.hit(b.x + 202., 93.), Hit::ClearAttachment);
                 assert_eq!(
                     b.hit(b.x + 32., TOP + b.h - 12. - b.field_h + 22.),
                     Hit::Capture

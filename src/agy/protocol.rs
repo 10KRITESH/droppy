@@ -61,7 +61,7 @@ struct PendingPermission {
 }
 const MAX_ALWAYS_ALLOW: usize = 256;
 const MAX_SCOPE_BYTES: usize = 16 * 1024;
-const MAX_DETAIL_CHARS: usize = 1024;
+const MAX_DETAIL_CHARS: usize = 4096;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(45);
 const TURN_TIMEOUT: Duration = Duration::from_secs(180);
 const MIN_PERMISSION_TIMEOUT: Duration = Duration::from_secs(2 * 60);
@@ -1601,7 +1601,7 @@ fn non_end_turn_stop_reasons_and_malformed_updates() {
 
 #[test]
 fn approval_detail_marks_truncation_separately() {
-    let long = format!("echo {} && rm -rf /", "x".repeat(1200));
+    let long = format!("echo {} && rm -rf /", "x".repeat(MAX_DETAIL_CHARS + 200));
     let (_, detail, truncated_chars) = describe_tool(&json!({
         "name": "run_command",
         "rawInput": {"CommandLine": long},

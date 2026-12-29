@@ -257,9 +257,9 @@ impl App {
             self.ui.sandbox = enabled;
             self.ui.pressed = Hit::None;
             self.ui.notify(if enabled {
-                "Sandbox on — next turn restarts"
+                "Sandbox on — restarts backend"
             } else {
-                "Sandbox off — next turn restarts"
+                "Sandbox off — restarts backend"
             });
             self.dirty = true;
         }
@@ -293,6 +293,9 @@ impl App {
     fn abandon_session(&mut self) {
         self.ui.auto_approve = false;
         self.ui.chat.approval = None;
+        self.ui.approval_expanded = false;
+        self.ui.approval_page = 0;
+        self.ui.approval_focus = crate::ui::Hit::None;
         self.had_auto_approve = false;
         self.had_always_allow = false;
         self.stop_job_async();
@@ -324,12 +327,25 @@ impl App {
     }
 
     pub fn cancel_turn(&mut self) {
+        // Include the newest delta even if Wayland has not painted it yet.
+        let partial = std::mem::take(&mut self.stream);
         self.abandon_session();
-        self.stream.clear();
-        self.ui.answered(
-            "Stopped locally. The next message starts a new session.".into(),
-            false,
-        );
+        if partial.trim().is_empty() {
+            if self.ui.chat.had_tool {
+                self.ui.answered_uncertain(
+                    "Stopped locally. Actions may have run. The next message starts a new session."
+                        .into(),
+                );
+            } else {
+                self.ui.answered(
+                    "Stopped locally. The next message starts a new session.".into(),
+                    false,
+                );
+            }
+        } else {
+            self.ui.answered_uncertain(partial);
+            self.ui.chat.stopped = true;
+        }
         self.activate_pending();
     }
 
@@ -344,7 +360,7 @@ impl App {
             return;
         }
         if self.ui.retry() {
-            self.ui.attachment = Attachment::None;
+            // A fresh attachment belongs to this draft, not the failed turn.
             self.ui.draft.insert(&self.ui.chat.question);
             self.ui.set_expanded(now, true);
             self.dirty = true;
@@ -445,24 +461,39 @@ impl App {
         match result {
             Ok(crate::agy::PermissionOutcome::Allowed) => {
                 self.ui.chat.approval = None;
+                self.ui.approval_expanded = false;
+                self.ui.approval_page = 0;
+                self.ui.approval_focus = crate::ui::Hit::None;
                 crate::log::line("approval: allowed");
             }
             Ok(crate::agy::PermissionOutcome::AlwaysAllowed) => {
                 self.ui.chat.approval = None;
+                self.ui.approval_expanded = false;
+                self.ui.approval_page = 0;
+                self.ui.approval_focus = crate::ui::Hit::None;
                 self.had_always_allow = true;
                 crate::log::line("approval: always allowed");
             }
             Ok(crate::agy::PermissionOutcome::AllowedOnceUnscoped) => {
                 self.ui.chat.approval = None;
+                self.ui.approval_expanded = false;
+                self.ui.approval_page = 0;
+                self.ui.approval_focus = crate::ui::Hit::None;
                 self.ui.notify("Allowed once (cannot scope)");
                 crate::log::line("approval: allowed once (not scopeable)");
             }
             Ok(crate::agy::PermissionOutcome::Denied) => {
                 self.ui.chat.approval = None;
+                self.ui.approval_expanded = false;
+                self.ui.approval_page = 0;
+                self.ui.approval_focus = crate::ui::Hit::None;
                 crate::log::line("approval: denied");
             }
             Ok(crate::agy::PermissionOutcome::Stale) => {
                 self.ui.chat.approval = None;
+                self.ui.approval_expanded = false;
+                self.ui.approval_page = 0;
+                self.ui.approval_focus = crate::ui::Hit::None;
                 self.ui.notify("Approval request expired");
                 crate::log::line("approval: stale request");
             }
@@ -593,18 +624,6 @@ impl App {
             self.dirty = true;
             return;
         }
-        let panel_w = self
-            .config
-            .appearance
-            .as_ref()
-            .map_or(self.ui.style.panel_width, |a| f32::from(a.panel_width))
-            .min(self.ui.style.panel_width);
-        if panel_w < 500. {
-            self.ui
-                .notify("Widen the panel to at least 500 px to choose a model");
-            self.dirty = true;
-            return;
-        }
         self.ui.set_expanded(Instant::now(), true);
         self.ui.picker.open = true;
         self.ui.picker.right = false;
@@ -693,6 +712,22 @@ mod tests {
         app.submit(Instant::now());
         assert!(app.conversation.is_none() && !app.ui.retry());
         assert_eq!(app.ui.turn, 1);
+    }
+    #[test]
+    fn stopping_keeps_painted_and_pending_deltas_without_resuming() {
+        let mut app = pending();
+        app.apply_events(vec![Event::Delta("First ".into())]);
+        app.flush_stream();
+        app.apply_events(vec![Event::Delta("second 🐧".into()), Event::Cancelled]);
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer, "First second 🐧");
+        assert!(app.ui.chat.stopped && app.ui.chat.uncertain);
+        assert!(!app.ui.chat.waiting && !app.ui.retry());
+        assert!(app.conversation.is_none() && app.stream.is_empty());
+        let now = Instant::now();
+        app.ui.insert(now, "next");
+        app.ui.submitted(now);
+        assert!(app.ui.history[0].stopped && !app.ui.chat.stopped);
     }
     #[test]
     fn permission_prompt_requires_decision_and_clears_when_answered() {
@@ -928,19 +963,13 @@ mod tests {
         assert_eq!(empty.ui.chat.answer, "boom");
     }
     #[test]
-    fn open_picker_refuses_narrow_panel() {
-        let now = Instant::now();
-        let mut app = App::new(Ui::new(Style::load(), now));
-        app.config.appearance = Some(crate::config::Appearance {
-            panel_width: 420,
-            ..Default::default()
-        });
+    fn open_picker_supports_minimum_panel_width() {
+        let mut app = App::new(Ui::new(Style::load(), Instant::now()));
+        app.ui.style.panel_width = 420.;
+        app.ui.picker.groups = crate::models::parse("helium-low Helium (Low)");
         app.open_picker();
-        assert!(!app.ui.picker.open);
-        assert_eq!(
-            app.ui.notice.map(|(msg, _)| msg),
-            Some("Widen the panel to at least 500 px to choose a model")
-        );
+        assert!(app.ui.picker.open && app.ui.expanded());
+        assert!(app.ui.notice.is_none());
     }
     #[test]
     fn sandbox_toggle_is_independent_and_resets_safely() {
@@ -954,8 +983,14 @@ mod tests {
         assert!(!app.ui.auto_approve);
         assert_eq!(
             app.ui.notice.map(|(msg, _)| msg),
-            Some("Sandbox off — next turn restarts")
+            Some("Sandbox off — restarts backend")
         );
+        app.set_sandbox(true);
+        assert_eq!(
+            app.ui.notice.map(|(msg, _)| msg),
+            Some("Sandbox on — restarts backend")
+        );
+        app.set_sandbox(false);
         app.reset_chat(Style::load());
         assert!(app.ui.sandbox);
 

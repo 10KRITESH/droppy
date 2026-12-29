@@ -1,5 +1,20 @@
 use super::*;
 
+pub(super) fn copy_shortcut_text(ui: &Ui, shift: bool) -> Option<&str> {
+    if shift {
+        (!ui.chat.answer.is_empty()).then_some(ui.chat.answer.as_str())
+    } else {
+        let sel = ui.draft.selected();
+        if !sel.is_empty() {
+            Some(sel)
+        } else if !ui.chat.answer.is_empty() && !ui.chat.error {
+            Some(ui.chat.answer.as_str())
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) fn hit_permission_decision(hit: Hit) -> Option<crate::agy::PermissionDecision> {
     match hit {
         Hit::Approve => Some(crate::agy::PermissionDecision::Allow),
@@ -9,17 +24,47 @@ pub(super) fn hit_permission_decision(hit: Hit) -> Option<crate::agy::Permission
     }
 }
 
+fn approval_button_rect(bounds: &Bounds, hit: Hit) -> Option<(f32, f32, f32, f32)> {
+    match hit {
+        Hit::Deny => bounds.deny_rect,
+        Hit::ApproveAlways => bounds.approve_always_rect,
+        Hit::Approve => bounds.approve_rect,
+        _ => None,
+    }
+}
+
+fn step_approval_focus(bounds: &Bounds, current: Hit, forward: bool) -> Option<Hit> {
+    let mut buttons = [Hit::None; 3];
+    let mut len = 0;
+    for candidate in [Hit::Deny, Hit::ApproveAlways, Hit::Approve] {
+        if approval_button_rect(bounds, candidate).is_some() {
+            buttons[len] = candidate;
+            len += 1;
+        }
+    }
+    if len == 0 {
+        return None;
+    }
+    let slice = &buttons[..len];
+    match slice.iter().position(|&hit| hit == current) {
+        Some(idx) if forward => Some(slice[(idx + 1) % len]),
+        Some(idx) => Some(slice[(idx + len - 1) % len]),
+        None if forward => Some(slice[0]),
+        None => Some(slice[len - 1]),
+    }
+}
+
 impl State {
     pub(super) fn scroll(&mut self, delta: isize) {
         if self.app.ui.picker.open {
             self.app.ui.picker.right =
-                self.pointer.0 >= self.bounds.x + crate::ui::PICKER_DIVIDER_X;
+                self.pointer.0 >= self.bounds.x + self.bounds.picker_divider();
             self.app.ui.picker.step(delta.signum());
             self.app.dirty = true;
             return;
         }
         if self.app.ui.quick_picker_open {
-            let len = self.app.config.quick_prompts.len();
+            let len = self.app.ui.quick_prompts.len();
             if len > 0 {
                 let cur = self.app.ui.quick_picker_idx.min(len - 1) as isize;
                 self.app.ui.quick_picker_idx =
@@ -52,6 +97,26 @@ impl State {
             c.scroll = next;
             self.app.dirty = true
         }
+    }
+    fn insert_quick_prompt(&mut self, index: usize, now: Instant) {
+        let ui = &mut self.app.ui;
+        if !ui.quick_picker_open || ui.chat.approval.is_some() {
+            return;
+        }
+        let Some(qp) = ui.quick_prompts.get(index) else { return };
+        ui.quick_picker_idx = index;
+        ui.quick_picker_open = false;
+        if !ui.draft.fits(&qp.prompt) {
+            ui.notify("Draft exceeds 8192-byte limit");
+            return;
+        }
+        ui.draft.insert(&qp.prompt);
+        match qp.attach {
+            crate::config::PromptAttach::None => {}
+            crate::config::PromptAttach::Full => self.pending_capture = Some(crate::capture::CaptureRequest::Full),
+            crate::config::PromptAttach::Region => self.pending_capture = Some(crate::capture::CaptureRequest::Region),
+        }
+        ui.set_expanded(now, true);
     }
     pub(super) fn press(&mut self, key: u32) {
         use xkb::keysyms as k;
@@ -91,6 +156,10 @@ impl State {
             return;
         }
         if ctrl && matches!(sym, k::KEY_m | k::KEY_M) {
+            if self.app.ui.chat.approval.is_some() {
+                self.app.ui.picker.open = false;
+                return;
+            }
             self.app.ui.quick_picker_open = false;
             self.app.ui.quick_picker_idx = 0;
             if self.app.ui.picker.open {
@@ -101,6 +170,11 @@ impl State {
             return;
         }
         if ctrl && matches!(sym, k::KEY_p | k::KEY_P) {
+            if self.app.ui.chat.approval.is_some() {
+                self.app.ui.quick_picker_open = false;
+                self.app.ui.quick_picker_idx = 0;
+                return;
+            }
             self.app.ui.picker.open = false;
             if self.app.config.quick_prompts.is_empty() {
                 self.app.ui.quick_picker_open = false;
@@ -118,14 +192,14 @@ impl State {
                     .app
                     .ui
                     .quick_picker_idx
-                    .min(self.app.config.quick_prompts.len() - 1);
+                    .min(self.app.ui.quick_prompts.len() - 1);
                 self.app.ui.set_expanded(now, true);
             }
             self.app.dirty = true;
             return;
         }
         if self.app.ui.quick_picker_open && !active(xkb::MOD_NAME_LOGO) {
-            let len = self.app.config.quick_prompts.len();
+            let len = self.app.ui.quick_prompts.len();
             if len == 0 {
                 self.app.ui.quick_picker_open = false;
                 self.app.ui.quick_picker_idx = 0;
@@ -140,25 +214,7 @@ impl State {
                 k::KEY_Down => {
                     self.app.ui.quick_picker_idx = if idx + 1 >= len { 0 } else { idx + 1 };
                 }
-                k::KEY_Return | k::KEY_KP_Enter => {
-                    let qp = self.app.config.quick_prompts[idx].clone();
-                    self.app.ui.quick_picker_open = false;
-                    self.app.ui.set_expanded(now, true);
-                    if !self.app.ui.draft.fits(&qp.prompt) {
-                        self.app.ui.notify("Draft exceeds 8192-byte limit");
-                        return;
-                    }
-                    self.app.ui.draft.insert(&qp.prompt);
-                    match qp.attach {
-                        crate::config::PromptAttach::None => {}
-                        crate::config::PromptAttach::Full => {
-                            self.pending_capture = Some(crate::capture::CaptureRequest::Full);
-                        }
-                        crate::config::PromptAttach::Region => {
-                            self.pending_capture = Some(crate::capture::CaptureRequest::Region);
-                        }
-                    }
-                }
+                k::KEY_Return | k::KEY_KP_Enter => self.insert_quick_prompt(idx, now),
                 _ => {}
             }
             return;
@@ -188,6 +244,91 @@ impl State {
             }
             return;
         }
+        let alt = active(xkb::MOD_NAME_ALT);
+        let logo = active(xkb::MOD_NAME_LOGO);
+        if self.app.ui.chat.approval.is_some() && !logo {
+            let approval_id = self.app.ui.chat.approval.as_ref().map(|r| r.id);
+            let bounds_fresh = approval_id.is_some() && self.bounds.approval_id == approval_id;
+            if !ctrl && !alt {
+                match sym {
+                    k::KEY_Tab | k::KEY_ISO_Left_Tab => {
+                        let forward = sym == k::KEY_Tab && !shift;
+                        if bounds_fresh
+                            && let Some(next) =
+                                step_approval_focus(&self.bounds, self.app.ui.approval_focus, forward)
+                        {
+                            self.app.ui.approval_focus = next;
+                            self.app.dirty = true;
+                        }
+                        return;
+                    }
+                    k::KEY_Page_Up | k::KEY_Page_Down
+                        if bounds_fresh && self.bounds.approval_pages > 0 =>
+                    {
+                        if !self.app.ui.approval_expanded {
+                            self.app.ui.approval_expanded = true;
+                            self.app.ui.approval_page = 0;
+                        } else if sym == k::KEY_Page_Down {
+                            self.app.ui.approval_page = self
+                                .app
+                                .ui
+                                .approval_page
+                                .saturating_add(1)
+                                .min(self.bounds.approval_pages - 1);
+                        } else {
+                            self.app.ui.approval_page = self
+                                .app
+                                .ui
+                                .approval_page
+                                .saturating_sub(1)
+                                .min(self.bounds.approval_pages - 1);
+                        }
+                        self.app.dirty = true;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if self.app.ui.approval_focus != Hit::None {
+                if !ctrl && !alt {
+                    match sym {
+                        k::KEY_Escape => {
+                            self.app.ui.approval_focus = Hit::None;
+                            self.app.dirty = true;
+                        }
+                        k::KEY_Left | k::KEY_Right => {
+                            if bounds_fresh
+                                && let Some(next) = step_approval_focus(
+                                    &self.bounds,
+                                    self.app.ui.approval_focus,
+                                    sym == k::KEY_Right,
+                                )
+                            {
+                                self.app.ui.approval_focus = next;
+                                self.app.dirty = true;
+                            }
+                        }
+                        k::KEY_Return | k::KEY_KP_Enter | k::KEY_space => {
+                            let focused = self.app.ui.approval_focus;
+                            self.app.ui.approval_focus = Hit::None;
+                            if bounds_fresh
+                                && approval_button_rect(&self.bounds, focused).is_some()
+                                && let Some(decision) = hit_permission_decision(focused)
+                            {
+                                #[cfg(test)]
+                                {
+                                    self.last_permission_decision = Some(decision);
+                                }
+                                self.app.respond_permission(decision);
+                            }
+                            self.app.dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+        }
         let d = &mut self.app.ui.draft;
         if sym == k::KEY_Escape
             || (active(xkb::MOD_NAME_LOGO) && matches!(sym, k::KEY_i | k::KEY_I))
@@ -205,28 +346,8 @@ impl State {
                     d.anchor = 0;
                     d.cursor = d.text.len();
                 }
-                k::KEY_c | k::KEY_C if shift => {
-                    if !self.app.ui.chat.answer.is_empty()
-                        && !self.app.ui.chat.error
-                        && let Err(msg) = CopyJob::start(
-                            &mut self.app.copy,
-                            &self.app.ui.chat.answer,
-                            Action::Copy,
-                        )
-                    {
-                        self.app.ui.notify(msg);
-                    }
-                }
                 k::KEY_c | k::KEY_C => {
-                    let sel = d.selected();
-                    let target = if !sel.is_empty() {
-                        Some(sel)
-                    } else if !self.app.ui.chat.answer.is_empty() && !self.app.ui.chat.error {
-                        Some(self.app.ui.chat.answer.as_str())
-                    } else {
-                        None
-                    };
-                    if let Some(text) = target
+                    if let Some(text) = copy_shortcut_text(&self.app.ui, shift)
                         && let Err(msg) = CopyJob::start(&mut self.app.copy, text, Action::Copy)
                     {
                         self.app.ui.notify(msg);
@@ -330,9 +451,7 @@ impl State {
             }
         }
         let hit = self.bounds.hit(x, y);
-        if hit == Hit::AutoApprove
-            && (!self.app.ui.approval_available() || self.app.ui.moving(Instant::now()))
-        {
+        if hit == Hit::AutoApprove && self.app.ui.moving(Instant::now()) {
             return Hit::None;
         }
         if hit == Hit::Sandbox
@@ -342,9 +461,8 @@ impl State {
         }
         hit
     }
-    pub(super) fn motion(&mut self, x: f64, y: f64) {
-        self.pointer = (x as f32, y as f32);
-        let hit = self.hit_at(x as f32, y as f32);
+    pub(super) fn sync_hover(&mut self) -> bool {
+        let hit = self.hit_at(self.pointer.0, self.pointer.1);
         let next_url = match hit {
             Hit::Link(idx) => self.layout.link_targets.get(idx).map(|t| t.url.clone()),
             _ => None,
@@ -358,6 +476,9 @@ impl State {
                     serial,
                     match hit {
                         Hit::Draft => cursor::Shape::Text,
+                        Hit::AutoApprove if !self.app.ui.approval_available() => {
+                            cursor::Shape::Default
+                        }
                         Hit::Model
                         | Hit::AutoApprove
                         | Hit::Sandbox
@@ -367,6 +488,7 @@ impl State {
                         | Hit::ApprovalDetail
                         | Hit::Capture
                         | Hit::ClearAttachment
+                        | Hit::QuickPrompt(_)
                         | Hit::Family(_)
                         | Hit::Level(_)
                         | Hit::Refresh
@@ -381,7 +503,14 @@ impl State {
                     },
                 );
             }
+            true
+        } else {
+            false
         }
+    }
+    pub(super) fn motion(&mut self, x: f64, y: f64) {
+        self.pointer = (x as f32, y as f32);
+        self.sync_hover();
         if self.app.ui.pressed == Hit::Draft {
             let at = self
                 .layout
@@ -445,8 +574,18 @@ impl State {
                         self.app.ui.quick_picker_open = false;
                         self.app.ui.set_expanded(now, !self.app.ui.expanded());
                     }
-                    Hit::AutoApprove if !self.app.ui.chat.waiting => {
-                        self.app.set_approval(!self.app.ui.auto_approve);
+                    Hit::AutoApprove
+                        if self.app.ui.approval_available() && !self.app.ui.moving(now) =>
+                    {
+                        let prev = self.app.ui.auto_approve;
+                        self.app.set_approval(!prev);
+                        if self.app.ui.auto_approve != prev {
+                            self.app.ui.notify(if self.app.ui.auto_approve {
+                                "Auto-approve on — restarts backend"
+                            } else {
+                                "Safe mode on — restarts backend"
+                            });
+                        }
                         crate::log::line(if self.app.ui.auto_approve {
                             "approval: automatic"
                         } else {
@@ -471,6 +610,7 @@ impl State {
                             {
                                 self.last_permission_decision = Some(decision);
                             }
+                            self.app.ui.approval_focus = Hit::None;
                             self.app.respond_permission(decision);
                         }
                     }
@@ -532,6 +672,7 @@ impl State {
                         }
                     }
                     Hit::Refresh if !self.app.ui.refreshing => self.app.discover(),
+                    Hit::QuickPrompt(index) => self.insert_quick_prompt(index, now),
                     Hit::Family(row) => {
                         let p = &mut self.app.ui.picker;
                         let index = p.first + row;

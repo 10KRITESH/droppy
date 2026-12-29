@@ -49,8 +49,7 @@ pub fn draw(
         blue: s.blue,
         contrast: s.contrast,
         material: s.material,
-        // Never let another window show through an approval decision or Solid material.
-        opacity: if b.approval_h > 0. || s.material == Some(Material::Solid) {
+        opacity: if s.material == Some(Material::Solid) {
             100
         } else {
             s.opacity
@@ -152,12 +151,12 @@ pub fn draw(
 mod tests {
     use super::*;
     #[test]
-    fn cached_shell_obeys_opacity_and_protects_approvals() {
+    fn cached_shell_keeps_configured_opacity_during_approvals() {
         let mut style = Style::load();
         let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
         let mut cache = None;
         let mut bounds = Bounds::new(1., 1.);
-        for (opacity, approval_h, expected) in [(100, 0., 255), (50, 0., 127), (50, 42., 255)] {
+        for (opacity, approval_h, expected) in [(100, 0., 255), (50, 0., 127), (50, 42., 127)] {
             style.opacity = opacity;
             bounds.approval_h = approval_h;
             draw(&mut canvas, bounds, &style, 1., 1., &mut cache);

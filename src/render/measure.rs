@@ -1,8 +1,32 @@
 use super::*;
+
+fn append_reply_footer(
+    f: &mut Font,
+    blocks: &mut Vec<Block>,
+    total: &mut f32,
+    chat: &Chat,
+    prose_w: f32,
+) {
+    Block::append_copy(blocks, total, &chat.answer);
+    // Keep local status outside the Markdown and clipboard, even if a
+    // cancelled reply ended inside an unfinished code fence.
+    if chat.stopped {
+        let message = if chat.had_tool {
+            "Stopped locally. Actions may have run. The next message starts a new session."
+        } else {
+            "Stopped locally. The next message starts a new session."
+        };
+        *total += 10.;
+        let status = build_plain_block_with_width(f, Kind::Details, message, *total, prose_w);
+        *total += status.height();
+        blocks.push(status);
+    }
+}
+
 impl Layout {
     pub(super) fn measure(&mut self, f: &mut Font, ui: &Ui, now: Instant) {
-        let panel_w = ui.style.panel_width.clamp(420., 580.);
-        let panel_w_key = panel_w.round() as u16;
+        let panel_w = ui.style.panel_width.clamp(420., 580.).round();
+        let panel_w_key = panel_w as u16;
         if self.revision == ui.revision && self.measured_panel_width == panel_w_key {
             return;
         }
@@ -77,7 +101,7 @@ impl Layout {
                         build_doc_blocks_with_width(f, &past.answer, total, prose_w, code_w);
                     total = next_top;
                     group.extend(ans_blocks);
-                    Block::append_copy(&mut group, &mut total, &past.answer);
+                    append_reply_footer(f, &mut group, &mut total, past, prose_w);
                     new_groups.push(group);
                 }
             }
@@ -107,31 +131,39 @@ impl Layout {
             self.history_seqs = new_seqs;
             self.history_blocks = new_groups;
             self.blocks.clear();
-            self.total = total;
             self.latest = if self.history_blocks.is_empty() {
                 0.
             } else {
                 total + 14.
             };
-            if !self.history_blocks.is_empty() {
-                self.total += 14.;
+            if !c.question.is_empty() {
+                self.blocks.push(build_plain_block_with_width(
+                    f,
+                    Kind::Question,
+                    &c.question,
+                    self.latest,
+                    question_w,
+                ));
             }
-            let q = build_plain_block_with_width(
-                f,
-                Kind::Question,
-                &c.question,
-                self.total,
-                question_w,
-            );
-            self.total += q.height();
-            self.blocks.push(q);
             self.history_revision = Some(ui.turn);
         }
 
-        self.blocks.truncate(1);
-        self.total = self.blocks[0].top + self.blocks[0].height();
-        if c.waiting && c.answer.is_empty() {
+        // Only a submitted question persists between streamed updates. A new
+        // draft has no transcript, and an error can exist without a question.
+        self.total = self.latest;
+        if let Some(question) = self.blocks.first().filter(|b| b.kind == Kind::Question) {
+            self.total += question.height();
+            self.blocks.truncate(1);
+        } else {
+            self.blocks.clear();
+        }
+        if !c.waiting && !c.error && c.answer.is_empty() {
+            return;
+        }
+        if !self.blocks.is_empty() {
             self.total += 14.;
+        }
+        if c.waiting && c.answer.is_empty() {
             let blk = build_plain_block_with_width(
                 f,
                 Kind::Waiting,
@@ -142,7 +174,6 @@ impl Layout {
             self.total += blk.height();
             self.blocks.push(blk);
         } else if c.error {
-            self.total += 14.;
             let mut err_blk = build_plain_block_with_width(
                 f,
                 Kind::Error,
@@ -161,14 +192,115 @@ impl Layout {
                 self.blocks.push(det);
             }
         } else {
-            self.total += 14.;
             let (ans_blocks, next_top) =
                 build_doc_blocks_with_width(f, &c.answer, self.total, prose_w, code_w);
             self.total = next_top;
             self.blocks.extend(ans_blocks);
         }
         if !c.waiting && !c.error {
-            Block::append_copy(&mut self.blocks, &mut self.total, &c.answer);
+            append_reply_footer(f, &mut self.blocks, &mut self.total, c, prose_w);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_reply_keeps_status_out_of_markdown_and_copy_in_history() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let now = Instant::now();
+        let mut layout = Layout::default();
+        let mut ui = Ui::new(Style::load(), now);
+        let partial = "Partial **reply**\n\n```sh\necho hel";
+        let verify = |blocks: &[Block], had_tool| {
+            let status = blocks.last().unwrap();
+            assert!(status.kind == Kind::Details);
+            let message = status.row_texts().collect::<Vec<_>>().join(" ");
+            assert!(message.starts_with("Stopped locally."));
+            assert_eq!(message.contains("Actions may have run."), had_tool);
+            let copy = &blocks[blocks.len() - 2];
+            assert!(copy.kind == Kind::CopyButton);
+            assert_eq!(copy.raw_text.as_deref(), Some(partial));
+        };
+        for had_tool in [false, true] {
+            ui.insert(now, "Show a command");
+            ui.submitted(now);
+            ui.answered(partial.into(), false);
+            ui.chat.had_tool = had_tool;
+            ui.chat.stopped = true;
+            layout.measure(&mut f, &ui, now);
+            verify(&layout.blocks, had_tool);
+        }
+        ui.insert(now, "Next");
+        ui.submitted(now);
+        layout.measure(&mut f, &ui, now);
+        verify(&layout.history_blocks[0], false);
+        verify(&layout.history_blocks[1], true);
+    }
+
+    #[test]
+    fn fresh_composer_reserves_no_transcript_and_handles_standalone_errors() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "Unsent");
+        for width in [420., 520., 580.] {
+            ui.style.panel_width = width;
+            let bounds = layout.draw(&mut p, &mut f, &ui, now);
+            assert_eq!(bounds.h, Bounds::with_panel_width(1., 1., width).h);
+            assert!(layout.blocks.is_empty());
+            assert_eq!(layout.total, 0.);
+            assert!(!layout.needs_measure(&ui));
+        }
+
+        ui.answered("timeout".into(), true);
+        let b = layout.draw(&mut p, &mut f, &ui, now);
+        assert!(b.details.is_some());
+        assert_eq!(layout.blocks.len(), 1);
+        assert!(layout.blocks[0].kind == Kind::Error);
+        assert_eq!(layout.blocks[0].top, 0.);
+        ui.toggle_details();
+        layout.draw(&mut p, &mut f, &ui, now);
+        assert_eq!(layout.blocks.len(), 2);
+        assert!(layout.blocks[1].kind == Kind::Details);
+    }
+
+    #[test]
+    fn measure_rounds_fractional_panel_width_consistently() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let now = Instant::now();
+        let scale = 15. / f.em;
+        let mut text = String::new();
+        let mut w = 0_f32;
+        while w < 380. || w.fract() < 0.05 || (w.fract() - 0.5).abs() < 0.05 {
+            text.push('a');
+            w += f.advance('a') * scale;
+        }
+        assert!(w < 450.);
+        let (int_w, frac_w) = if w.fract() < 0.49 {
+            let base = w.floor() + 64.;
+            (base, base + 0.49)
+        } else {
+            let base = w.ceil() + 64.;
+            (base, base - 0.49)
+        };
+        let mut measure_at = |width: f32| {
+            let mut layout = Layout::default();
+            let mut ui = Ui::new(Style::load(), now);
+            ui.style.panel_width = width;
+            ui.answered(text.clone(), false);
+            layout.measure(&mut f, &ui, now);
+            (layout.measured_panel_width, layout.blocks[0].rows.len(), layout.total)
+        };
+        assert_eq!(measure_at(frac_w), measure_at(int_w));
     }
 }

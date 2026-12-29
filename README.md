@@ -276,15 +276,15 @@ IPC commands forward to the running instance over a private `0o600` Unix socket 
 | Input | Effect |
 | --- | --- |
 | Super + I or outside click | Toggle or hide the UI. Submitted work keeps running. |
-| Enter / Shift + Enter | Send / insert a line break. After an error, Enter on an empty draft restores the question for review and discards any attachment. Press Enter again to send. |
+| Enter / Shift + Enter | Send / insert a line break. After an error, Enter on an empty draft restores the question for review and keeps any newly attached screenshot. Press Enter again to send. |
 | Ctrl + , | Open `droppy-settings`. |
-| Ctrl + C / Ctrl + Shift + C | Copy selection (or latest non-error answer) / copy latest non-error answer. Editing and copy shortcuts are disabled while the model picker is open. |
+| Ctrl + C / Ctrl + Shift + C | Copy selection (or latest non-error answer) / copy latest answer (including errors). Editing and copy shortcuts are disabled while the model picker is open. |
 | Ctrl + X / Ctrl + V | Cut / paste via `wl-copy` and `wl-paste`. |
 | Ctrl + Z / Ctrl + Shift + Z | Undo / redo in the draft input. |
 | Ctrl + Left/Right, Ctrl + Backspace/W/Delete | Word navigation and word deletion. |
 | Camera button / Ctrl + Shift + S / Ctrl + Shift + R / Ctrl + Shift + X | Camera (in expanded composer, uses `camera_mode`) / full capture / region capture / dismiss attached screenshot. |
 | Ctrl + M or click Pip or the model name | Open the model picker between turns. |
-| Ctrl + P | Open the saved quick prompts picker. |
+| Ctrl + P | Open saved quick prompts. Click a row or press Enter to insert without sending. |
 | ↑ / ↓ at the first / last draft row | Browse up to 50 submitted prompts in this chat. Down past the newest restores your draft. Ctrl + N clears history. |
 | Copy icon | Copy a completed reply including Markdown, or the full error beside Details. A checkmark confirms success. |
 | Up / Down / Left / Right / Tab | Move caret in draft, or navigate the model/quick-prompt picker when open (`Left`/`Right`/`Tab` switch family vs reasoning). |

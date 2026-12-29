@@ -60,7 +60,7 @@ impl State {
     }
 
     pub(super) fn can_repeat(&self, key: u32) -> bool {
-        if matches!(key, 1 | 28 | 96) {
+        if matches!(key, 1 | 28 | 96) || (key == 57 && self.app.ui.approval_focus != Hit::None) {
             return false;
         }
         let Some(raw_code) = key.checked_add(8) else {
@@ -237,6 +237,11 @@ impl State {
             region.destroy();
         }
         self.bounds = b;
+        self.app.dirty = false;
+        let hover_changed = !self.app.ui.closing()
+            && self.pointer.0 >= 0.
+            && self.pointer.1 >= 0.
+            && self.sync_hover();
         buffers[i]
             .1
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -249,7 +254,8 @@ impl State {
                 copy_rect.h as i32,
             );
         }
-        self.frame = self.app.ui.moving(now)
+        self.frame = hover_changed
+            || self.app.ui.moving(now)
             || self.layout.animating(now)
             || self.layout.needs_measure(&self.app.ui)
             || (self.app.ui.chat.waiting
@@ -271,7 +277,6 @@ impl State {
             g.commit();
             *focus = Some(g);
         }
-        self.app.dirty = false;
     }
 
     pub(super) fn poll_timeout(
@@ -351,6 +356,13 @@ impl State {
         cfg.auto_approve_default = self.app.config.auto_approve_default;
         cfg.screen_capture = self.app.config.screen_capture;
         self.app.reload_config_with_reason(Some(cfg), None);
+        if self.app.ui.quick_prompts != self.app.config.quick_prompts {
+            // A saved prompt can change its capture policy between press and release.
+            self.bounds.quick_rows.fill(None);
+            if matches!(self.app.ui.pressed, Hit::QuickPrompt(_)) {
+                self.app.ui.pressed = Hit::None;
+            }
+        }
         self.app.ui.quick_prompts = self.app.config.quick_prompts.clone();
         if self.app.ui.quick_prompts.is_empty() {
             self.app.ui.quick_picker_open = false;
@@ -426,6 +438,12 @@ impl State {
                     let (cfg, reason) = crate::config::Config::load_with_reason();
                     let config_ok = cfg.is_some();
                     self.app.reload_config_with_reason(cfg, reason);
+                    if self.app.ui.quick_prompts != self.app.config.quick_prompts {
+                        self.bounds.quick_rows.fill(None);
+                        if matches!(self.app.ui.pressed, Hit::QuickPrompt(_)) {
+                            self.app.ui.pressed = Hit::None;
+                        }
+                    }
                     self.app.ui.quick_prompts = self.app.config.quick_prompts.clone();
                     if self.app.ui.quick_prompts.is_empty() {
                         self.app.ui.quick_picker_open = false;

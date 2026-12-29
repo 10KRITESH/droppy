@@ -55,6 +55,7 @@ struct TranscriptKey {
     alpha_q: u8,
     waiting: bool,
     tool_label: bool,
+    awaiting_permission: bool,
     details: bool,
     hover_details: bool,
     hover_copy: Option<usize>,
@@ -148,6 +149,7 @@ pub fn draw_grouped(
         alpha_q: (a * 255.).round() as u8,
         waiting: ui.chat.waiting,
         tool_label: ui.tool && ui.show_tool_activity,
+        awaiting_permission: ui.chat.approval.is_some(),
         details: ui.details,
         hover_details: ui.hover == Hit::Details,
         hover_copy: match ui.hover {
@@ -159,7 +161,8 @@ pub fn draw_grouped(
             _ => None,
         },
         copied_block: CopiedKey(ui.copied_block.clone()),
-        waiting_tick: if ui.chat.waiting && ui.chat.answer.is_empty() {
+        waiting_tick: if ui.chat.waiting && ui.chat.answer.is_empty() && ui.chat.approval.is_none()
+        {
             (ctx.seconds, (ctx.phase * 120.).round() as i32)
         } else {
             (0, 0)
@@ -328,6 +331,30 @@ pub fn draw_grouped(
             continue;
         }
 
+        // The clipped shell and text must agree on whether a question is
+        // visible, including partial scroll steps and blank multiline rows.
+        let start = ((top - y) / 21.).floor().max(0.) as usize;
+        let visible_rows = ((view / 21.).ceil() as usize).saturating_add(2);
+        let mut rows = block
+            .rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_rows)
+            .filter_map(|(i, row)| {
+                let base = y + 16. + if question { 6. } else { 0. } + i as f32 * 21.;
+                if base < top + 12.
+                    || base > top + view - 3.
+                    || (question && row.iter().all(|piece| piece.text.trim().is_empty()))
+                {
+                    return None;
+                }
+                Some((i, row, base))
+            })
+            .peekable();
+        if question && rows.peek().is_none() {
+            continue;
+        }
         let x = if question {
             right - 13. - block.width
         } else {
@@ -355,14 +382,8 @@ pub fn draw_grouped(
             Kind::Answer | Kind::CodeBlock | Kind::CopyButton => s.ink,
         };
         let ink = paint(tone, a * if block.kind == Kind::Answer { 0.90 } else { 1. });
-        let start = ((top - y) / 21.).floor().max(0.) as usize;
-        let visible_rows = ((view / 21.).ceil() as usize).saturating_add(2);
         let mut sec_buf = [0u8; 21];
-        for (i, row) in block.rows.iter().enumerate().skip(start).take(visible_rows) {
-            let base = y + 16. + if question { 6. } else { 0. } + i as f32 * 21.;
-            if base < top + 12. || base > top + view - 3. {
-                continue;
-            }
+        for (i, row, base) in rows {
             for piece in row {
                 let px = x + piece.x;
                 match piece.style {
@@ -424,7 +445,7 @@ pub fn draw_grouped(
                     }
                 }
             }
-            if block.kind == Kind::Waiting {
+            if block.kind == Kind::Waiting && ui.chat.approval.is_none() {
                 label(
                     p,
                     f,
@@ -500,4 +521,59 @@ pub fn draw_grouped(
         link_targets: ctx.link_targets.clone(),
         pixels,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::build_plain_block_with_width;
+    use crate::ui::Style;
+    use std::time::Instant;
+
+    #[test]
+    fn question_background_requires_a_visible_text_row() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let ui = Ui::new(Style::load(), Instant::now());
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut bounds = Bounds::new(1., 1.);
+        bounds.h = bounds.field_h + 88. + 63.;
+        let mut has_bubble = |question, y, scroll| {
+            canvas.fill(tiny_skia::Color::TRANSPARENT);
+            let block = build_plain_block_with_width(&mut f, Kind::Question, question, y, 240.);
+            draw_grouped(
+                &mut canvas,
+                &mut f,
+                &ui,
+                &mut bounds,
+                1.,
+                DrawContext {
+                    history_groups: &[],
+                    blocks: &[block],
+                    total: 250.,
+                    latest: 0.,
+                    revision: 1,
+                    scroll,
+                    seconds: 0,
+                    phase: 0.,
+                    cache: &mut None,
+                    copy_targets: &mut Vec::new(),
+                    link_targets: &mut Vec::new(),
+                },
+            );
+            // Exclude the scrollbar, which is drawn beyond the right edge of the bubble.
+            let edge = (bounds.x + bounds.w - 20.) as usize;
+            canvas
+                .pixels()
+                .as_chunks::<{ WIDTH as usize }>()
+                .0
+                .iter()
+                .any(|row| row[..edge].iter().any(|px| px.alpha() > 0))
+        };
+        assert!(has_bubble("Test", 0., 0));
+        assert!(!has_bubble("Test", 0., 1)); // Only 12px remain at the top.
+        assert!(!has_bubble("Test", 44., 0)); // Only 19px visible at the bottom.
+        assert!(has_bubble("Test\nSecond row", 0., 1));
+        assert!(!has_bubble("Test\n\n\n\nLast", 0., 1));
+    }
 }

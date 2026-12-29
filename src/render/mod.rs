@@ -405,6 +405,7 @@ pub struct Layout {
     pip: Pixmap,
     orb_cache: Option<orb::OrbCache>,
     header_cache: Option<widgets::HeaderCache>,
+    approval_layout: Option<widgets::ApprovalLayout>,
     transcript_cache: Option<TranscriptCache>,
     last_stream_format: Option<Instant>,
     history_seqs: Vec<u64>,
@@ -416,6 +417,7 @@ pub struct Layout {
     total: f32,
     latest: f32,
     stops_text: String,
+    stops_width: f32,
     stops_base: Vec<(usize, f32, f32)>,
     stops_rows: usize,
     stops: Vec<(usize, f32, f32)>,
@@ -439,6 +441,7 @@ impl Default for Layout {
                 .expect("valid embedded droppy icon"),
             orb_cache: None,
             header_cache: None,
+            approval_layout: None,
             transcript_cache: None,
             last_stream_format: None,
             history_seqs: Vec::new(),
@@ -450,6 +453,7 @@ impl Default for Layout {
             total: 0.,
             latest: 0.,
             stops_text: String::new(),
+            stops_width: 0.,
             stops_base: Vec::new(),
             stops_rows: 1,
             stops: Vec::new(),
@@ -526,12 +530,15 @@ impl Layout {
             .started
             .map_or(0, |start| now.saturating_duration_since(start).as_secs());
         self.measure(f, ui, now);
+        let panel_w = ui.style.panel_width.clamp(420., 580.).round();
         if ui.chat.waiting
             && ui.chat.answer.is_empty()
             && let Some(blk) = self.blocks.last_mut()
             && blk.kind == Kind::Waiting
         {
-            let want = if ui.tool && ui.show_tool_activity {
+            let want = if ui.chat.approval.is_some() {
+                "Waiting for approval"
+            } else if ui.tool && ui.show_tool_activity {
                 "Using tools"
             } else {
                 "Thinking"
@@ -542,24 +549,34 @@ impl Layout {
                 .and_then(|r| r.first())
                 .map(|p| p.text.as_str());
             if current != Some(want) {
-                let (prose_w, _, _) = blocks::wrap_widths(ui.style.panel_width);
+                let (prose_w, _, _) = blocks::wrap_widths(panel_w);
                 *blk = build_plain_block_with_width(f, Kind::Waiting, want, blk.top, prose_w);
             }
         }
-        let rows = self.prepare(f, &ui.draft);
-        let quick_open = !ui.picker.open && ui.quick_picker_open && !ui.quick_prompts.is_empty();
+        let rows = self.prepare(f, &ui.draft, panel_w);
+        let quick_open = !ui.picker.open
+            && ui.quick_picker_open
+            && !ui.quick_prompts.is_empty()
+            && ui.chat.approval.is_none();
         let chip_h = if !ui.picker.open && !quick_open && ui.attachment.visible() {
             42.
         } else {
             0.
         };
-        let panel_w = ui.style.panel_width.clamp(420., 580.);
-        let approval_h = if !ui.picker.open
-            && !quick_open
-            && let Some(req) = ui.chat.approval.as_ref()
-        {
-            widgets::approval_height(f, req, panel_w, ui.approval_expanded)
+        let approval_h = if let Some(req) = &ui.chat.approval {
+            if self
+                .approval_layout
+                .as_ref()
+                .is_none_or(|layout| !layout.matches(req, panel_w))
+            {
+                self.approval_layout = Some(widgets::ApprovalLayout::new(f, req, panel_w));
+            }
+            self.approval_layout
+                .as_ref()
+                .unwrap()
+                .height(ui.approval_expanded)
         } else {
+            self.approval_layout = None;
             0.
         };
         let capacity = (216. - chip_h - approval_h - (rows - 1) as f32 * ROW).max(40.);
@@ -573,7 +590,7 @@ impl Layout {
                 .clamp(1, crate::models::VISIBLE);
             36. * count as f32 - 11.
         } else if quick_open {
-            let count = ui.quick_prompts.len().clamp(1, widgets::QUICK_VISIBLE);
+            let count = ui.quick_prompts.len().clamp(1, QUICK_VISIBLE);
             (36. * count as f32 + 6.).min(232.)
         } else if view > 0. {
             view + 16.
@@ -594,7 +611,7 @@ impl Layout {
         b.h += ((transcript_extra + min_extra).min(232.) * show * e).round();
         b.menu = ui.picker.open;
         b.quick_menu = quick_open;
-        b.header_busy = ui.notice.is_some();
+        b.header_busy = ui.notice.is_some() || ui.chat.approval.is_some() || ui.chat.waiting;
         b.auto_approve = ui.auto_approve;
         b.badge_visible &= ui.provider_kind.supports_approvals();
         b.refreshing = ui.refreshing;
@@ -670,16 +687,16 @@ impl Layout {
                 None,
             );
         }
-        widgets::header(p, f, ui, b, a, e, &mut self.header_cache);
+        widgets::header(p, f, ui, &mut b, a, e, &mut self.header_cache);
         if ui.picker.open {
-            if e > 0.85 && b.w >= 500. && b.h >= 127. {
+            if e > 0.85 && b.w >= 380. && b.h >= 127. {
                 widgets::menu(p, f, ui, b, a * ((e - 0.85) / 0.15).min(1.));
             }
             return b;
         }
         if quick_open {
             if e > 0.85 && b.w >= 380. && b.h >= 127. {
-                widgets::quick_picker(p, f, ui, b, a * ((e - 0.85) / 0.15).min(1.));
+                widgets::quick_picker(p, f, ui, &mut b, a * ((e - 0.85) / 0.15).min(1.));
             }
             return b;
         }
@@ -709,7 +726,9 @@ impl Layout {
         }
         let chip_alpha = a * ((e - 0.55) / 0.33).clamp(0., 1.);
         widgets::attachment_chip(p, f, ui, &mut b, chip_alpha);
-        widgets::approval(p, f, ui, &mut b, chat_alpha);
+        if let Some(layout) = &self.approval_layout {
+            widgets::approval(p, f, ui, &mut b, chat_alpha, layout);
+        }
         self.draft(p, f, ui, b, a, e);
         b
     }
@@ -740,6 +759,67 @@ pub fn bgra_rect(src: &[u8], dst: &mut [u8], rect: Damage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn composer_reflows_unchanged_text_at_the_live_panel_width() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut ui = Ui::new(style, now);
+        let count = (390. / (f.advance('m') * 16. / f.em)).floor() as usize;
+        ui.insert(now, &"m".repeat(count));
+        for (width, rows) in [(580., 1), (420., 2), (520., 1)] {
+            ui.style.panel_width = width;
+            let b = layout.draw(&mut canvas, &mut f, &ui, now);
+            assert_eq!(layout.stops_rows, rows);
+            assert_eq!(b.field_h, 44. + (rows - 1) as f32 * ROW);
+            let start = b.x + 56.;
+            let end = b.x + b.w - 66.;
+            for ((_, x, _), ch) in layout.stops.iter().zip(ui.draft.text.chars()) {
+                assert!(*x >= start && x + f.advance(ch) * 16. / f.em <= end);
+            }
+            let (_, x, y) = layout.stops.last().copied().unwrap();
+            assert!(x + 2. <= end);
+            assert_eq!(layout.nearest(&ui.draft, x, y), ui.draft.cursor);
+        }
+    }
+
+    #[test]
+    fn open_picker_tracks_panel_width_and_column_hits() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        style.blue = [120, 192, 240];
+        let mut ui = Ui::new(style, now);
+        ui.set_expanded(now, true);
+        ui.picker.groups = crate::models::parse(
+            "gemini-helium-low Gemini Helium (Low)\ngemini-helium-high Gemini Helium (High)",
+        );
+        ui.picker.open = true;
+        ui.picker.align();
+        for width in [520., 420., 580.] {
+            ui.style.panel_width = width;
+            let b = layout.draw(&mut canvas, &mut f, &ui, now);
+            let y = TOP + 87. + 17.;
+            let divider = b.x + b.picker_divider();
+            assert_eq!(b.hit(divider - 12., y), Hit::Family(0));
+            assert_eq!(b.hit(divider + 12., y), Hit::Level(0));
+            assert_eq!(b.hit(b.x + b.w - 40., TOP + 72.), Hit::Refresh);
+            // The selected level's fill reaches the right inset on every panel size.
+            let pixel = |x: f32| canvas.pixel(x as u32, y as u32).unwrap();
+            assert_ne!(pixel(b.x + b.w - 20.), pixel(b.x + b.w - 14.));
+            assert_ne!(pixel(divider - 14.), pixel(divider - 9.));
+            assert_ne!(pixel(divider + 14.), pixel(divider + 9.));
+        }
+    }
+
     #[test]
     fn stale_layout_cannot_move_cursor_into_replacement_text() {
         let layout = Layout {
@@ -805,6 +885,34 @@ mod tests {
         assert!(layout.max_scroll > 0 && layout.min_scroll < 0);
         assert_eq!(ui.history.len(), 1);
     }
+    #[test]
+    fn approval_only_makes_the_decision_bar_opaque() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        style.opacity = 65;
+        style.material = Some(crate::config::Material::Smoke);
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "check disk space");
+        ui.submitted(now);
+        let header_alpha = |p: &Pixmap| p.pixel(WIDTH / 2, TOP as u32 + 50).unwrap().alpha();
+        layout.draw(&mut p, &mut f, &ui, now);
+        let before = header_alpha(&p);
+        assert!(before < 255);
+        ui.set_approval_prompt("Run command".into(), "df -h".into(), None);
+        let b = layout.draw(&mut p, &mut f, &ui, now);
+        assert_eq!(header_alpha(&p), before);
+        let (x, y, _, h) = b.approval_text_rect.unwrap();
+        assert_eq!(p.pixel(x as u32, (y + h / 2.) as u32).unwrap().alpha(), 255);
+        ui.chat.approval = None;
+        layout.draw(&mut p, &mut f, &ui, now);
+        assert_eq!(header_alpha(&p), before);
+    }
+
     #[test]
     fn approval_bar_reserves_space_and_targets_buttons() {
         let data = crate::font::load().unwrap();
@@ -1026,6 +1134,24 @@ mod tests {
                 .any(|s| s == "Using tools")
         );
     }
+    #[test]
+    fn header_is_busy_while_waiting_for_response() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::load();
+        style.speed = 0.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "hello");
+        ui.submitted(now);
+        let b = layout.draw(&mut p, &mut f, &ui, now);
+        assert!(b.header_busy);
+        assert_ne!(b.hit(b.x + 25., TOP + 30.), Hit::Model);
+        assert_ne!(b.hit(b.x + 80., TOP + 30.), Hit::Model);
+    }
+
     #[test]
     fn auto_scroll_follows_streaming_tail_unless_manually_scrolled() {
         let data = crate::font::load().unwrap();
