@@ -1,5 +1,5 @@
-// User preferences live in ~/.config/dropy/config.toml.
-// Runtime state (last model, rotating log) lives separately in ~/.local/state/dropy/.
+// User preferences live in ~/.config/droppy/config.toml.
+// Runtime state (last model, rotating log) lives separately in ~/.local/state/droppy/.
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,9 +32,9 @@ pub fn is_protected(pattern: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScreenMode {
-    /// Capture the active monitor when opening Dropy via the keybind.
+    /// Capture the active monitor when opening droppy via the keybind.
     Auto,
-    /// Capture only the focused window rectangle when opening Dropy.
+    /// Capture only the focused window rectangle when opening droppy.
     Window,
     /// Never auto-capture; capture only on explicit request/shortcut.
     #[default]
@@ -207,7 +207,7 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    // Consumed by the standalone dropy-settings crate via #[path].
+    // Consumed by the standalone droppy-settings crate via #[path].
     #[allow(dead_code)]
     pub const ALL: [Self; 8] = [
         Self::Agy,
@@ -669,17 +669,17 @@ impl Config {
 
 fn xdg_dir(var: &str, fallback: &str) -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os(var).filter(|v| Path::new(v).is_absolute()) {
-        return Some(PathBuf::from(xdg).join("dropy"));
+        return Some(PathBuf::from(xdg).join("droppy"));
     }
     Some(PathBuf::from(std::env::var_os("HOME")?).join(fallback))
 }
 
 pub fn state_dir() -> Option<PathBuf> {
-    xdg_dir("XDG_STATE_HOME", ".local/state/dropy")
+    xdg_dir("XDG_STATE_HOME", ".local/state/droppy")
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    Some(xdg_dir("XDG_CONFIG_HOME", ".config/dropy")?.join("config.toml"))
+    Some(xdg_dir("XDG_CONFIG_HOME", ".config/droppy")?.join("config.toml"))
 }
 
 #[cfg(test)]

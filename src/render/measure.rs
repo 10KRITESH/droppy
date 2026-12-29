@@ -52,7 +52,7 @@ impl Layout {
                     prev_seqs[idx] = u64::MAX;
                     for (index, blk) in group.iter_mut().enumerate() {
                         if !new_groups.is_empty() || blk.kind != Kind::Question {
-                            total += if index <= 1 { 14. } else { 10. };
+                            total += blk.history_gap(index);
                         }
                         blk.top = total;
                         total += blk.height();
@@ -77,6 +77,7 @@ impl Layout {
                         build_doc_blocks_with_width(f, &past.answer, total, prose_w, code_w);
                     total = next_top;
                     group.extend(ans_blocks);
+                    Block::append_copy(&mut group, &mut total, &past.answer);
                     new_groups.push(group);
                 }
             }
@@ -96,7 +97,7 @@ impl Layout {
                 for (gi, group) in new_groups.iter_mut().enumerate() {
                     for (index, blk) in group.iter_mut().enumerate() {
                         if gi > 0 || blk.kind != Kind::Question {
-                            total += if index <= 1 { 14. } else { 10. };
+                            total += blk.history_gap(index);
                         }
                         blk.top = total;
                         total += blk.height();
@@ -142,13 +143,14 @@ impl Layout {
             self.blocks.push(blk);
         } else if c.error {
             self.total += 14.;
-            let err_blk = build_plain_block_with_width(
+            let mut err_blk = build_plain_block_with_width(
                 f,
                 Kind::Error,
                 explanation(&c.answer),
                 self.total,
-                prose_w,
+                prose_w - 90.,
             );
+            err_blk.raw_text = Some(c.answer.as_str().into());
             self.total += err_blk.height();
             self.blocks.push(err_blk);
             if ui.details {
@@ -164,6 +166,9 @@ impl Layout {
                 build_doc_blocks_with_width(f, &c.answer, self.total, prose_w, code_w);
             self.total = next_top;
             self.blocks.extend(ans_blocks);
+        }
+        if !c.waiting && !c.error {
+            Block::append_copy(&mut self.blocks, &mut self.total, &c.answer);
         }
     }
 }

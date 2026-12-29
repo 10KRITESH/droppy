@@ -329,7 +329,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         ipc::OpenOutcome::Owner(server) => server,
         ipc::OpenOutcome::Forwarded(reply) => {
             if cmd == ipc::Command::Reload && reply == ipc::Reply::Busy {
-                anyhow::bail!("Dropy could not reload settings");
+                anyhow::bail!("droppy could not reload settings");
             }
             if matches!(
                 cmd,
@@ -416,7 +416,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     });
                     let cancelled = st.capture_cancel.clone();
                     let config = st.app.config.clone();
-                    capture = Some(crate::worker::Worker::spawn("dropy-capture", move || {
+                    capture = Some(crate::worker::Worker::spawn("droppy-capture", move || {
                         if let Some(hidden) = hidden
                             && !view::wait_hidden(hidden, &cancelled, Duration::from_secs(2))
                         {
@@ -698,14 +698,14 @@ impl State {
                 self.app.ui.draft.insert("");
                 self.app.dirty = true;
             }
-            Some(CopyOutcome::Done(Action::Code(idx, code)))
+            Some(CopyOutcome::Done(Action::Block(idx, code)))
                 if self
                     .layout
                     .copy_targets
                     .get(idx)
-                    .is_some_and(|t| t.code == code) =>
+                    .is_some_and(|t| t.text == code) =>
             {
-                let live = self.layout.copy_targets[idx].code.clone();
+                let live = self.layout.copy_targets[idx].text.clone();
                 self.app.ui.copied_block = Some(live);
                 self.app.copied_at = Some(now);
                 self.app.dirty = true;

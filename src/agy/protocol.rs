@@ -575,7 +575,7 @@ impl Protocol {
                     false
                 };
                 // Always respond with `allow_once` so AGY cannot silently widen scope
-                // beyond Dropy's exact (tool name, canonical args) session grant.
+                // beyond droppy's exact (tool name, canonical args) session grant.
                 Self::write_selected(out, pending.id, &pending.allow)?;
                 Ok(if persisted {
                     PermissionOutcome::AlwaysAllowed
@@ -1229,7 +1229,7 @@ fn always_allow_is_scoped_by_exact_tool_name_and_canonical_args() {
         PermissionOutcome::Denied
     );
     // AlwaysAllow still sends allow_once even when AGY offers allow_always,
-    // preventing AGY from widening the grant beyond Dropy's exact scope.
+    // preventing AGY from widening the grant beyond droppy's exact scope.
     out.clear();
     events.clear();
     p.receive(

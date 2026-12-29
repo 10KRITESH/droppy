@@ -268,8 +268,8 @@ pub fn plain(text: &str) -> String {
 #[test]
 fn parses_links_code_bold_and_blocks() {
     assert_eq!(
-        plain("See **[dropy](file:///home/test/dropy)** or `a_b`."),
-        "See dropy or a_b."
+        plain("See **[droppy](file:///home/test/droppy)** or `a_b`."),
+        "See droppy or a_b."
     );
     let parsed = parse("Docs: [Example](https://example.com/docs)\n\n```rs\nfn hi() {}\n```");
     assert_eq!(parsed.len(), 2);

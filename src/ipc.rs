@@ -1,5 +1,5 @@
-// Single-instance IPC over a private Unix domain socket ($XDG_RUNTIME_DIR/dropy.sock),
-// guarded by dropy.lock so stale sockets from crashed owners self-heal cleanly.
+// Single-instance IPC over a private Unix domain socket ($XDG_RUNTIME_DIR/droppy.sock),
+// guarded by droppy.lock so stale sockets from crashed owners self-heal cleanly.
 use anyhow::{Context, Result, bail};
 use rustix::{fs::OFlags, process::getuid};
 use serde::{Deserialize, Serialize};
@@ -81,10 +81,10 @@ pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
         || runtime.uid() != getuid().as_raw()
         || runtime.mode() & 0o077 != 0
     {
-        bail!("Dropy requires a private XDG_RUNTIME_DIR");
+        bail!("droppy requires a private XDG_RUNTIME_DIR");
     }
-    let lock_path = dir.join("dropy.lock");
-    let sock_path = dir.join("dropy.sock");
+    let lock_path = dir.join("droppy.lock");
+    let sock_path = dir.join("droppy.sock");
     let lock = File::options()
         .read(true)
         .write(true)
@@ -117,11 +117,11 @@ pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
                 Ok(meta) if meta.file_type().is_socket() && meta.uid() == getuid().as_raw() => {
                     fs::remove_file(&sock_path)?
                 }
-                Ok(_) => bail!("Refusing to replace unrelated dropy.sock"),
+                Ok(_) => bail!("Refusing to replace unrelated droppy.sock"),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
-            let listener = UnixListener::bind(&sock_path).context("Bind dropy.sock")?;
+            let listener = UnixListener::bind(&sock_path).context("Bind droppy.sock")?;
             fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
             listener.set_nonblocking(true)?;
             Ok(OpenOutcome::Owner(Server {
@@ -152,7 +152,7 @@ fn send_client(sock_path: &Path, cmd: Command) -> Result<Reply> {
         deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
-            .context("Dropy IPC deadline exceeded")
+            .context("droppy IPC deadline exceeded")
     };
     let mut stream = loop {
         remaining()?;
@@ -167,7 +167,7 @@ fn send_client(sock_path: &Path, cmd: Command) -> Result<Reply> {
             Err(Errno::NOENT | Errno::CONNREFUSED | Errno::AGAIN | Errno::INTR) => {
                 std::thread::sleep(Duration::from_millis(4).min(remaining()?))
             }
-            Err(e) => return Err(e).context("Connect to running Dropy"),
+            Err(e) => return Err(e).context("Connect to running droppy"),
         }
     };
     stream.set_nonblocking(false)?;
@@ -188,7 +188,7 @@ fn send_client(sock_path: &Path, cmd: Command) -> Result<Reply> {
             break;
         }
     }
-    serde_json::from_slice::<Reply>(&line).context("Decode Dropy IPC reply")
+    serde_json::from_slice::<Reply>(&line).context("Decode droppy IPC reply")
 }
 
 struct Client {
@@ -265,7 +265,7 @@ mod tests {
     fn unrelated_socket_paths_survive_startup_and_shutdown() {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let path = dir.path().join("dropy.sock");
+        let path = dir.path().join("droppy.sock");
         fs::write(&path, b"keep").unwrap();
         assert!(open(dir.path(), Command::Toggle).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"keep");
@@ -282,7 +282,7 @@ mod tests {
         let dir = tmp.path().to_owned();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         // Stale socket should self-heal when lock is free.
-        drop(UnixListener::bind(dir.join("dropy.sock")).unwrap());
+        drop(UnixListener::bind(dir.join("droppy.sock")).unwrap());
         let OpenOutcome::Owner(mut server) = open(&dir, Command::Toggle).unwrap() else {
             panic!("expected owner");
         };
@@ -335,7 +335,7 @@ mod tests {
             serde_json::to_string(&Reply::Busy).unwrap(),
             r#"{"status":"busy"}"#
         );
-        let sock = dir.join("dropy.sock");
+        let sock = dir.join("droppy.sock");
         drop(server);
         assert!(!sock.exists());
         assert!(matches!(

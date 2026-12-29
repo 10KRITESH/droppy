@@ -435,8 +435,8 @@ impl Default for Layout {
             link_targets: Vec::new(),
             prev_damage: Damage::FULL,
             shell_cache: None,
-            pip: Pixmap::decode_png(include_bytes!("../../assets/dropy-44.png"))
-                .expect("valid embedded Dropy icon"),
+            pip: Pixmap::decode_png(include_bytes!("../../assets/droppy-44.png"))
+                .expect("valid embedded droppy icon"),
             orb_cache: None,
             header_cache: None,
             transcript_cache: None,
@@ -478,6 +478,24 @@ impl Layout {
                 )
             })
             .map_or(0, |t| t.0)
+    }
+    pub fn at_draft_edge(&self, draft: &Draft, first: bool) -> bool {
+        if draft.text.is_empty() {
+            return true;
+        }
+        if self.stops_text != draft.text {
+            return false;
+        }
+        let edge = if first {
+            self.stops.first()
+        } else {
+            self.stops.last()
+        };
+        self.stops
+            .iter()
+            .find(|s| s.0 == draft.cursor)
+            .zip(edge)
+            .is_some_and(|(caret, end)| caret.2 == end.2)
     }
     pub fn vertical(&self, draft: &Draft, direction: f32) -> usize {
         if draft.text != self.stops_text {
@@ -759,6 +777,8 @@ mod tests {
         );
         let b = layout.draw(&mut p, &mut f, &ui, now);
         assert!(b.h < 220. && ui.retry());
+        assert_eq!(layout.copy_targets.len(), 1);
+        assert_eq!(&*layout.copy_targets[0].text, ui.chat.answer);
         assert_eq!(b.hit(b.x + b.w - 34., TOP + b.h - 34.), Hit::Send);
         let (x, y) = b.details.unwrap();
         assert_eq!(b.hit(x, y), Hit::Details);
@@ -775,6 +795,8 @@ mod tests {
         ui.submitted(now);
         ui.answered("Hello!".into(), false);
         assert!(ui.history.is_empty());
+        layout.draw(&mut p, &mut f, &ui, now);
+        assert_eq!(&*layout.copy_targets[0].text, "Hello!");
         ui.insert(now, "Next");
         ui.submitted(now);
         ui.answered("A long answer. ".repeat(180), false);
@@ -936,7 +958,9 @@ mod tests {
             false,
         );
         layout.draw(&mut p, &mut f, &ui, now);
-        assert!(!layout.link_targets.is_empty() && !layout.copy_targets.is_empty());
+        assert!(!layout.link_targets.is_empty());
+        assert_eq!(layout.copy_targets.len(), 2);
+        assert_eq!(&*layout.copy_targets[1].text, ui.chat.answer);
         ui.set_expanded(now, false);
         layout.draw(&mut p, &mut f, &ui, now);
         assert!(layout.link_targets.is_empty() && layout.copy_targets.is_empty());

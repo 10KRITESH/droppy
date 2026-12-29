@@ -47,7 +47,7 @@ pub(crate) fn run_overlay_raw(
         .stderr(Stdio::null());
     let mut child = cmd
         .spawn()
-        .context("Install toggle beside dropy-settings")?;
+        .context("Install toggle beside droppy-settings")?;
     if let Some(data) = stdin_data
         && let Err(err) = child
             .stdin
@@ -100,7 +100,7 @@ pub(crate) fn run_overlay(
     let (status, bytes) = run_overlay_raw(args, stdin_data, max_bytes, timeout)?;
     ensure!(
         status.success(),
-        "Update the local Dropy launcher to enable this action"
+        "Update the local droppy launcher to enable this action"
     );
     Ok(bytes)
 }
@@ -191,7 +191,7 @@ fn parse_ipc_outcome(bytes: &[u8]) -> Result<IpcOutcome> {
     match v.get("status").and_then(serde_json::Value::as_str) {
         Some("ok") => Ok(IpcOutcome::Applied),
         Some("not_running") => Ok(IpcOutcome::NotRunning),
-        Some("busy") => bail!("Dropy is busy"),
+        Some("busy") => bail!("droppy is busy"),
         Some(other) => bail!("Unexpected response status from toggle: {other}"),
         None => bail!("Missing status in response from toggle"),
     }
@@ -203,9 +203,9 @@ fn run_ipc_command(arg: &str) -> Result<IpcOutcome> {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes)
             && v.get("status").and_then(serde_json::Value::as_str) == Some("busy")
         {
-            bail!("Dropy is busy");
+            bail!("droppy is busy");
         }
-        bail!("Update the local Dropy launcher to enable this action");
+        bail!("Update the local droppy launcher to enable this action");
     }
     parse_ipc_outcome(&bytes)
 }
@@ -228,7 +228,7 @@ pub fn open_overlay() -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("Install toggle beside dropy-settings")?;
+        .context("Install toggle beside droppy-settings")?;
     thread::spawn(move || {
         let _ = child.wait();
     });

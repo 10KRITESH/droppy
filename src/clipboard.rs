@@ -29,7 +29,7 @@ fn cancel_and_join<T: Send + 'static>(worker: &mut Option<Worker<T>>, cancel: &A
 pub enum Action {
     Copy,
     Cut(String, std::ops::Range<usize>),
-    Code(usize, std::sync::Arc<str>),
+    Block(usize, std::sync::Arc<str>),
 }
 
 pub enum CopyOutcome {
@@ -59,7 +59,7 @@ impl CopyJob {
         let text = text.to_owned();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
-        let worker = Worker::spawn("dropy-copy", move || {
+        let worker = Worker::spawn("droppy-copy", move || {
             copy_with(Command::new("wl-copy"), text.as_bytes(), &worker_cancel)
         })
         .map_err(|_| "Copy failed to start")?;
@@ -192,7 +192,7 @@ impl PasteJob {
     pub fn start(draft: &crate::ui::Draft) -> Result<Self, &'static str> {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
-        let worker = Worker::spawn("dropy-paste", move || paste_text(&worker_cancel))
+        let worker = Worker::spawn("droppy-paste", move || paste_text(&worker_cancel))
             .map_err(|_| "Paste failed to start")?;
         Ok(Self {
             worker: Some(worker),
@@ -527,7 +527,7 @@ mod tests {
     #[test]
     fn paste_distinguishes_error_outcomes() {
         let cancel = AtomicBool::new(false);
-        let missing = Command::new("/nonexistent/dropy-wl-paste-binary");
+        let missing = Command::new("/nonexistent/droppy-wl-paste-binary");
         assert_eq!(paste_with(missing, &cancel), PasteOutcome::HelperMissing);
 
         let mut slow = Command::new("sh");

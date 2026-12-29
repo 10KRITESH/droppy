@@ -53,6 +53,7 @@ pub enum Hit {
     Expand,
     Close,
     AutoApprove,
+    Sandbox,
     Approve,
     ApproveAlways,
     Deny,
@@ -62,7 +63,7 @@ pub enum Hit {
     Capture,
     Details,
     ClearAttachment,
-    CopyCode(usize),
+    CopyBlock(usize),
     Link(usize),
     Transcript,
     Model,
@@ -140,11 +141,14 @@ impl Bounds {
             if (right - 67.).abs() <= 17. {
                 return Hit::Expand;
             }
-            if self.badge_visible
-                && (94. ..100. + self.badge_width()).contains(&right)
-                && (y - TOP - 30.).abs() <= 13.
-            {
-                return Hit::AutoApprove;
+            if self.badge_visible && (y - TOP - 30.).abs() <= 13. {
+                if (94. ..100. + self.badge_width()).contains(&right) {
+                    return Hit::AutoApprove;
+                }
+                let sb_start = 100. + self.badge_width() + 4.;
+                if (sb_start..sb_start + 26.).contains(&right) {
+                    return Hit::Sandbox;
+                }
             }
         }
         if !self.header_busy
@@ -641,6 +645,7 @@ pub struct Ui {
     pub quick_prompts: Vec<crate::config::QuickPrompt>,
     pub attachment: Attachment,
     pub auto_approve: bool,
+    pub sandbox: bool,
     pub provider_kind: crate::config::ProviderKind,
     pub provider_local: bool,
     pub provider_model: Option<String>,
@@ -657,6 +662,8 @@ pub struct Ui {
     pub approval_expanded: bool,
     approval_seq: u64,
     pub history: Vec<Chat>,
+    prompts: std::collections::VecDeque<String>,
+    browsing: Option<(usize, Draft)>,
     pub details: bool,
     pub revision: u64,
     pub turn: u64,
@@ -675,6 +682,8 @@ impl Ui {
             show,
             chat: Chat::default(),
             history: Vec::new(),
+            prompts: Default::default(),
+            browsing: None,
             picker: Default::default(),
             quick_picker_open: false,
             quick_picker_idx: 0,
@@ -683,6 +692,7 @@ impl Ui {
             hovered_url: None,
             attachment: Attachment::None,
             auto_approve: false,
+            sandbox: true,
             provider_kind: crate::config::ProviderKind::Agy,
             provider_local: false,
             provider_model: None,
@@ -722,6 +732,12 @@ impl Ui {
             && !matches!(self.attachment, Attachment::Ready(_))
             && (self.auto_approve || self.turn == 0)
     }
+    pub fn sandbox_available(&self) -> bool {
+        self.provider_kind.supports_approvals()
+            && self.expanded()
+            && !self.closing()
+            && !self.chat.waiting
+    }
     pub fn set_approval_prompt(
         &mut self,
         title: String,
@@ -742,12 +758,15 @@ impl Ui {
         self.notice = None;
         self.hovered_url = None;
         self.auto_approve = false;
+        self.sandbox = true;
         self.picker.open = false;
         self.quick_picker_open = false;
         self.quick_picker_idx = 0;
         self.chat = Chat::default();
         self.approval_expanded = false;
         self.history.clear();
+        self.prompts.clear();
+        self.browsing = None;
         self.draft = Draft::default();
         self.tool = false;
         self.attachment = Attachment::None;
@@ -796,7 +815,44 @@ impl Ui {
         self.draft.insert(s);
         self.set_expanded(now, true)
     }
+    pub fn browse_prompt(&mut self, older: bool, now: Instant) {
+        let index = self
+            .browsing
+            .as_ref()
+            .map_or(self.prompts.len(), |(i, _)| *i);
+        let next = if older {
+            let Some(prev) = index.checked_sub(1) else {
+                return;
+            };
+            prev
+        } else if index < self.prompts.len() {
+            index + 1
+        } else {
+            return;
+        };
+        if let Some(text) = self.prompts.get(next) {
+            self.browsing
+                .get_or_insert_with(|| (index, std::mem::take(&mut self.draft)))
+                .0 = next;
+            self.draft = Draft {
+                text: text.clone(),
+                cursor: text.len(),
+                anchor: text.len(),
+                ..Default::default()
+            };
+        } else if let Some((_, saved)) = self.browsing.take() {
+            self.draft = saved;
+        }
+        self.set_expanded(now, true);
+    }
     pub fn submitted(&mut self, now: Instant) {
+        self.browsing = None;
+        if !self.draft.text.is_empty() && self.prompts.back() != Some(&self.draft.text) {
+            if self.prompts.len() == 50 {
+                self.prompts.pop_front();
+            }
+            self.prompts.push_back(self.draft.text.clone());
+        }
         self.revision += 1;
         self.turn += 1;
         self.details = false;

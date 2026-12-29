@@ -166,7 +166,7 @@ impl StreamJob {
             } else {
                 // Keep thread handle dropped only after marking finished; it will exit shortly.
                 let _ = std::thread::Builder::new()
-                    .name("dropy-reap".into())
+                    .name("droppy-reap".into())
                     .spawn(move || {
                         let _ = handle.join();
                     });
@@ -212,7 +212,7 @@ impl StreamJob {
         self.turn_deadline = Some(Instant::now() + TURN_TIMEOUT);
 
         let handle = match std::thread::Builder::new()
-            .name("dropy-stream".into())
+            .name("droppy-stream".into())
             .spawn(move || {
                 let res = match provider.active {
                     ProviderKind::Ollama | ProviderKind::OpenAiCompat | ProviderKind::Anthropic => {
@@ -332,7 +332,7 @@ impl StreamJob {
         self.rx.take();
         if let Some(handle) = self.handle.take() {
             let _ = std::thread::Builder::new()
-                .name("dropy-reap".into())
+                .name("droppy-reap".into())
                 .spawn(move || {
                     let _ = handle.join();
                 });
@@ -349,7 +349,7 @@ impl Drop for StreamJob {
                 let _ = handle.join();
             } else {
                 let _ = std::thread::Builder::new()
-                    .name("dropy-reap".into())
+                    .name("droppy-reap".into())
                     .spawn(move || {
                         let _ = handle.join();
                     });
@@ -471,12 +471,14 @@ impl Session {
         agy_model: &str,
         conversation: Option<&str>,
         auto_approve: bool,
+        sandbox: bool,
     ) -> Result<Self> {
         if provider.active == ProviderKind::Agy {
             Ok(Self::Agy(Box::new(Job::start(
                 agy_model,
                 conversation,
                 auto_approve,
+                sandbox,
             )?)))
         } else if provider.active == ProviderKind::Pi {
             Ok(Self::Pi(Box::new(cli::PiJob::start(provider)?)))
@@ -609,7 +611,7 @@ mod tests {
             active: ProviderKind::OpenCode,
             ..Default::default()
         };
-        let mut session = Session::start(&cfg, "unused", None, false).unwrap();
+        let mut session = Session::start(&cfg, "unused", None, false, true).unwrap();
         let err = session
             .send_with_image("describe", "AAAA".into())
             .unwrap_err()
@@ -633,7 +635,7 @@ mod tests {
             active: ProviderKind::Ollama,
             ..Default::default()
         };
-        let session = Session::start(&cfg, "unused", None, false).unwrap();
+        let session = Session::start(&cfg, "unused", None, false, true).unwrap();
         assert!(matches!(session, Session::Stream(ref s) if s.provider.is_local()));
         assert_eq!(session.timeout(), None);
         let fds = session.poll_fds();

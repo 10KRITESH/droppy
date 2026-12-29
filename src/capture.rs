@@ -444,7 +444,7 @@ fn interrupt_after(
     let socket = std::os::unix::net::UnixStream::from(conn.as_fd().try_clone_to_owned()?);
     let (keep_alive, finished) = std::sync::mpsc::channel::<()>();
     std::thread::Builder::new()
-        .name("dropy-screencopy-timeout".into())
+        .name("droppy-screencopy-timeout".into())
         .spawn(move || {
             let deadline = Instant::now() + timeout;
             while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
@@ -531,7 +531,7 @@ fn capture_screencopy(
     }
 
     let fd = memfd_create(
-        "dropy-shot",
+        "droppy-shot",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     )?;
     ftruncate(&fd, size as u64)?;

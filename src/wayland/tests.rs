@@ -904,3 +904,43 @@ fn repeat_stops_when_shortcut_modifiers_are_active() {
         assert!(!st.can_repeat(30), "mask {mask} must disable repeat");
     }
 }
+
+#[test]
+fn arrows_browse_prompts_at_row_edges_and_restore_draft() {
+    let now = Instant::now();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+    st.keyboard = Some(xkb::State::new(&map));
+    let data = font::load().unwrap();
+    let mut face = font::Font::new(&data).unwrap();
+    let mut p = tiny_skia::Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut arrow = |st: &mut State, key| {
+        st.layout.draw(&mut p, &mut face, &st.app.ui, now);
+        st.press(key);
+    };
+    for prompt in ["first", "second"] {
+        st.app.ui.insert(now, prompt);
+        st.app.ui.submitted(now);
+        st.app.ui.answered("failed".into(), true);
+    }
+    st.app.ui.insert(now, "α\nb");
+    arrow(&mut st, 103);
+    assert_eq!(st.app.ui.draft.text, "α\nb");
+    let cursor = st.app.ui.draft.cursor;
+    assert!(cursor <= 2);
+    arrow(&mut st, 103);
+    assert_eq!(st.app.ui.draft.text, "second");
+    arrow(&mut st, 103);
+    assert_eq!(st.app.ui.draft.text, "first");
+    arrow(&mut st, 108);
+    assert_eq!(st.app.ui.draft.text, "second");
+    arrow(&mut st, 108);
+    assert_eq!(st.app.ui.draft.text, "α\nb");
+    assert_eq!(st.app.ui.draft.cursor, cursor);
+    st.app.ui.reset_chat(Style::load());
+    arrow(&mut st, 103);
+    assert!(st.app.ui.draft.text.is_empty());
+}

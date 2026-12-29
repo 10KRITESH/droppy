@@ -1,4 +1,4 @@
-//! Standalone settings process. Keep the GPUI dependency graph out of Dropy.
+//! Standalone settings process. Keep the GPUI dependency graph out of droppy.
 mod appearance;
 #[path = "../../src/config.rs"]
 mod config;
@@ -43,7 +43,7 @@ use std::{sync::Arc, time::Duration};
 const MAX_UNDO: usize = 20;
 
 actions!(
-    dropy_settings,
+    droppy_settings,
     [FocusSearch, ApplySettings, UndoChange, ClearSearch]
 );
 
@@ -261,7 +261,7 @@ impl Page {
             Diagnostics => (
                 "Diagnostics",
                 IconName::Activity,
-                "health dependencies agy hyprctl grim slurp wl-copy wl-paste notify-send xdg-open hyprland blur layer rule user.lua copy config folder toml clear logs dropy.log saved model.json restore defaults reset tail",
+                "health dependencies agy hyprctl grim slurp wl-copy wl-paste notify-send xdg-open hyprland blur layer rule user.lua copy config folder toml clear logs droppy.log saved model.json restore defaults reset tail",
             ),
         }
     }
@@ -360,7 +360,7 @@ impl Settings {
             subscriptions.push(sub);
         }
         let pip = texture(
-            image::load_from_memory(include_bytes!("../../assets/dropy-44.png"))
+            image::load_from_memory(include_bytes!("../../assets/droppy-44.png"))
                 .expect("embedded Pip image")
                 .into_rgba8(),
         );
@@ -581,7 +581,7 @@ impl Settings {
                         s.history.clear();
                         s.last_slider_undo = None;
                         s.providers.last_field_undo = None;
-                        format!("Saved — restart Dropy to apply ({e})")
+                        format!("Saved — restart droppy to apply ({e})")
                     }
                     Err(e) => format!("Couldn’t save · {e}"),
                 };
@@ -728,7 +728,7 @@ impl Settings {
                 .ghost()
                 .xsmall()
                 .icon(Icon::new(IconName::RefreshCw).small())
-                .accessibility_label("Refresh Dropy status")
+                .accessibility_label("Refresh droppy status")
                 .tooltip("Refresh status")
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.check_overlay(cx);
@@ -762,7 +762,7 @@ impl Settings {
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
-                                    .child("Dropy"),
+                                    .child("droppy"),
                             ),
                     )
                     .child(
@@ -963,7 +963,7 @@ impl Render for Settings {
             .child(body);
 
         h_flex()
-            .key_context("DropySettings")
+            .key_context("DroppySettings")
             .track_focus(&self.root_focus)
             .on_action(cx.listener(|s, _: &FocusSearch, window, cx| {
                 s.search.read(cx).focus_handle(cx).focus(window, cx);
@@ -1005,18 +1005,18 @@ fn main() {
             gpui_kit::init(cx);
             theme::apply_graphite(cx);
             cx.bind_keys([
-                KeyBinding::new("ctrl-k", FocusSearch, Some("DropySettings")),
-                KeyBinding::new("ctrl-s", ApplySettings, Some("DropySettings")),
-                KeyBinding::new("ctrl-z", UndoChange, Some("DropySettings")),
-                KeyBinding::new("escape", ClearSearch, Some("DropySettings")),
+                KeyBinding::new("ctrl-k", FocusSearch, Some("DroppySettings")),
+                KeyBinding::new("ctrl-s", ApplySettings, Some("DroppySettings")),
+                KeyBinding::new("ctrl-z", UndoChange, Some("DroppySettings")),
+                KeyBinding::new("escape", ClearSearch, Some("DroppySettings")),
             ]);
             let bounds = Bounds::centered(None, size(px(1000.), px(660.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(760.), px(540.))),
-                app_id: Some("dropy-settings".into()),
+                app_id: Some("droppy-settings".into()),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Dropy Settings".into()),
+                    title: Some("droppy settings".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

@@ -40,7 +40,7 @@ impl Choice {
                 .any(char::is_control)
     }
     pub fn persist(self) -> std::io::Result<crate::worker::Worker<bool>> {
-        crate::worker::Worker::spawn("dropy-model-save", move || {
+        crate::worker::Worker::spawn("droppy-model-save", move || {
             location().is_some_and(|path| save(&path, &self).is_ok())
         })
     }

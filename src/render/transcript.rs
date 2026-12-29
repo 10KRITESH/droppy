@@ -14,7 +14,7 @@ pub struct CopyTarget {
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    pub code: Arc<str>,
+    pub text: Arc<str>,
 }
 
 #[derive(Clone)]
@@ -151,7 +151,7 @@ pub fn draw_grouped(
         details: ui.details,
         hover_details: ui.hover == Hit::Details,
         hover_copy: match ui.hover {
-            Hit::CopyCode(i) => Some(i),
+            Hit::CopyBlock(i) => Some(i),
             _ => None,
         },
         hover_link: match ui.hover {
@@ -199,6 +199,56 @@ pub fn draw_grouped(
         if y + block.height() < top || y > top + view {
             continue;
         }
+        if matches!(block.kind, Kind::CopyButton | Kind::Error) {
+            let inline = block.kind == Kind::Error;
+            let x = if inline { right - 82. } else { left - 4. };
+            let size = Block::COPY_SIZE;
+            let button_y = if inline { y + 2. } else { y };
+            if button_y >= top - 0.5
+                && button_y + size <= top + view + 1.
+                && let Some(text) = &block.raw_text
+            {
+                let idx = ctx.copy_targets.len();
+                let hot = ui.hover == Hit::CopyBlock(idx);
+                let copied = ui
+                    .copied_block
+                    .as_ref()
+                    .is_some_and(|v| Arc::ptr_eq(v, text));
+                let y = button_y;
+                if hot {
+                    fill(p, &round(x, y, size, size, 4.), &paint(s.ink, a * 0.10));
+                }
+                if copied {
+                    super::line(
+                        p,
+                        &[(x + 4.5, y + 9.), (x + 7.5, y + 12.), (x + 13.5, y + 6.)],
+                        1.5,
+                        &paint(s.blue, a),
+                    );
+                } else {
+                    let ink = paint(s.ink, a * if hot { 0.95 } else { 0.62 });
+                    super::stroke(p, &round(x + 7., y + 7., 7., 7., 1.6), &ink, 1.2);
+                    let mut back = PathBuilder::new();
+                    back.move_to(x + 5., y + 11.);
+                    back.quad_to(x + 4., y + 11., x + 4., y + 9.5);
+                    back.line_to(x + 4., y + 5.5);
+                    back.quad_to(x + 4., y + 4., x + 5.5, y + 4.);
+                    back.line_to(x + 9.5, y + 4.);
+                    back.quad_to(x + 11., y + 4., x + 11., y + 5.);
+                    super::stroke(p, &back.finish().unwrap(), &ink, 1.2);
+                }
+                ctx.copy_targets.push(CopyTarget {
+                    x,
+                    y,
+                    w: size,
+                    h: size,
+                    text: text.clone(),
+                });
+            }
+            if !inline {
+                continue;
+            }
+        }
         let question = block.kind == Kind::Question;
         if block.kind == Kind::CodeBlock {
             let start = y.max(top);
@@ -215,9 +265,9 @@ pub fn draw_grouped(
                 let is_copied = ui
                     .copied_block
                     .as_ref()
-                    .zip(block.raw_code.as_ref())
+                    .zip(block.raw_text.as_ref())
                     .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
-                let is_hot = ui.hover == Hit::CopyCode(copy_idx);
+                let is_hot = ui.hover == Hit::CopyBlock(copy_idx);
                 let btn_label = if is_copied { "Copied" } else { "Copy" };
                 let bx = right - if is_copied { 48. } else { 36. };
                 if is_hot && !is_copied {
@@ -239,13 +289,13 @@ pub fn draw_grouped(
                         a * if is_hot || is_copied { 0.96 } else { 0.72 },
                     ),
                 );
-                if let Some(ref code) = block.raw_code {
+                if let Some(ref code) = block.raw_text {
                     ctx.copy_targets.push(CopyTarget {
                         x: bx - 6.,
                         y: y + 2.,
                         w: right - bx + 12.,
                         h: 20.,
-                        code: Arc::clone(code),
+                        text: Arc::clone(code),
                     });
                 }
             }
@@ -263,7 +313,7 @@ pub fn draw_grouped(
                 if base < top + 12. || base > top + view - 3. {
                     continue;
                 }
-                if let Some(code) = &block.raw_code {
+                if let Some(code) = &block.raw_text {
                     label_kind(
                         p,
                         f,
@@ -302,7 +352,7 @@ pub fn draw_grouped(
             Kind::Details | Kind::Waiting => mix(s.surface, s.ink, 0.68),
             Kind::Error if s.ink[1] < 128 => s.warning(),
             Kind::Error => [255, 183, 142],
-            Kind::Answer | Kind::CodeBlock => s.ink,
+            Kind::Answer | Kind::CodeBlock | Kind::CopyButton => s.ink,
         };
         let ink = paint(tone, a * if block.kind == Kind::Answer { 0.90 } else { 1. });
         let start = ((top - y) / 21.).floor().max(0.) as usize;
@@ -401,7 +451,7 @@ pub fn draw_grouped(
                     }
                 }
             }
-            if block.kind == Kind::Error {
+            if block.kind == Kind::Error && i == 0 {
                 let cx = right - 31.;
                 b.details = Some((cx, base - 5.));
                 label(

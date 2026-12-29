@@ -94,7 +94,7 @@ impl App {
             let prev = self.stopping.take();
             let handoff = std::sync::Arc::new(std::sync::Mutex::new(Some((prev, job))));
             let moved = handoff.clone();
-            match crate::worker::Worker::spawn("dropy-stop", move || {
+            match crate::worker::Worker::spawn("droppy-stop", move || {
                 let Some((prev, job)) = moved.lock().ok().and_then(|mut g| g.take()) else {
                     return;
                 };
@@ -127,8 +127,9 @@ impl App {
     ) {
         if config.is_none() {
             let had_deferred = self.deferred.is_some();
-            if self.ui.auto_approve || had_deferred {
+            if self.ui.auto_approve || !self.ui.sandbox || had_deferred {
                 self.set_approval(false);
+                self.set_sandbox(true);
                 if self.ui.chat.waiting || had_deferred {
                     self.abandon_session();
                     self.stream.clear();
@@ -196,6 +197,7 @@ impl App {
             .filter(|s| !s.is_empty());
         if !self.config.provider.active.supports_approvals() {
             self.ui.auto_approve = false;
+            self.ui.sandbox = true;
             self.had_auto_approve = false;
         }
     }
@@ -243,6 +245,26 @@ impl App {
         }
     }
 
+    pub fn set_sandbox(&mut self, enabled: bool) {
+        if !self.config.provider.active.supports_approvals() {
+            self.ui.sandbox = true;
+            return;
+        }
+        if self.ui.sandbox != enabled {
+            self.stop_job_async();
+            self.warmed = false;
+            self.had_always_allow = false;
+            self.ui.sandbox = enabled;
+            self.ui.pressed = Hit::None;
+            self.ui.notify(if enabled {
+                "Sandbox on — next turn restarts"
+            } else {
+                "Sandbox off — next turn restarts"
+            });
+            self.dirty = true;
+        }
+    }
+
     pub fn ensure_session(&mut self) -> Result<()> {
         self.activate_pending();
         if self.job.is_none() {
@@ -251,6 +273,7 @@ impl App {
                 &self.ui.picker.active.id,
                 self.conversation.as_deref(),
                 self.ui.auto_approve,
+                self.ui.sandbox,
             )?;
             job.set_permission_timeout(std::time::Duration::from_secs(
                 u64::from(self.config.permission_timeout_mins) * 60,
@@ -644,7 +667,7 @@ impl App {
             if self.saving.is_none() {
                 self.ui.notify("Model changed but not saved");
             }
-            self.stop_job_async(); // next launch resumes Dropy's conversation ID
+            self.stop_job_async(); // next launch resumes droppy's conversation ID
             self.warmed = false;
         }
         self.dirty = true;
@@ -918,5 +941,29 @@ mod tests {
             app.ui.notice.map(|(msg, _)| msg),
             Some("Widen the panel to at least 500 px to choose a model")
         );
+    }
+    #[test]
+    fn sandbox_toggle_is_independent_and_resets_safely() {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::load(), now));
+        app.ui.set_expanded(now, true);
+        assert!(app.ui.sandbox);
+        assert!(app.ui.sandbox_available());
+        app.set_sandbox(false);
+        assert!(!app.ui.sandbox);
+        assert!(!app.ui.auto_approve);
+        assert_eq!(
+            app.ui.notice.map(|(msg, _)| msg),
+            Some("Sandbox off — next turn restarts")
+        );
+        app.reset_chat(Style::load());
+        assert!(app.ui.sandbox);
+
+        app.set_sandbox(false);
+        assert!(!app.ui.sandbox);
+        app.config.provider.active = crate::config::ProviderKind::Ollama;
+        app.apply_ui_prefs();
+        assert!(app.ui.sandbox);
+        assert!(!app.ui.sandbox_available());
     }
 }

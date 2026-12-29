@@ -64,13 +64,13 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
     None
 }
 
-const DROPY_CHAT_AGENT: &str = include_str!("../../.agents/agents/dropy-chat.md");
+const DROPPY_CHAT_AGENT: &str = include_str!("../../.agents/agents/droppy-chat.md");
 
 fn pi_system_prompt() -> &'static str {
-    let body = DROPY_CHAT_AGENT
+    let body = DROPPY_CHAT_AGENT
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n").map(|(_, after)| after))
-        .unwrap_or(DROPY_CHAT_AGENT)
+        .unwrap_or(DROPPY_CHAT_AGENT)
         .trim();
     body.strip_prefix("# System prompt")
         .map(str::trim_start)
@@ -513,7 +513,7 @@ fn build_pi_rpc_command(
         cmd.args(["--model", m]);
     }
     let mut payload = zeroize::Zeroizing::new(serde_json::to_string(&serde_json::json!({
-        "id": "dropy-1",
+        "id": "droppy-1",
         "type": "prompt",
         "message": prompt,
         "images": [{
@@ -532,7 +532,7 @@ fn format_pi_prompt(
     prompt: &str,
     image_b64: Option<zeroize::Zeroizing<String>>,
 ) -> Result<zeroize::Zeroizing<String>> {
-    let id = format!("dropy-{req_id}");
+    let id = format!("droppy-{req_id}");
     let body = match image_b64 {
         Some(img) => {
             let value = serde_json::json!({
@@ -663,7 +663,7 @@ impl PiJob {
         };
         let reader_cancel = Arc::clone(&cancel);
         let reader = match std::thread::Builder::new()
-            .name("dropy-pi-rpc".into())
+            .name("droppy-pi-rpc".into())
             .spawn(move || {
                 let mut line_buf = Vec::new();
                 let mut err_buf = Vec::new();
@@ -894,7 +894,7 @@ impl PiJob {
     pub fn kill_async(self) {
         // If spawning fails, `self` is dropped here and `Drop` runs the same cleanup.
         let _ = std::thread::Builder::new()
-            .name("dropy-stop".into())
+            .name("droppy-stop".into())
             .spawn(move || self.shutdown());
     }
 }
@@ -1396,14 +1396,14 @@ mod tests {
         );
         assert_eq!(
             parse_pi_line(
-                r#"{"id":"dropy-1","type":"response","command":"prompt","success":false,"error":"bad image"}"#,
+                r#"{"id":"droppy-1","type":"response","command":"prompt","success":false,"error":"bad image"}"#,
                 &mut saw_none
             ),
             vec![Event::Failed("bad image".into())]
         );
         assert_eq!(
             parse_pi_line(
-                r#"{"id":"dropy-1","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#,
+                r#"{"id":"droppy-1","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}"#,
                 &mut saw_none
             ),
             vec![Event::Done]

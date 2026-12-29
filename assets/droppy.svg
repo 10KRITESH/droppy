@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-<title>Dropy · Glass Pip</title>
+<title>droppy · Glass Pip</title>
 <defs>
 <path id="drop" d="M119 46C154 46 183 34 205 19C215 12 225 17 225 30V127C225 185 181 228 119 228A91 91 0 0 1 119 46Z"/>
 <linearGradient id="base" x1="26%" y1="10%" x2="68%" y2="98%">

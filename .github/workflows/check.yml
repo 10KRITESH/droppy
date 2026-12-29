@@ -14,7 +14,7 @@ jobs:
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
   settings:
-    name: Settings (dropy-settings)
+    name: Settings (droppy-settings)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

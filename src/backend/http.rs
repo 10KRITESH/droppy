@@ -24,7 +24,7 @@ const MAX_REPLY_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 4096;
 const MAX_ERROR_BODY_BYTES: usize = 8192;
 const MAX_META_BYTES: usize = 256 * 1024;
-const STATUS_MARKER: &str = "__DROPY_HTTP_STATUS__:";
+const STATUS_MARKER: &str = "__DROPPY_HTTP_STATUS__:";
 
 /// Quote a value safely for `curl -K -` config syntax.
 /// Rejects NUL, CR, and LF so config directives and headers cannot be injected.

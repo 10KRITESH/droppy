@@ -246,7 +246,7 @@ impl Settings {
                     .child(list)
                     .child(hint(
                         cx,
-                        "Press Ctrl + P in Dropy to pick a saved prompt. Prompts insert into your draft for review and never auto-send.",
+                        "Press Ctrl + P in droppy to pick a saved prompt. Prompts insert into your draft for review and never auto-send.",
                     )),
             )
     }

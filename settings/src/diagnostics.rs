@@ -29,7 +29,7 @@ const DEPS: [&str; 10] = [
     "secret-tool",
 ];
 
-pub(crate) const HYPR_BLUR_RULE: &str = r#"hl.layer_rule({ name = "dropy-blur", match = { namespace = "^dropy$" }, blur = true, ignore_alpha = 0.05 })"#;
+pub(crate) const HYPR_BLUR_RULE: &str = r#"hl.layer_rule({ name = "droppy-blur", match = { namespace = "^droppy$" }, blur = true, ignore_alpha = 0.05 })"#;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BlurStatus {
@@ -169,7 +169,7 @@ fn hypr_user_lua_path() -> Option<PathBuf> {
 }
 
 fn detect_hypr_blur(content: &str) -> bool {
-    let mut in_dropy_rule = false;
+    let mut in_droppy_rule = false;
     for raw in content.lines() {
         let line = raw
             .split("--")
@@ -180,17 +180,17 @@ fn detect_hypr_blur(content: &str) -> bool {
         if line.is_empty() {
             continue;
         }
-        if line.contains("dropy") && line.contains("blur") {
+        if line.contains("droppy") && line.contains("blur") {
             return true;
         }
         if line.contains("layer_rule") || line.contains("layerrule") {
-            in_dropy_rule = line.contains("dropy");
-        } else if in_dropy_rule {
+            in_droppy_rule = line.contains("droppy");
+        } else if in_droppy_rule {
             if line.contains("blur") {
                 return true;
             }
             if line.contains('}') {
-                in_dropy_rule = false;
+                in_droppy_rule = false;
             }
         }
     }
@@ -222,7 +222,7 @@ fn check_hypr_blur() -> BlurStatus {
 }
 
 fn log_path() -> Option<PathBuf> {
-    Some(config::state_dir()?.join("dropy.log"))
+    Some(config::state_dir()?.join("droppy.log"))
 }
 
 fn model_path() -> Option<PathBuf> {
@@ -466,11 +466,11 @@ impl Settings {
                 Tag::secondary().outline().small().child("Checking"),
             ),
             BlurStatus::Active => (
-                "A dropy blur layer rule was detected in user.lua.".to_owned(),
+                "A droppy blur layer rule was detected in user.lua.".to_owned(),
                 Tag::success().outline().small().child("Active"),
             ),
             BlurStatus::NotConfigured => (
-                "No dropy blur layer rule found in ~/.config/hypr/user.lua.".to_owned(),
+                "No droppy blur layer rule found in ~/.config/hypr/user.lua.".to_owned(),
                 Tag::warning().outline().small().child("Not configured"),
             ),
             BlurStatus::MissingFile => (
@@ -542,8 +542,8 @@ impl Settings {
             );
 
         let log_size_desc = match self.diag.log_bytes {
-            Some(bytes) if bytes > 0 => format!("Truncate dropy.log ({bytes} bytes)."),
-            _ => "dropy.log is empty or not created yet.".to_owned(),
+            Some(bytes) if bytes > 0 => format!("Truncate droppy.log ({bytes} bytes)."),
+            _ => "droppy.log is empty or not created yet.".to_owned(),
         };
 
         let reset_control = if self.reset_confirm {
@@ -592,7 +592,7 @@ impl Settings {
             .child(row_item(
                 cx,
                 "Config folder",
-                Some("Open ~/.config/dropy in your file manager."),
+                Some("Open ~/.config/droppy in your file manager."),
                 Button::new("open-config-dir")
                     .outline()
                     .small()
@@ -629,7 +629,7 @@ impl Settings {
             .child(row_item(
                 cx,
                 "Clear logs",
-                Some("Truncate ~/.local/state/dropy/dropy.log safely."),
+                Some("Truncate ~/.local/state/droppy/droppy.log safely."),
                 h_flex().gap_2().child(hint(cx, log_size_desc)).child(
                     Button::new("clear-logs")
                         .outline()
@@ -640,7 +640,7 @@ impl Settings {
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.run_diag_action(cx, || {
                                 clear_log_file()?;
-                                Ok("Cleared dropy.log".into())
+                                Ok("Cleared droppy.log".into())
                             });
                         })),
                 ),
@@ -649,7 +649,7 @@ impl Settings {
             .child(row_item(
                 cx,
                 "Clear saved model",
-                Some("Remove ~/.local/state/dropy/model.json (AGY’s saved model picker state) so AGY uses its default model."),
+                Some("Remove ~/.local/state/droppy/model.json (AGY’s saved model picker state) so AGY uses its default model."),
                 Button::new("clear-model")
                     .outline()
                     .small()

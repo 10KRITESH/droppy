@@ -287,11 +287,15 @@ impl State {
                 k::KEY_Page_Down => self.scroll(7),
                 k::KEY_Left => d.step(false, shift),
                 k::KEY_Right => d.step(true, shift),
-                k::KEY_Up | k::KEY_Down => d.move_to(
-                    self.layout
-                        .vertical(d, if sym == k::KEY_Up { -1. } else { 1. }),
-                    shift,
-                ),
+                k::KEY_Up | k::KEY_Down => {
+                    let older = sym == k::KEY_Up;
+                    let next = self.layout.vertical(d, if older { -1. } else { 1. });
+                    if !shift && next == d.cursor && self.layout.at_draft_edge(d, older) {
+                        self.app.ui.browse_prompt(older, now);
+                    } else {
+                        d.move_to(next, shift);
+                    }
+                }
                 k::KEY_Home => d.move_to(0, shift),
                 k::KEY_End => d.move_to(d.text.len(), shift),
                 k::KEY_BackSpace if d.text.is_empty() && self.app.ui.attachment.visible() => {
@@ -316,7 +320,7 @@ impl State {
         {
             for (i, t) in self.layout.copy_targets.iter().enumerate() {
                 if x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h {
-                    return Hit::CopyCode(i);
+                    return Hit::CopyBlock(i);
                 }
             }
             for (i, l) in self.layout.link_targets.iter().enumerate() {
@@ -328,6 +332,11 @@ impl State {
         let hit = self.bounds.hit(x, y);
         if hit == Hit::AutoApprove
             && (!self.app.ui.approval_available() || self.app.ui.moving(Instant::now()))
+        {
+            return Hit::None;
+        }
+        if hit == Hit::Sandbox
+            && (!self.app.ui.sandbox_available() || self.app.ui.moving(Instant::now()))
         {
             return Hit::None;
         }
@@ -351,6 +360,7 @@ impl State {
                         Hit::Draft => cursor::Shape::Text,
                         Hit::Model
                         | Hit::AutoApprove
+                        | Hit::Sandbox
                         | Hit::Approve
                         | Hit::ApproveAlways
                         | Hit::Deny
@@ -363,7 +373,7 @@ impl State {
                         | Hit::Expand
                         | Hit::Close
                         | Hit::Send
-                        | Hit::CopyCode(_)
+                        | Hit::CopyBlock(_)
                         | Hit::Link(_)
                         | Hit::Details => cursor::Shape::Pointer,
                         Hit::Transcript => cursor::Shape::Default,
@@ -443,6 +453,14 @@ impl State {
                             "approval: safe"
                         });
                     }
+                    Hit::Sandbox if !self.app.ui.chat.waiting => {
+                        self.app.set_sandbox(!self.app.ui.sandbox);
+                        crate::log::line(if self.app.ui.sandbox {
+                            "sandbox: enabled"
+                        } else {
+                            "sandbox: disabled"
+                        });
+                    }
                     Hit::Approve | Hit::ApproveAlways | Hit::Deny => {
                         if !self.app.ui.moving(now)
                             && self.pressed_approval
@@ -483,12 +501,12 @@ impl State {
                     Hit::ClearAttachment => {
                         self.app.ui.attachment = Attachment::None;
                     }
-                    Hit::CopyCode(idx) => {
+                    Hit::CopyBlock(idx) => {
                         if let Some(target) = self.layout.copy_targets.get(idx)
                             && let Err(msg) = CopyJob::start(
                                 &mut self.app.copy,
-                                &target.code,
-                                Action::Code(idx, target.code.clone()),
+                                &target.text,
+                                Action::Block(idx, target.text.clone()),
                             )
                         {
                             self.app.ui.notify(msg);

@@ -819,7 +819,7 @@ impl Settings {
                 None => s.model.as_deref().filter(|m| *m != "default"),
             });
             let desc = if active_model.is_some() {
-                "Change models inside Dropy with Ctrl+M."
+                "Change models inside droppy with Ctrl+M."
             } else {
                 "AGY uses the in-overlay Ctrl+M model picker."
             };

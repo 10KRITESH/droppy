@@ -1,4 +1,4 @@
-// A single AGY stream carries every turn until Dropy closes, the user
+// A single AGY stream carries every turn until droppy closes, the user
 // changes model/approval mode, or the process stops. Never resume an unrelated global chat.
 use anyhow::{Context, Result, bail};
 use rustix::{
@@ -43,14 +43,14 @@ const ALLOWED_ENV_EXACT: &[&str] = &[
 ];
 
 fn workspace(dir: &Path) -> Result<PathBuf> {
-    if !dir.is_absolute() || !dir.join(".agents/agents/dropy-chat.md").is_file() {
-        bail!("Expected an absolute Dropy workspace containing .agents/agents/dropy-chat.md");
+    if !dir.is_absolute() || !dir.join(".agents/agents/droppy-chat.md").is_file() {
+        bail!("Expected an absolute droppy workspace containing .agents/agents/droppy-chat.md");
     }
     Ok(dir.canonicalize()?)
 }
 
 fn app_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("DROPY_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("DROPPY_DIR").filter(|v| !v.is_empty()) {
         return workspace(Path::new(&dir));
     }
     let exe = std::env::current_exe()?;
@@ -58,7 +58,7 @@ fn app_dir() -> Result<PathBuf> {
         .skip(1)
         .take(4)
         .find_map(|dir| workspace(dir).ok())
-        .context("Missing Dropy agent definition. Set DROPY_DIR to the installation root.")
+        .context("Missing droppy agent definition. Set DROPPY_DIR to the installation root.")
 }
 
 pub(crate) fn filter_env(cmd: &mut Command) {
@@ -86,8 +86,11 @@ pub fn command() -> Result<Command> {
     Ok(cmd)
 }
 
-fn configure(cmd: &mut Command, auto_approve: bool) {
-    cmd.args(["acp", "--agent", "dropy-chat", "--sandbox"]);
+fn configure(cmd: &mut Command, auto_approve: bool, sandbox: bool) {
+    cmd.args(["acp", "--agent", "droppy-chat"]);
+    if sandbox {
+        cmd.arg("--sandbox");
+    }
     if auto_approve {
         cmd.arg("--dangerously-skip-permissions");
     }
@@ -151,7 +154,7 @@ pub fn terminate_group(child: Child, wait_inline: bool) {
     } else {
         // Spawn failure drops the closure, which still kills and reaps the child.
         let _ = std::thread::Builder::new()
-            .name("dropy-reap".into())
+            .name("droppy-reap".into())
             .spawn(finish);
     }
 }
@@ -353,12 +356,17 @@ pub enum Event {
 }
 
 impl Job {
-    pub fn start(model: &str, conversation: Option<&str>, auto_approve: bool) -> Result<Self> {
+    pub fn start(
+        model: &str,
+        conversation: Option<&str>,
+        auto_approve: bool,
+        sandbox: bool,
+    ) -> Result<Self> {
         if !crate::models::validate_id(model) {
             bail!("Invalid model identifier");
         }
         let mut cmd = command()?;
-        configure(&mut cmd, auto_approve);
+        configure(&mut cmd, auto_approve, sandbox);
         let dir = cmd
             .get_current_dir()
             .context("Missing workspace")?
@@ -593,7 +601,7 @@ mod tests {
         assert!(workspace(dir.path()).is_err());
         let path = dir.path().join(".agents/agents");
         std::fs::create_dir_all(&path).unwrap();
-        std::fs::write(path.join("dropy-chat.md"), "synthetic").unwrap();
+        std::fs::write(path.join("droppy-chat.md"), "synthetic").unwrap();
         assert_eq!(
             workspace(dir.path()).unwrap(),
             dir.path().canonicalize().unwrap()
@@ -615,19 +623,35 @@ mod tests {
     #[test]
     fn arguments() {
         let mut cmd = Command::new("agy");
-        configure(&mut cmd, false);
+        configure(&mut cmd, false, true);
         let args: Vec<_> = cmd.get_args().collect();
-        assert_eq!(args, ["acp", "--agent", "dropy-chat", "--sandbox"]);
+        assert_eq!(args, ["acp", "--agent", "droppy-chat", "--sandbox"]);
         let mut cmd = Command::new("agy");
-        configure(&mut cmd, true);
+        configure(&mut cmd, true, true);
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(
             args,
             [
                 "acp",
                 "--agent",
-                "dropy-chat",
+                "droppy-chat",
                 "--sandbox",
+                "--dangerously-skip-permissions"
+            ]
+        );
+        let mut cmd = Command::new("agy");
+        configure(&mut cmd, false, false);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["acp", "--agent", "droppy-chat"]);
+        let mut cmd = Command::new("agy");
+        configure(&mut cmd, true, false);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "acp",
+                "--agent",
+                "droppy-chat",
                 "--dangerously-skip-permissions"
             ]
         );
@@ -642,8 +666,8 @@ mod tests {
     }
     #[test]
     fn rejects_invalid_model_before_spawn() {
-        assert!(Job::start("--dangerously-skip-permissions", None, false).is_err());
-        assert!(Job::start("", None, false).is_err());
+        assert!(Job::start("--dangerously-skip-permissions", None, false, true).is_err());
+        assert!(Job::start("", None, false, true).is_err());
     }
     #[test]
     fn bounds_stderr_tail() {
@@ -671,7 +695,7 @@ mod tests {
     fn live_image_and_resume() {
         use base64::Engine;
         let model = "gemini-helium-low";
-        let mut job = Job::start(model, None, false).unwrap();
+        let mut job = Job::start(model, None, false, true).unwrap();
         let mut jpg = Vec::new();
         let row: Vec<u8> = [[0, 0, 255], [255, 255, 0], [255, 0, 255]]
             .into_iter()
@@ -713,7 +737,7 @@ mod tests {
             );
             if i == 0 {
                 drop(job);
-                job = Job::start(model, Some(id.as_deref().unwrap()), false).unwrap();
+                job = Job::start(model, Some(id.as_deref().unwrap()), false, true).unwrap();
                 job.send("Repeat the three colors from your previous answer in order. No tools.")
                     .unwrap();
             }

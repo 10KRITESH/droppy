@@ -13,6 +13,7 @@ pub enum Kind {
     Waiting,
     Error,
     Details,
+    CopyButton,
 }
 
 #[derive(Clone)]
@@ -28,14 +29,43 @@ pub struct Block {
     pub kind: Kind,
     pub rows: Vec<Vec<SpanPiece>>,
     pub(super) code_lines: Vec<std::ops::Range<usize>>,
-    pub raw_code: Option<Arc<str>>,
+    pub raw_text: Option<Arc<str>>,
     pub width: f32,
     pub top: f32,
 }
 
 impl Block {
+    pub const COPY_GAP: f32 = 2.;
+    pub const COPY_SIZE: f32 = 18.;
+    pub fn history_gap(&self, index: usize) -> f32 {
+        if self.kind == Kind::CopyButton {
+            Self::COPY_GAP
+        } else if index <= 1 {
+            14.
+        } else {
+            10.
+        }
+    }
+
+    pub fn append_copy(blocks: &mut Vec<Self>, top: &mut f32, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        *top += Self::COPY_GAP;
+        let button = Block {
+            kind: Kind::CopyButton,
+            rows: Vec::new(),
+            code_lines: Vec::new(),
+            raw_text: Some(Arc::from(text)),
+            width: Self::COPY_SIZE,
+            top: *top,
+        };
+        *top += button.height();
+        blocks.push(button);
+    }
     pub fn height(&self) -> f32 {
         match self.kind {
+            Kind::CopyButton => Self::COPY_SIZE,
             Kind::Question => self.rows.len() as f32 * 21. + 12.,
             Kind::CodeBlock => self.code_lines.len() as f32 * 19. + 30.,
             _ => self.rows.len() as f32 * 21.,
@@ -349,7 +379,7 @@ pub fn build_doc_blocks_with_width(
                         kind: Kind::Answer,
                         rows,
                         code_lines: Vec::new(),
-                        raw_code: None,
+                        raw_text: None,
                         width,
                         top,
                     },
@@ -365,7 +395,7 @@ pub fn build_doc_blocks_with_width(
                         kind: Kind::CodeBlock,
                         rows: Vec::new(),
                         code_lines: lines,
-                        raw_code: Some(code),
+                        raw_text: Some(code),
                         width: code_w,
                         top,
                     },
@@ -400,7 +430,7 @@ pub fn build_doc_blocks_with_width(
             kind: Kind::Answer,
             rows,
             code_lines: Vec::new(),
-            raw_code: None,
+            raw_text: None,
             width,
             top,
         };
@@ -451,7 +481,7 @@ pub fn build_plain_block_with_width(
         kind,
         rows,
         code_lines: Vec::new(),
-        raw_code: None,
+        raw_text: None,
         width,
         top,
     }
@@ -468,7 +498,7 @@ mod tests {
         let (blocks, _) = build_doc_blocks(&mut f, &fenced, 0.);
         let total_cost: usize = blocks.iter().map(block_cost).sum();
         assert!(total_cost <= 2048);
-        assert!(blocks.iter().all(|b| b.raw_code.is_none()));
+        assert!(blocks.iter().all(|b| b.raw_text.is_none()));
         let plain = build_plain_block(&mut f, Kind::Details, &"a".repeat(80_000), 0.);
         assert!(plain.rows.len() <= 2048);
         assert_eq!(

@@ -222,7 +222,7 @@ impl Settings {
                                 .child(self.toggle_row(
                                     "start-expanded",
                                     "Always expand on open",
-                                    "When off, Dropy restores the previous compact or expanded state.",
+                                    "When off, droppy restores the previous compact or expanded state.",
                                     cfg.start_expanded,
                                     |s, v| s.draft.start_expanded = v,
                                     cx,
@@ -231,7 +231,7 @@ impl Settings {
                                 .child(self.toggle_row(
                                     "new-chat-on-open",
                                     "New chat on open",
-                                    "Starts a fresh conversation each time you open Dropy.",
+                                    "Starts a fresh conversation each time you open droppy.",
                                     cfg.new_chat_on_open,
                                     |s, v| s.draft.new_chat_on_open = v,
                                     cx,
@@ -563,7 +563,7 @@ impl Settings {
                     ("Remove attachment", "Ctrl + Shift + X"),
                     ("Copy last answer", "Ctrl + Shift + C"),
                     (escape_label, "Esc"),
-                    ("Quit Dropy", "Ctrl + Q"),
+                    ("Quit droppy", "Ctrl + Q"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -864,7 +864,7 @@ impl Settings {
                                         .child(task_tag),
                                 )
                                 .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                    "Stops any running reply or pending approval in Dropy.",
+                                    "Stops any running reply or pending approval in droppy.",
                                 )),
                         )
                         .child(

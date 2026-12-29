@@ -348,26 +348,43 @@ pub fn header(
         let supports_approvals = ui.provider_kind.supports_approvals();
         let badge_w = b.badge_width();
         let badge_x = right - 92. - badge_w;
+        let sandbox_x = badge_x - 38.;
         let local_pill_w = if !supports_approvals && ui.provider_local {
             text_width(f, "Local", 11.5) + 14.
         } else {
             0.
         };
         let right_edge = if supports_approvals {
-            badge_x - 16.
+            sandbox_x - 10.
         } else if ui.provider_local {
             right - 92. - local_pill_w - 12.
         } else {
             right - 92.
         };
         let notice_w = if supports_approvals {
-            (b.w - 286.).max(80.)
+            (sandbox_x - 10. - x).max(60.)
         } else {
             (right_edge - x).max(80.)
         };
         if let Some((message, _)) = ui.notice {
             let (text, _) = fitted(f, message, 13., notice_w);
             label(p, f, &text, x, cy + 4., 13., &paint(s.blue, t));
+        } else if ui.hover == Hit::Sandbox && ui.sandbox_available() {
+            let (msg, color) = if ui.sandbox {
+                ("Sandbox on · click to disable", s.blue)
+            } else {
+                ("Sandbox off · click to enable", s.warning())
+            };
+            let (text, _) = fitted(f, msg, 12.5, notice_w);
+            label(p, f, &text, x, cy + 4., 12.5, &paint(color, t * 0.95));
+        } else if ui.hover == Hit::AutoApprove && ui.approval_available() {
+            let (msg, color) = if ui.auto_approve {
+                ("Auto-approve · click for safe mode", s.warning())
+            } else {
+                ("Safe mode · click to skip prompts", s.blue)
+            };
+            let (text, _) = fitted(f, msg, 12.5, notice_w);
+            label(p, f, &text, x, cy + 4., 12.5, &paint(color, t * 0.95));
         } else if let Some(url) = &ui.hovered_url {
             let (text, _) = fitted(f, url, 12.5, notice_w);
             label(p, f, &text, x, cy + 4., 12.5, &paint(s.blue, t * 0.9));
@@ -453,41 +470,242 @@ pub fn header(
             }
         }
         if supports_approvals {
-            let pill = round(badge_x - 8., cy - 13., badge_w + 6., 26., 10.);
-            if ui.hover == Hit::AutoApprove && ui.approval_available() {
-                fill(p, &pill, &paint(s.ink, t * 0.085));
-            } else if ui.auto_approve {
-                stroke(p, &pill, &paint(s.warning(), t * 0.28), 1.);
+            let draw_chip = |p: &mut Pixmap,
+                             rect_x: f32,
+                             rect_w: f32,
+                             elevated: bool,
+                             enabled: bool,
+                             hot: bool,
+                             down: bool| {
+                let r = round(rect_x, cy - 13., rect_w, 26., 13.);
+                let (rgb, fill_a, rim_a) = if elevated {
+                    let fa = if down {
+                        0.28
+                    } else if hot {
+                        0.21
+                    } else {
+                        0.13
+                    };
+                    let ra = if down {
+                        0.68
+                    } else if hot {
+                        0.58
+                    } else {
+                        0.42
+                    };
+                    (s.warning(), fa, ra)
+                } else if !enabled {
+                    (s.ink, 0.03, 0.08)
+                } else {
+                    let fa = if down {
+                        0.18
+                    } else if hot {
+                        0.115
+                    } else {
+                        0.055
+                    };
+                    let ra = if down {
+                        0.32
+                    } else if hot {
+                        0.24
+                    } else {
+                        0.13
+                    };
+                    (s.ink, fa, ra)
+                };
+                if elevated && enabled {
+                    let glow = round(rect_x - 1., cy - 14., rect_w + 2., 28., 14.);
+                    fill(
+                        p,
+                        &glow,
+                        &paint(s.warning(), t * if hot { 0.10 } else { 0.05 }),
+                    );
+                }
+                fill(p, &r, &paint(rgb, t * fill_a));
+                // Subtle top specular sheen for tactile glass depth.
+                if enabled && !down {
+                    let sheen = round(rect_x + 4., cy - 12., (rect_w - 8.).max(2.), 1.5, 0.75);
+                    fill(
+                        p,
+                        &sheen,
+                        &paint(
+                            if elevated {
+                                s.warning()
+                            } else {
+                                [255, 255, 255]
+                            },
+                            t * if elevated { 0.16 } else { 0.09 },
+                        ),
+                    );
+                }
+                stroke(p, &r, &paint(rgb, t * rim_a), 1.);
+            };
+
+            // Compact sandbox padlock capsule sits immediately left of the approval pill.
+            let sb_enabled = ui.sandbox_available();
+            let sb_hot = ui.hover == Hit::Sandbox && sb_enabled;
+            let sb_down = sb_hot && ui.pressed == Hit::Sandbox;
+            draw_chip(p, sandbox_x, 26., !ui.sandbox, sb_enabled, sb_hot, sb_down);
+            let lock_alpha = if !sb_enabled {
+                0.42
+            } else if sb_down || sb_hot {
+                0.98
+            } else if ui.sandbox {
+                if s.material.is_some() { 0.88 } else { 0.68 }
+            } else {
+                0.96
+            };
+            let lock_paint = if ui.sandbox {
+                paint(s.ink, t * lock_alpha)
+            } else {
+                paint(s.warning(), t * lock_alpha)
+            };
+            let lx = sandbox_x + 13.;
+            let shift_y = if sb_down { 0.5 } else { 0. };
+            let body = round(lx - 4.8, cy - 0.6 + shift_y, 9.6, 7.2, 2.2);
+            fill(
+                p,
+                &body,
+                &paint(
+                    if ui.sandbox { s.ink } else { s.warning() },
+                    t * lock_alpha * if ui.sandbox { 0.16 } else { 0.22 },
+                ),
+            );
+            stroke(p, &body, &lock_paint, 1.35);
+            let mut shackle = PathBuilder::new();
+            if ui.sandbox {
+                shackle.move_to(lx - 2.8, cy - 0.6 + shift_y);
+                shackle.line_to(lx - 2.8, cy - 3.6 + shift_y);
+                shackle.cubic_to(
+                    lx - 2.8,
+                    cy - 6.8 + shift_y,
+                    lx + 2.8,
+                    cy - 6.8 + shift_y,
+                    lx + 2.8,
+                    cy - 3.6 + shift_y,
+                );
+                shackle.line_to(lx + 2.8, cy - 0.6 + shift_y);
+            } else {
+                // Smooth lifted open shackle makes the unlocked state instantly unmistakable.
+                shackle.move_to(lx - 2.8, cy - 0.6 + shift_y);
+                shackle.line_to(lx - 2.8, cy - 4.8 + shift_y);
+                shackle.cubic_to(
+                    lx - 2.8,
+                    cy - 8.1 + shift_y,
+                    lx + 2.8,
+                    cy - 8.1 + shift_y,
+                    lx + 2.8,
+                    cy - 4.8 + shift_y,
+                );
             }
+            if let Some(path) = shackle.finish() {
+                stroke(p, &path, &lock_paint, 1.35);
+            }
+            if let Some(dot) = PathBuilder::from_circle(lx, cy + 3.0 + shift_y, 1.15) {
+                fill(p, &dot, &lock_paint);
+            }
+
+            // Approval mode capsule ("Safe mode" / "Auto-approve").
+            let ap_enabled = ui.approval_available();
+            let ap_hot = ui.hover == Hit::AutoApprove && ap_enabled;
+            let ap_down = ap_hot && ui.pressed == Hit::AutoApprove;
+            let pill_x = badge_x - 8.;
+            let pill_w = badge_w + 6.;
+            draw_chip(
+                p,
+                pill_x,
+                pill_w,
+                ui.auto_approve,
+                ap_enabled,
+                ap_hot,
+                ap_down,
+            );
+            let ap_shift = if ap_down { 0.5 } else { 0. };
             if ui.auto_approve {
-                let auto = paint(s.warning(), t * 0.95);
+                let aa = if !ap_enabled { 0.52 } else { 0.98 };
+                let auto = paint(s.warning(), t * aa);
                 let mut bolt = PathBuilder::new();
-                bolt.move_to(badge_x + 7., cy - 7.);
-                bolt.line_to(badge_x, cy + 1.);
-                bolt.line_to(badge_x + 4., cy + 1.);
-                bolt.line_to(badge_x + 2., cy + 7.);
-                bolt.line_to(badge_x + 10., cy - 2.);
-                bolt.line_to(badge_x + 6., cy - 2.);
+                let bx = badge_x + 2.;
+                bolt.move_to(bx + 6.5, cy - 6.2 + ap_shift);
+                bolt.line_to(bx + 0.5, cy + 0.8 + ap_shift);
+                bolt.line_to(bx + 4.2, cy + 0.8 + ap_shift);
+                bolt.line_to(bx + 2.5, cy + 6.2 + ap_shift);
+                bolt.line_to(bx + 9.2, cy - 1.2 + ap_shift);
+                bolt.line_to(bx + 5.5, cy - 1.2 + ap_shift);
                 bolt.close();
                 if let Some(path) = bolt.finish() {
                     fill(p, &path, &auto);
                 }
-                label(p, f, "Auto-approve", badge_x + 15., cy + 4., 12.5, &auto);
+                let (_, lw) = fitted(f, "Auto-approve", 12.2, badge_w - 22.);
+                let tx = badge_x + 15. + ((badge_w - 22. - lw).max(0.) * 0.5);
+                label(p, f, "Auto-approve", tx, cy + 4.2 + ap_shift, 12.2, &auto);
             } else {
-                let safe = paint(s.ink, t * if s.material.is_some() { 0.8 } else { 0.5 });
+                let sa = if !ap_enabled {
+                    0.42
+                } else if ap_down || ap_hot {
+                    0.96
+                } else if s.material.is_some() {
+                    0.86
+                } else {
+                    0.66
+                };
+                let safe = paint(s.ink, t * sa);
                 let mut shield = PathBuilder::new();
-                let sx = badge_x + 4.;
-                shield.move_to(sx + 5., cy - 6.5);
-                shield.line_to(sx + 10., cy - 4.5);
-                shield.line_to(sx + 9.5, cy + 1.5);
-                shield.line_to(sx + 5., cy + 6.5);
-                shield.line_to(sx + 0.5, cy + 1.5);
-                shield.line_to(sx, cy - 4.5);
+                let sx = badge_x + 2.5;
+                shield.move_to(sx + 5., cy - 6.2 + ap_shift);
+                shield.cubic_to(
+                    sx + 7.2,
+                    cy - 6.2 + ap_shift,
+                    sx + 9.6,
+                    cy - 5.2 + ap_shift,
+                    sx + 9.8,
+                    cy - 4.4 + ap_shift,
+                );
+                shield.line_to(sx + 9.4, cy + 0.8 + ap_shift);
+                shield.cubic_to(
+                    sx + 9.1,
+                    cy + 3.6 + ap_shift,
+                    sx + 6.9,
+                    cy + 5.5 + ap_shift,
+                    sx + 5.,
+                    cy + 6.4 + ap_shift,
+                );
+                shield.cubic_to(
+                    sx + 3.1,
+                    cy + 5.5 + ap_shift,
+                    sx + 0.9,
+                    cy + 3.6 + ap_shift,
+                    sx + 0.6,
+                    cy + 0.8 + ap_shift,
+                );
+                shield.line_to(sx + 0.2, cy - 4.4 + ap_shift);
+                shield.cubic_to(
+                    sx + 0.4,
+                    cy - 5.2 + ap_shift,
+                    sx + 2.8,
+                    cy - 6.2 + ap_shift,
+                    sx + 5.,
+                    cy - 6.2 + ap_shift,
+                );
                 shield.close();
                 if let Some(path) = shield.finish() {
-                    stroke(p, &path, &safe, 1.3);
+                    fill(p, &path, &paint(s.ink, t * sa * 0.14));
+                    stroke(p, &path, &safe, 1.25);
                 }
-                label(p, f, "Safe mode", sx + 16., cy + 4., 12.5, &safe);
+                // Tiny checkmark inside shield signals active protection.
+                line(
+                    p,
+                    &[
+                        (sx + 3.0, cy + 0.2 + ap_shift),
+                        (sx + 4.4, cy + 1.8 + ap_shift),
+                        (sx + 7.1, cy - 1.5 + ap_shift),
+                    ],
+                    1.2,
+                    &safe,
+                );
+                let (_, lw) = fitted(f, "Safe mode", 12.2, badge_w - 22.);
+                let tx = badge_x + 16. + ((badge_w - 22. - lw).max(0.) * 0.5);
+                label(p, f, "Safe mode", tx, cy + 4.2 + ap_shift, 12.2, &safe);
             }
         } else if ui.provider_local {
             let pill_x = right - 92. - local_pill_w;

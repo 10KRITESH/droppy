@@ -39,7 +39,7 @@ impl View {
         anchor: crate::config::Anchor,
     ) -> Result<Self> {
         let fd = memfd_create(
-            "dropy-pixels",
+            "droppy-pixels",
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
         )?;
         ftruncate(&fd, (2 * BYTES) as u64)?;
@@ -65,8 +65,14 @@ impl View {
         });
         pool.destroy();
         let surface = comp.create_surface(q, ());
-        let panel =
-            manager.get_layer_surface(&surface, None, shell::Layer::Overlay, "dropy".into(), q, ());
+        let panel = manager.get_layer_surface(
+            &surface,
+            None,
+            shell::Layer::Overlay,
+            "droppy".into(),
+            q,
+            (),
+        );
         let (top, bottom) = placement_margins(margin_top, anchor);
         panel.set_anchor(layer_anchor(anchor));
         panel.set_exclusive_zone(-1);

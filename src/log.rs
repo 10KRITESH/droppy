@@ -1,4 +1,4 @@
-// Tiny capped diagnostic log in ~/.local/state/dropy/dropy.log.
+// Tiny capped diagnostic log in ~/.local/state/droppy/droppy.log.
 // Never log prompt text, drafts, model outputs, or screenshot contents.
 use rustix::fs::OFlags;
 use std::{
@@ -17,7 +17,7 @@ pub fn line(message: &str) {
     let Some(dir) = crate::config::state_dir() else {
         return;
     };
-    write_line(&dir.join("dropy.log"), message);
+    write_line(&dir.join("droppy.log"), message);
 }
 
 fn write_line(path: &Path, message: &str) {
@@ -82,7 +82,7 @@ mod tests {
     fn rotates_and_strips_control_chars() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_owned();
-        let path = dir.join("dropy.log");
+        let path = dir.join("droppy.log");
         write_line(&path, "hello\nworld\x07\u{202E}\u{2066}!");
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("helloworld!"));
@@ -100,8 +100,8 @@ mod tests {
         // Blocked rotation target (nonempty dir at log.1) must stop appending.
         let blocked = dir.join("blocked");
         fs::create_dir_all(&blocked).unwrap();
-        let b_log = blocked.join("dropy.log");
-        let b_rot = blocked.join("dropy.log.1");
+        let b_log = blocked.join("droppy.log");
+        let b_rot = blocked.join("droppy.log.1");
         fs::create_dir_all(b_rot.join("keep")).unwrap();
         fs::write(&b_log, vec![b'x'; MAX_LOG_BYTES as usize]).unwrap();
         write_line(&b_log, "must not append");

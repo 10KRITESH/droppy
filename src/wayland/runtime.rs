@@ -20,17 +20,17 @@ impl State {
             self.app.ui.notify("Settings is already open");
             return;
         }
-        let Ok(path) = std::env::current_exe().map(|exe| exe.with_file_name("dropy-settings"))
+        let Ok(path) = std::env::current_exe().map(|exe| exe.with_file_name("droppy-settings"))
         else {
-            self.app.ui.notify("Cannot locate Dropy Settings");
+            self.app.ui.notify("Cannot locate droppy settings");
             return;
         };
         if !path.is_file() {
-            self.app.ui.notify("Dropy Settings is not installed");
+            self.app.ui.notify("droppy settings is not installed");
             return;
         }
         // Keep the independent settings window alive if the overlay exits.
-        match Worker::spawn("dropy-settings", move || {
+        match Worker::spawn("droppy-settings", move || {
             Command::new(path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -41,7 +41,7 @@ impl State {
                 self.settings = Some(worker);
                 self.dismiss(now);
             }
-            Err(_) => self.app.ui.notify("Cannot launch Dropy Settings"),
+            Err(_) => self.app.ui.notify("Cannot launch droppy settings"),
         }
     }
 
@@ -117,9 +117,9 @@ impl State {
         if self.notification.is_none()
             && let Some(text) = self.background_notice(view_present, waiting, approval)
         {
-            self.notification = Worker::spawn("dropy-notify", move || {
+            self.notification = Worker::spawn("droppy-notify", move || {
                 let mut cmd = Command::new("notify-send");
-                cmd.args(["--app-name=Dropy", "Dropy", text]);
+                cmd.args(["--app-name=droppy", "droppy", text]);
                 if crate::agy::run_stdout_bounded(cmd, 1024, Duration::from_secs(3)).is_err() {
                     crate::log::line("notifications: notify-send failed");
                 }

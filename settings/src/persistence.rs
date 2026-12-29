@@ -36,7 +36,7 @@ impl Config {
         let meta = dir.metadata()?;
         ensure!(
             meta.uid() == rustix::process::getuid().as_raw() && meta.mode() & 0o022 == 0,
-            "The Dropy configuration directory must be owned by you and writable only by you"
+            "The droppy configuration directory must be owned by you and writable only by you"
         );
         dir.try_lock()
             .context("Another settings window is saving")?;
@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn saves_privately_and_respects_limit_after_adding_defaults() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("dropy/config.toml");
+        let path = tmp.path().join("droppy/config.toml");
         let mut cfg = Config {
             appearance: Some(Appearance::default()),
             start_expanded: true,

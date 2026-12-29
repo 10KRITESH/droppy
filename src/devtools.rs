@@ -50,11 +50,11 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
             }
             89 => ui.submitted(now),
             102 => {
-                ui.chat.answer = "We’re chatting in Dropy.".into();
+                ui.chat.answer = "We’re chatting in droppy.".into();
                 ui.revision += 1;
             }
             113 => ui.answered(
-                "We’re chatting in Dropy. What’s on your mind?".into(),
+                "We’re chatting in droppy. What’s on your mind?".into(),
                 false,
             ),
             140 => ui.set_expanded(now, false),
@@ -75,7 +75,7 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
         if i == 129 {
             p.save_png(out_dir.join("expanded.png"))?
         }
-        if std::env::var_os("DROPY_PREVIEW_FRAMES").is_some_and(|v| v == "1") {
+        if std::env::var_os("DROPPY_PREVIEW_FRAMES").is_some_and(|v| v == "1") {
             p.save_png(out_dir.join(format!("frame{i}.png")))?
         }
     }

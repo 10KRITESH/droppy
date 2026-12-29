@@ -14,7 +14,7 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-const SERVICE_VALUE: &str = "dropy";
+const SERVICE_VALUE: &str = "droppy";
 const MAX_SECRET_BYTES: usize = 4096;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const ALLOWED_ENV: &[&str] = &[
@@ -316,7 +316,7 @@ pub fn lookup_cancellable(
 pub fn store(key_name: &str, secret: &str) -> Result<()> {
     crate::config::validate_key_name(key_name).map_err(|e| anyhow::anyhow!(e))?;
     validate_secret(secret)?;
-    let label = format!("Dropy API key ({key_name})");
+    let label = format!("droppy API key ({key_name})");
     let mut cmd = secret_tool_cmd();
     cmd.args([
         "store",
