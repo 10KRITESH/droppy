@@ -1,12 +1,33 @@
 use super::*;
+
+fn test_xkb_state() -> xkb::State {
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
+    xkb::State::new(&map)
+}
+
+#[test]
+fn axis_scroll_rejects_non_finite_values() {
+    let mut accum = 5.;
+    assert_eq!(dispatch::scroll_lines(&mut accum, f64::NAN), 0);
+    assert_eq!(accum, 5.);
+    assert_eq!(dispatch::scroll_lines(&mut accum, f64::INFINITY), 0);
+    assert_eq!(accum, 5.);
+    assert_eq!(dispatch::scroll_lines(&mut accum, 6.), 1);
+    assert!((accum - 1.).abs() < f32::EPSILON as f64);
+    accum = f64::MAX;
+    assert_eq!(dispatch::scroll_lines(&mut accum, f64::MAX), 0);
+    assert_eq!(accum, 0.);
+    assert_eq!(dispatch::scroll_lines(&mut accum, 200.), 6);
+    // Whole lines are drained even when the returned step is clamped, preventing ghost scrolling.
+    assert_eq!(accum, 0.);
+}
 #[test]
 fn keyboard_and_escape() {
     let mut style = Style::load();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, Instant::now()));
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    st.keyboard = Some(xkb::State::new(&map));
+    st.keyboard = Some(test_xkb_state());
     st.press(30);
     st.keyboard.as_mut().unwrap().update_mask(1, 0, 0, 0, 0, 0);
     st.press(28);
@@ -38,23 +59,28 @@ fn cut_only_deletes_the_confirmed_selection() {
 
 #[test]
 fn model_menu_navigation_preserves_draft() {
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let now = Instant::now();
     let mut st = State::new(Ui::new(style, now));
     st.app.ui.insert(now, "draft");
     st.app.ui.picker.groups =
         crate::models::parse("a-low A (Low)\na-high A (High)\nb-medium B (Medium)");
-    st.bounds = Bounds::new(1., 1.);
+    let data = crate::font::load().unwrap();
+    let mut f = crate::font::Font::new(&data).unwrap();
+    let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
     st.motion((st.bounds.x + 86.) as f64, (TOP + 30.) as f64);
     st.click(true);
     st.click(false);
     assert!(st.app.ui.picker.open);
-    st.bounds.menu = true;
-    st.bounds.h = 180.;
-    st.bounds.family_count = 2;
-    st.bounds.level_count = 2;
-    assert_eq!(st.bounds.hit(st.bounds.x + 400., TOP + 130.), Hit::Level(1));
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
+    assert!(st.bounds.menu);
+    assert_eq!(st.bounds.family_count, 2);
+    assert_eq!(st.bounds.level_count, 2);
+    let divider = st.bounds.x + st.bounds.picker_divider();
+    let level_x = divider + (st.bounds.x + st.bounds.w - divider) / 2.;
+    assert_eq!(st.bounds.hit(level_x, TOP + 130.), Hit::Level(1));
     st.app.ui.picker.right = true;
     st.app.ui.picker.step(1);
     assert_eq!(st.app.ui.picker.level, 1);
@@ -62,19 +88,22 @@ fn model_menu_navigation_preserves_draft() {
 }
 #[test]
 fn click_controls() {
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
-    let mut st = State::new(Ui::new(style, Instant::now()));
-    st.bounds = Bounds::new(1., 0.);
-    for offset in [67., 29.] {
-        st.motion(
-            (st.bounds.x + st.bounds.w - offset) as f64,
-            (TOP + 30.) as f64,
-        );
-        st.click(true);
-        st.click(false);
-    }
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(style, now));
+    let data = crate::font::load().unwrap();
+    let mut f = crate::font::Font::new(&data).unwrap();
+    let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
+    st.motion((st.bounds.x + st.bounds.w - 67.) as f64, (TOP + 30.) as f64);
+    st.click(true);
+    st.click(false);
     assert!(st.app.ui.expanded());
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
+    st.motion((st.bounds.x + st.bounds.w - 29.) as f64, (TOP + 30.) as f64);
+    st.click(true);
+    st.click(false);
     assert!(st.done);
 }
 #[test]
@@ -96,9 +125,7 @@ fn dismiss_keeps_chat_and_manual_reset_forgets_it() {
     assert!(!st.app.ui.closing());
     assert_eq!(st.app.conversation.as_deref(), Some("only-this-chat"));
     assert!(st.app.ui.chat.answer.contains("while hidden"));
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    let mut kb = xkb::State::new(&map);
+    let mut kb = test_xkb_state();
     kb.update_mask(4, 0, 0, 0, 0, 0);
     st.keyboard = Some(kb);
     st.press(49);
@@ -119,9 +146,7 @@ fn enter_reviews_before_retry_and_ctrl_n_keeps_visibility() {
     st.app.ui.answered("boom".into(), true);
     assert!(st.app.ui.retry());
     let turn_before = st.app.ui.turn;
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    st.keyboard = Some(xkb::State::new(&map));
+    st.keyboard = Some(test_xkb_state());
     st.press(28);
     assert_eq!(st.app.ui.turn, turn_before);
     assert_eq!(st.app.ui.draft.text, "hello");
@@ -138,7 +163,8 @@ fn enter_reviews_before_retry_and_ctrl_n_keeps_visibility() {
 #[test]
 fn dismissal_discards_ready_and_pending_images_even_during_fade() {
     let now = Instant::now();
-    let mut st = State::new(Ui::new(Style::load(), now));
+    let mut st = State::new(Ui::new(Style::test_default(), now));
+    assert!(st.app.ui.style.speed > 0.);
     st.app.ui.insert(now, "next question");
     st.app.ui.attachment = Attachment::Ready(crate::capture::Screenshot {
         jpeg_b64: "synthetic".into(),
@@ -378,7 +404,7 @@ fn invalid_config_blocks_with_screen_capture() {
     let cfg = crate::config::Config::default();
     assert!(capture_request(ipc::Command::ToggleWithScreen, &cfg, false).is_none());
     assert!(capture_request(ipc::Command::ToggleWithScreen, &cfg, true).is_some());
-    assert!(capture_request(ipc::Command::ToggleRegion, &cfg, false).is_some());
+    assert!(capture_request(ipc::Command::ToggleRegion, &cfg, false).is_none());
 }
 
 #[test]
@@ -564,9 +590,7 @@ fn escape_mode_hide_dismisses_without_cancelling_waiting_turn() {
     let mut style = Style::load();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    st.keyboard = Some(xkb::State::new(&map));
+    st.keyboard = Some(test_xkb_state());
     st.app.config.escape_mode = crate::config::EscapeMode::Hide;
     st.app.conversation = Some("bg-task".into());
     st.app.ui.insert(now, "long task");
@@ -621,9 +645,7 @@ fn confirm_quit_active_requires_two_presses_when_waiting() {
     st.app.config.confirm_quit_active = true;
 
     // Idle quits immediately.
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    let mut kb = xkb::State::new(&map);
+    let mut kb = test_xkb_state();
     kb.update_mask(4, 0, 0, 0, 0, 0);
     st.keyboard = Some(kb);
     st.press(16);
@@ -670,15 +692,12 @@ fn ipc_revoke_grants_and_cancel_task() {
     );
     assert_eq!(st.app.conversation.as_deref(), Some("active"));
 
-    // RevokeGrants clears session grant flag, notifies, and reports 0 active grants.
+    // RevokeGrants with no active grants is silent and reports 0 active grants.
     assert_eq!(
         st.handle_ipc(ipc::Command::RevokeGrants, true, false),
         ipc::Reply::Ok
     );
-    assert_eq!(
-        st.app.ui.notice.map(|(msg, _)| msg),
-        Some("Session grants revoked")
-    );
+    assert!(st.app.ui.notice.is_none());
     assert_eq!(
         st.handle_ipc(ipc::Command::Status, true, false),
         ipc::Reply::Running {
@@ -711,9 +730,7 @@ fn quick_prompts_picker_inserts_without_autosubmit_and_queues_capture() {
     let mut style = Style::load();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    let kb = xkb::State::new(&map);
+    let kb = test_xkb_state();
     st.keyboard = Some(kb);
 
     // evdev keycodes: p=25, m=50, enter=28, up=103, down=108, esc=1
@@ -903,9 +920,7 @@ fn repeat_stops_when_shortcut_modifiers_are_active() {
     let mut style = Style::load();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, Instant::now()));
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    st.keyboard = Some(xkb::State::new(&map));
+    st.keyboard = Some(test_xkb_state());
     assert!(st.can_repeat(30));
     assert!(!st.can_repeat(28));
     assert!(!st.can_repeat(1));
@@ -925,9 +940,7 @@ fn arrows_browse_prompts_at_row_edges_and_restore_draft() {
     let mut style = Style::load();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    st.keyboard = Some(xkb::State::new(&map));
+    st.keyboard = Some(test_xkb_state());
     let data = font::load().unwrap();
     let mut face = font::Font::new(&data).unwrap();
     let mut p = tiny_skia::Pixmap::new(WIDTH, HEIGHT).unwrap();
@@ -971,9 +984,7 @@ fn quick_prompt_click_inserts_without_autosend_and_ignores_approval() {
     let mut face = font::Font::new(&data).unwrap();
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
     let mut st = State::new(Ui::new(style, now));
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    st.keyboard = Some(xkb::State::new(&map));
+    st.keyboard = Some(test_xkb_state());
 
     st.app.config.quick_prompts = vec![
         QuickPrompt {
@@ -1039,9 +1050,7 @@ fn approval_keyboard_navigation_paging_and_ctrl_p_guard() {
     let mut face = font::Font::new(&data).unwrap();
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
     let mut st = State::new(Ui::new(style, now));
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    st.keyboard = Some(xkb::State::new(&map));
+    st.keyboard = Some(test_xkb_state());
     st.app.config.quick_prompts = vec![QuickPrompt {
         name: "Explain".into(),
         prompt: "Explain this.".into(),
@@ -1157,7 +1166,10 @@ fn approval_keyboard_navigation_paging_and_ctrl_p_guard() {
         .set_approval_prompt("Run command".into(), long_detail, Some(50));
     st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
     let pages = st.bounds.approval_pages;
-    assert!(pages >= 2, "expected multi-page approval review, got {pages}");
+    assert!(
+        pages >= 2,
+        "expected multi-page approval review, got {pages}"
+    );
     assert!(!st.app.ui.approval_expanded);
     st.press(109);
     assert!(st.app.ui.approval_expanded);
@@ -1185,9 +1197,7 @@ fn retry_after_error_keeps_newly_attached_screenshot() {
     let mut face = font::Font::new(&data).unwrap();
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
     let mut st = State::new(Ui::new(style, now));
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    st.keyboard = Some(xkb::State::new(&map));
+    st.keyboard = Some(test_xkb_state());
 
     st.app.ui.insert(now, "failed prompt");
     st.app.ui.submitted(now);
@@ -1198,8 +1208,7 @@ fn retry_after_error_keeps_newly_attached_screenshot() {
     let shot = Attachment::Ready(crate::capture::Screenshot {
         jpeg_b64: "synthetic".into(),
         window_label: None,
-        thumb: vec![1; crate::capture::THUMB_W * crate::capture::THUMB_H * 4]
-            .into_boxed_slice(),
+        thumb: vec![1; crate::capture::THUMB_W * crate::capture::THUMB_H * 4].into_boxed_slice(),
         dims: (0, 0),
         jpeg_bytes: 0,
     });
@@ -1300,9 +1309,7 @@ fn quick_picker_scroll_and_keys_use_ui_snapshot() {
     let mut style = Style::load();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
-    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    let map = xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", "us", "", None, 0).unwrap();
-    st.keyboard = Some(xkb::State::new(&map));
+    st.keyboard = Some(test_xkb_state());
 
     let qp = |name: &str| QuickPrompt {
         name: name.into(),
@@ -1325,8 +1332,205 @@ fn quick_picker_scroll_and_keys_use_ui_snapshot() {
     // Empty ui.quick_prompts closes picker cleanly even if config is non-empty.
     st.app.ui.quick_prompts.clear();
     st.scroll(1);
-    assert!(st.app.ui.quick_picker_open);
-    st.press(108);
     assert!(!st.app.ui.quick_picker_open);
     assert_eq!(st.app.ui.quick_picker_idx, 0);
+}
+
+#[test]
+fn partial_damage_survives_reusing_and_switching_buffers() {
+    use crate::render::Damage;
+    let mut changes = view::BufferChanges::default();
+    let mut pixels = vec![0; 2 * BYTES];
+    let mut canvas = vec![0; BYTES];
+    let mut expected = vec![0; BYTES];
+    for (step, index) in [0, 0, 0, 1, 0, 1, 1, 0].into_iter().enumerate() {
+        let x = 27 + step as u32 * 47;
+        let y = 40 + step as u32 * 9;
+        let start = ((y * WIDTH + x) * 4) as usize;
+        canvas[start..start + 4].copy_from_slice(&[33, 22, 11, 255]);
+        expected[start..start + 4].copy_from_slice(&[11, 22, 33, 255]);
+        let damage = changes.update(&mut pixels, index, &canvas, Damage::FULL, 0);
+        if step > 0 {
+            assert_eq!((damage.y, damage.h), (y, 1));
+            assert!(damage.w <= 32 && damage.x <= x && x < damage.x + damage.w);
+        }
+        assert!(pixels[index * BYTES..(index + 1) * BYTES] == expected);
+    }
+    assert!(
+        changes
+            .update(&mut pixels, 1, &canvas, Damage::FULL, 0)
+            .is_empty()
+    );
+    assert!(pixels[BYTES..] == expected);
+}
+
+#[test]
+fn throttled_deltas_wait_for_the_deadline_without_polling_hidden_views() {
+    let data = font::load().unwrap();
+    let mut face = font::Font::new(&data).unwrap();
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let mut style = Style::load();
+    style.speed = 0.;
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(style, now));
+    st.configured = true;
+    st.app.config.prewarm_session = false;
+    st.app.ui.insert(now, "question");
+    st.app.ui.submitted(now);
+    st.app.ui.chat.answer = "abc ".repeat(600);
+    st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+    st.app.dirty = false;
+    st.app.stream_dirty = true;
+    st.tick_background(true, now + Duration::from_millis(10));
+    assert!(!st.app.dirty && !st.frame);
+    assert!(st.poll_timeout(true, false, false).is_some());
+    assert!(st.poll_timeout(false, false, false).is_none());
+    st.tick_background(true, now + Duration::from_millis(51));
+    assert!(st.app.dirty);
+    assert!(st.poll_timeout(true, false, false).is_none());
+}
+
+#[test]
+fn reconnect_backoff_collects_background_session_without_a_compositor() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ipc::OpenOutcome::Owner(mut server) = ipc::open(dir.path(), ipc::Command::Toggle).unwrap()
+    else {
+        panic!("expected private IPC server")
+    };
+    let mut st = State::new(Ui::new(Style::load(), Instant::now()));
+    st.app.config.provider.active = crate::config::ProviderKind::Ollama;
+    st.app.prewarm();
+    wait_for_reconnect(&mut st, &mut server, false, Duration::from_millis(100)).unwrap();
+    assert!(st.app.warming.is_none() && st.app.job.is_some());
+}
+
+#[test]
+fn anchor_placement_keeps_consistent_edge_margins() {
+    use crate::config::Anchor;
+    let compact_h = 60.;
+    let expanded_h = 260.;
+    assert_eq!(view::panel_offset(Anchor::Top, compact_h), 0);
+    assert_eq!(view::panel_offset(Anchor::Top, expanded_h), 0);
+
+    let bot_c = view::panel_offset(Anchor::Bottom, compact_h);
+    let bot_e = view::panel_offset(Anchor::Bottom, expanded_h);
+    assert_eq!(bot_c + compact_h as u32 + TOP as u32, HEIGHT - TOP as u32);
+    assert_eq!(bot_e + expanded_h as u32 + TOP as u32, HEIGHT - TOP as u32);
+
+    let ctr_c = view::panel_offset(Anchor::Center, compact_h);
+    let ctr_e = view::panel_offset(Anchor::Center, expanded_h);
+    assert!(ctr_c > ctr_e);
+    assert_eq!(ctr_c * 2 + compact_h as u32 + 2 * TOP as u32, HEIGHT);
+}
+
+#[test]
+fn transient_wayland_io_errors_do_not_reconnect() {
+    use wayland_client::backend::WaylandError;
+    assert!(transient_wayland_error(&WaylandError::Io(
+        std::io::Error::from(ErrorKind::WouldBlock)
+    )));
+    assert!(transient_wayland_error(&WaylandError::Io(
+        std::io::Error::from(ErrorKind::Interrupted)
+    )));
+    assert!(!transient_wayland_error(&WaylandError::Io(
+        std::io::Error::from(ErrorKind::BrokenPipe)
+    )));
+    assert!(!transient_wayland_error(&WaylandError::Io(
+        std::io::Error::from(ErrorKind::UnexpectedEof)
+    )));
+}
+
+#[test]
+fn scroll_lines_value120_and_axis_stop_scale() {
+    let mut accum = 0.;
+    assert_eq!(dispatch::scroll_lines(&mut accum, 120. / 4.), 3);
+    assert_eq!(accum, 0.);
+    // Partial smooth delta followed by AxisStop (reset) doesn't bleed into next gesture.
+    assert_eq!(dispatch::scroll_lines(&mut accum, 7.), 0);
+    accum = 0.;
+    assert_eq!(dispatch::scroll_lines(&mut accum, 4.), 0);
+}
+
+proptest::proptest! {
+    #[test]
+    fn scroll_lines_property_bounded_and_never_poisoned(
+        deltas in proptest::collection::vec(
+            proptest::prop_oneof![
+                -1000.0f64..1000.0f64,
+                proptest::strategy::Just(f64::NAN),
+                proptest::strategy::Just(f64::INFINITY),
+                proptest::strategy::Just(f64::NEG_INFINITY),
+            ],
+            0..40
+        )
+    ) {
+        let mut accum = 0.0f64;
+        for d in deltas {
+            let lines = dispatch::scroll_lines(&mut accum, d);
+            proptest::prop_assert!((-6..=6).contains(&lines));
+            proptest::prop_assert!(accum.is_finite());
+        }
+    }
+}
+
+#[test]
+fn pointer_motion_translates_panel_offset_for_all_anchors() {
+    let data = crate::font::load().unwrap();
+    let mut face = crate::font::Font::new(&data).unwrap();
+    let mut canvas = tiny_skia::Pixmap::new(WIDTH, HEIGHT).unwrap();
+    for anchor in [
+        crate::config::Anchor::Top,
+        crate::config::Anchor::Bottom,
+        crate::config::Anchor::Center,
+    ] {
+        let now = Instant::now();
+        let mut st = State::new(Ui::new(Style::test_default(), now));
+        st.app.ui.set_expanded(now, false);
+        let settled = now + Duration::from_secs(2);
+        let b = st.layout.draw(&mut canvas, &mut face, &st.app.ui, settled);
+        st.bounds = b;
+        st.panel_offset = view::panel_offset(anchor, b.h);
+        // Click center of the Close button in surface-local coordinates.
+        let surface_x = (b.x + b.w - 30.) as f64;
+        let surface_y = (TOP + 30. + st.panel_offset as f32) as f64;
+        st.motion(surface_x, surface_y);
+        assert_eq!(st.app.ui.hover, Hit::Close, "anchor={anchor:?}");
+        st.click(true);
+        st.click(false);
+        assert!(st.done, "Close click should quit on anchor={anchor:?}");
+    }
+}
+
+#[test]
+fn draft_fallthrough_excludes_approval_height_and_hides_unrendered_menus() {
+    let mut b = Bounds::with_panel_width(1., 1., 520.);
+    b.h = 260.;
+    b.field_h = 44.;
+    b.chip_h = 0.;
+    b.approval_h = 48.;
+    let bottom = TOP + b.h - 12.;
+    let inside_approval_y = bottom - b.field_h - b.approval_h + 4.;
+    assert_eq!(b.hit(b.x + 120., inside_approval_y), Hit::Transcript);
+    assert_eq!(b.hit(b.x + 120., bottom - 10.), Hit::Draft);
+
+    // Picker flag set while collapse/expand is below the draw threshold must not expose menu hit regions.
+    let data = crate::font::load().unwrap();
+    let mut face = crate::font::Font::new(&data).unwrap();
+    let mut canvas = tiny_skia::Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(Style::test_default(), now));
+    st.app.ui.set_expanded(now, true);
+    st.app.ui.picker.open = true;
+    st.app.ui.picker.groups = vec![vec![crate::models::Choice {
+        id: "m1".into(),
+        family: "Model".into(),
+        effort: String::new(),
+    }]];
+    // Right after starting expand, e <= 0.85 so menu is not drawn.
+    let b_mid = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+    assert!(!b_mid.menu, "unrendered model picker must not expose hits");
+    assert_eq!(b_mid.family_count, 0);
+    assert_eq!(b_mid.level_count, 0);
 }

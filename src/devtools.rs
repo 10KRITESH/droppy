@@ -1,8 +1,16 @@
+#[cfg(any(feature = "devtools", debug_assertions))]
 use crate::capture;
-use crate::{font, models, render, render::bgra_rect, ui::*};
+use crate::{font, render, ui::*};
+#[cfg(any(feature = "devtools", debug_assertions))]
+use crate::{models, render::bgra_rect};
 use anyhow::{Context, Result};
-use std::time::{Duration, Instant};
-use tiny_skia::{Pixmap, PremultipliedColorU8};
+#[cfg(any(feature = "devtools", debug_assertions))]
+use std::time::Duration;
+use std::time::Instant;
+use tiny_skia::Pixmap;
+#[cfg(any(feature = "devtools", debug_assertions))]
+use tiny_skia::PremultipliedColorU8;
+#[cfg(any(feature = "devtools", debug_assertions))]
 fn composite_wallpaper(p: &mut Pixmap) {
     // Neutral wallpaper sample for the preview only.
     for (n, pixel) in p.pixels_mut().iter_mut().enumerate() {
@@ -18,10 +26,11 @@ fn composite_wallpaper(p: &mut Pixmap) {
             channel(pixel.blue(), 2),
             255,
         )
-        .unwrap();
+        .unwrap_or(PremultipliedColorU8::TRANSPARENT);
     }
 }
 
+#[cfg(any(feature = "devtools", debug_assertions))]
 pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     let out_dir = dir.context("--preview requires an output directory")?;
     std::fs::create_dir_all(out_dir)?;
@@ -113,7 +122,7 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     }
     ui.attachment = Attachment::Ready(capture::Screenshot {
         jpeg_b64: String::new(),
-        window_label: Some("kitty — ~/personal_apps/dropy".into()),
+        window_label: Some("kitty — ~/projects/droppy".into()),
         thumb: thumb.into_boxed_slice(),
         dims: (1280, 720),
         jpeg_bytes: 86_016,
@@ -136,6 +145,7 @@ pub fn preview(dir: Option<&std::path::Path>) -> Result<()> {
     p.save_png(out_dir.join("approval.png"))?;
     Ok(())
 }
+#[cfg(any(feature = "devtools", debug_assertions))]
 pub fn benchmark() -> Result<()> {
     let begin = Instant::now();
     let data = font::load()?;
@@ -177,6 +187,19 @@ pub fn benchmark() -> Result<()> {
     println!(
         "200 settled frames (cached shell+icon): median {:?}, p95 {:?}",
         static_samples[100], static_samples[190]
+    );
+    let mut blinks = Vec::with_capacity(200);
+    for i in 0..200 {
+        let clock = Instant::now();
+        anyhow::ensure!(layout.blink(&mut p, i % 2 != 0), "missing composer caret");
+        bgra_rect(p.data(), &mut dst, layout.last_damage);
+        std::hint::black_box(&dst);
+        blinks.push(clock.elapsed());
+    }
+    blinks.sort_unstable();
+    println!(
+        "200 caret-only frames: median {:?}, p95 {:?}",
+        blinks[100], blinks[190]
     );
     let mut chat_style = Style::load();
     chat_style.speed = 0.;
@@ -286,10 +309,12 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "devtools", debug_assertions))]
     #[test]
     fn preview_requires_explicit_directory() {
         assert!(super::preview(None).is_err());
     }
+    #[cfg(any(feature = "devtools", debug_assertions))]
     #[test]
     fn composite_wallpaper_makes_preview_opaque() {
         let mut p = tiny_skia::Pixmap::new(super::WIDTH, super::HEIGHT).unwrap();

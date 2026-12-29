@@ -4,7 +4,7 @@ use crate::{
         ProviderConfig, ProviderKind, validate_endpoint_url, validate_key_name,
         validate_provider_model,
     },
-    diagnostics::resolve_executable,
+    diagnostics::resolve_user_cli,
     pages::{divider, row_item},
 };
 
@@ -32,7 +32,9 @@ pub(crate) struct ProvidersState {
     pub test_result: Option<(bool, String)>,
     pub syncing_inputs: bool,
     pub last_field_undo: Option<ProviderField>,
+    scan: Option<Task<()>>,
     pub binary_paths: Vec<(&'static str, Option<String>)>,
+    drafts: Vec<(ProviderKind, ProviderConfig)>,
 }
 
 fn model_placeholder(kind: ProviderKind) -> &'static str {
@@ -61,12 +63,7 @@ fn scan_binaries() -> Vec<(&'static str, Option<String>)> {
     ProviderKind::ALL
         .iter()
         .filter_map(|k| k.binary_name())
-        .map(|bin| {
-            (
-                bin,
-                resolve_executable(bin).map(|p| p.display().to_string()),
-            )
-        })
+        .map(|bin| (bin, resolve_user_cli(bin).map(|p| p.display().to_string())))
         .collect()
 }
 
@@ -267,7 +264,9 @@ impl ProvidersState {
             test_result: None,
             syncing_inputs: false,
             last_field_undo: None,
-            binary_paths: scan_binaries(),
+            scan: None,
+            binary_paths: Vec::new(),
+            drafts: Vec::new(),
         }
     }
 
@@ -280,6 +279,20 @@ impl ProvidersState {
 }
 
 impl Settings {
+    pub(super) fn refresh_binaries(&mut self, cx: &mut Context<Self>) {
+        self.providers.scan = Some(cx.spawn(async move |this, cx| {
+            let paths = cx
+                .background_executor()
+                .spawn(async { scan_binaries() })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.providers.binary_paths = paths;
+                s.providers.scan = None;
+                cx.notify();
+            });
+        }));
+    }
+
     pub(crate) fn sync_provider_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.draft.provider.clone();
         self.providers.syncing_inputs = true;
@@ -319,18 +332,41 @@ impl Settings {
         }
     }
 
-    fn select_provider(&mut self, kind: ProviderKind, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_provider(
+        &mut self,
+        kind: ProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.draft.provider.active == kind {
             return;
         }
         self.push_undo();
-        self.draft.provider = ProviderConfig {
+        let prev = self.draft.provider.clone();
+        if let Some((_, slot)) = self
+            .providers
+            .drafts
+            .iter_mut()
+            .find(|(k, _)| *k == prev.active)
+        {
+            *slot = prev;
+        } else {
+            self.providers.drafts.push((prev.active, prev));
+        }
+        let restored = self
+            .providers
+            .drafts
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, cfg)| cfg.clone());
+        self.draft.provider = restored.unwrap_or(ProviderConfig {
             active: kind,
             endpoint: None,
             model: None,
             key_name: None,
             env_fallback: false,
-        };
+        });
+        self.clear_key_confirm = false;
         self.providers.test_result = None;
         self.providers.ollama_models.clear();
         self.providers.models_error = None;
@@ -367,6 +403,7 @@ impl Settings {
             let _ = this.update(cx, |s, cx| {
                 s.providers.checking_key = false;
                 if s.draft.provider.effective_key_name() != Some(name.as_str()) {
+                    s.check_key_status(cx);
                     cx.notify();
                     return;
                 }
@@ -405,16 +442,17 @@ impl Settings {
             cx.notify();
             return;
         }
-        let mut raw_bytes = self
-            .providers
-            .api_key
-            .read(cx)
-            .value()
-            .to_string()
-            .into_bytes();
-        let trimmed = String::from_utf8_lossy(&raw_bytes).trim().to_owned();
-        raw_bytes.fill(0);
-        std::hint::black_box(&raw_bytes);
+        let raw_bytes = zeroize::Zeroizing::new(
+            self.providers
+                .api_key
+                .read(cx)
+                .value()
+                .to_string()
+                .into_bytes(),
+        );
+        let trimmed =
+            zeroize::Zeroizing::new(String::from_utf8_lossy(&raw_bytes).trim().to_owned());
+        drop(raw_bytes);
         if trimmed.is_empty() {
             return;
         }
@@ -425,16 +463,7 @@ impl Settings {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut secret = trimmed.into_bytes();
-                    let out = match std::str::from_utf8(&secret) {
-                        Ok(s) => preview::key_store(&store_name, s),
-                        Err(_) => Err(anyhow::anyhow!("API key must be valid UTF-8")),
-                    };
-                    secret.fill(0);
-                    std::hint::black_box(&secret);
-                    out
-                })
+                .spawn(async move { preview::key_store(&store_name, trimmed.as_str()) })
                 .await;
             let _ = this.update_in(cx, |s, window, cx| {
                 s.providers.key_busy = false;
@@ -666,6 +695,8 @@ impl Settings {
                 h_flex()
                     .id(("provider-kind", idx))
                     .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label(kind.label())
                     .gap_2()
                     .h_9()
                     .px_3()
@@ -700,7 +731,7 @@ impl Settings {
                             .child(capability_tag(kind)),
                     )
                     .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
-                        if is_activate_key(event) {
+                        if group_key(event, idx, ProviderKind::ALL.len(), window, cx) {
                             cx.stop_propagation();
                             s.select_provider(kind, window, cx);
                         }
@@ -712,15 +743,19 @@ impl Settings {
         }
 
         // 2. Connection card
-        let mut conn = surface_group(cx);
+        let mut conn = SurfaceGroup::new();
         if let Some(bin) = active.binary_name() {
             let found = self.providers.binary_path(bin);
-            let status_tag = if found.is_some() {
+            let status_tag = if self.providers.scan.is_some() {
+                Tag::secondary().outline().small().child("Checking…")
+            } else if found.is_some() {
                 Tag::success().outline().small().child("Installed")
             } else {
                 Tag::warning().outline().small().child("Missing")
             };
-            let desc = if let Some(path) = found {
+            let desc = if self.providers.scan.is_some() {
+                div().text_xs().child(bin)
+            } else if let Some(path) = found {
                 div()
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
@@ -813,7 +848,7 @@ impl Settings {
 
         conn = conn.child(divider(cx));
         if active == ProviderKind::Agy {
-            let active_model = self.overlay_status.as_ref().and_then(|s| match s.provider {
+            let active_model = self.overlay.status.as_ref().and_then(|s| match s.provider {
                 Some(ProviderKind::Agy) => s.model.as_deref(),
                 Some(_) => None,
                 None => s.model.as_deref().filter(|m| *m != "default"),
@@ -901,11 +936,11 @@ impl Settings {
             if active == ProviderKind::Ollama && !self.providers.ollama_models.is_empty() {
                 let current_model = cfg.model.as_deref().unwrap_or("");
                 let mut pills = h_flex().gap_1p5().flex_wrap().pt_1();
-                for (idx, name) in self.providers.ollama_models.iter().enumerate() {
+                for name in &self.providers.ollama_models {
                     let chosen = current_model == name;
                     let model_owned = name.clone();
                     pills = pills.child(
-                        Button::new(("ollama-model", idx))
+                        Button::new(row_id("ollama-model", name, 0))
                             .xsmall()
                             .label(name.clone())
                             .when(chosen, |b| b.primary())
@@ -940,7 +975,7 @@ impl Settings {
         // 3. Credentials / API key + Env fallback
         let has_creds = active.supports_key() || active.env_var_name().is_some();
         let creds_section = has_creds.then(|| {
-            let mut card = surface_group(cx);
+            let mut card = SurfaceGroup::new();
             let mut added_row = false;
 
             if active.supports_key() {
@@ -1064,16 +1099,46 @@ impl Settings {
                                                 s.save_provider_key(window, cx);
                                             })),
                                     )
-                                    .child(
-                                        Button::new("clear-provider-key")
-                                            .ghost()
-                                            .small()
-                                            .label("Clear key")
-                                            .disabled(!can_clear)
-                                            .on_click(cx.listener(|s, _, _, cx| {
-                                                s.clear_provider_key(cx);
-                                            })),
-                                    ),
+                                    .child(if self.clear_key_confirm {
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("cancel-clear-key")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("Cancel")
+                                                    .accessibility_label("Cancel clearing API key")
+                                                    .on_click(cx.listener(|s, _, _, cx| {
+                                                        s.clear_key_confirm = false;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("confirm-clear-key")
+                                                    .danger()
+                                                    .small()
+                                                    .label("Confirm clear")
+                                                    .accessibility_label("Confirm clearing API key")
+                                                    .disabled(!can_clear)
+                                                    .on_click(cx.listener(|s, _, _, cx| {
+                                                        s.clear_key_confirm = false;
+                                                        s.clear_provider_key(cx);
+                                                    })),
+                                            )
+                                    } else {
+                                        h_flex().child(
+                                            Button::new("clear-provider-key")
+                                                .ghost()
+                                                .small()
+                                                .label("Clear key")
+                                                .accessibility_label("Clear saved API key")
+                                                .disabled(!can_clear)
+                                                .on_click(cx.listener(|s, _, _, cx| {
+                                                    s.clear_key_confirm = true;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(hint(
                                 cx,
@@ -1148,7 +1213,7 @@ impl Settings {
 
             v_flex()
                 .gap_2()
-                .child(section_title(cx, if active.supports_key() { "API key" } else { "Authentication" }))
+                .child(SectionHeader::new(if active.supports_key() { "API key" } else { "Authentication" }))
                 .child(card)
         });
 
@@ -1159,7 +1224,7 @@ impl Settings {
         } else {
             "Test connection"
         };
-        let test_card = surface_group(cx).child(
+        let test_card = SurfaceGroup::new().child(
             v_flex()
                 .px_4()
                 .py_2p5()
@@ -1229,7 +1294,7 @@ impl Settings {
 
         // 5. Capabilities honest summary strip
         let vsep = || div().w(px(1.)).self_stretch().bg(theme.border);
-        let caps = surface_group(cx).child(
+        let caps = SurfaceGroup::new().child(
             h_flex()
                 .child(capability_cell(cx, "Tools", active.supports_tools()))
                 .child(vsep())
@@ -1249,13 +1314,13 @@ impl Settings {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(section_title(cx, "Provider"))
+                    .child(SectionHeader::new("Provider"))
                     .child(picker),
             )
             .child(
                 v_flex()
                     .gap_2()
-                    .child(section_title(cx, "Connection"))
+                    .child(SectionHeader::new("Connection"))
                     .child(conn),
             )
             .when_some(creds_section, |d, section| d.child(section))
@@ -1263,7 +1328,7 @@ impl Settings {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(section_title(cx, "Capabilities"))
+                    .child(SectionHeader::new("Capabilities"))
                     .child(caps),
             )
     }

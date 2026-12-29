@@ -24,6 +24,18 @@ fn append_reply_footer(
 }
 
 impl Layout {
+    pub fn stream_deadline(&self, ui: &Ui) -> Option<Instant> {
+        if !ui.chat.waiting
+            || ui.chat.answer.len() <= 2048
+            || self.measured_panel_width != ui.style.panel_width.clamp(420., 580.).round() as u16
+            || self.history_revision != Some(ui.turn)
+        {
+            return None;
+        }
+        self.last_stream_format
+            .map(|t| t + super::tokens::STREAM_THROTTLE)
+    }
+
     pub(super) fn measure(&mut self, f: &mut Font, ui: &Ui, now: Instant) {
         let panel_w = ui.style.panel_width.clamp(420., 580.).round();
         let panel_w_key = panel_w as u16;
@@ -31,14 +43,10 @@ impl Layout {
             return;
         }
         let c = &ui.chat;
-        if c.waiting
-            && c.answer.len() > 2048
-            && self.measured_panel_width == panel_w_key
-            && self.history_revision == Some(ui.turn)
-            && self
-                .last_stream_format
-                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(50))
+        if let Some(due) = self.stream_deadline(ui)
+            && now < due
         {
+            self.measure_due = Some(due);
             return;
         }
         let (prose_w, code_w, question_w) = blocks::wrap_widths(panel_w);
@@ -48,6 +56,7 @@ impl Layout {
             self.history_seqs.clear();
             self.history_blocks.clear();
         }
+        self.measure_due = None;
         self.revision = ui.revision;
         self.last_stream_format = Some(now);
         if self.history_revision != Some(ui.turn) {
@@ -299,7 +308,11 @@ mod tests {
             ui.style.panel_width = width;
             ui.answered(text.clone(), false);
             layout.measure(&mut f, &ui, now);
-            (layout.measured_panel_width, layout.blocks[0].rows.len(), layout.total)
+            (
+                layout.measured_panel_width,
+                layout.blocks[0].rows.len(),
+                layout.total,
+            )
         };
         assert_eq!(measure_at(frac_w), measure_at(int_w));
     }

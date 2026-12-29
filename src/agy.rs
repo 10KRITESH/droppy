@@ -49,16 +49,38 @@ fn workspace(dir: &Path) -> Result<PathBuf> {
     Ok(dir.canonicalize()?)
 }
 
-fn app_dir() -> Result<PathBuf> {
+pub(crate) fn app_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("DROPPY_DIR").filter(|v| !v.is_empty()) {
         return workspace(Path::new(&dir));
     }
     let exe = std::env::current_exe()?;
-    exe.ancestors()
+    resolve_app_dir(&exe)
+}
+
+fn resolve_app_dir(exe: &Path) -> Result<PathBuf> {
+    if let Some(dir) = exe
+        .ancestors()
         .skip(1)
         .take(4)
         .find_map(|dir| workspace(dir).ok())
-        .context("Missing droppy agent definition. Set DROPPY_DIR to the installation root.")
+    {
+        return Ok(dir);
+    }
+    // Check <prefix>/share/droppy relative to <prefix>/bin/droppy (covers ~/.local, /usr, custom PREFIX).
+    if let Some(share) = exe
+        .parent()
+        .and_then(Path::parent)
+        .map(|prefix| prefix.join("share/droppy"))
+        && let Ok(dir) = workspace(&share)
+    {
+        return Ok(dir);
+    }
+    for candidate in ["/usr/local/share/droppy", "/usr/share/droppy"] {
+        if let Ok(dir) = workspace(Path::new(candidate)) {
+            return Ok(dir);
+        }
+    }
+    bail!("Missing droppy agent definition. Set DROPPY_DIR to the installation root.")
 }
 
 pub(crate) fn filter_env(cmd: &mut Command) {
@@ -72,11 +94,16 @@ pub(crate) fn filter_env(cmd: &mut Command) {
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
 pub fn command() -> Result<Command> {
     let home = std::env::var_os("HOME").context("Missing HOME")?;
     let home_path = Path::new(&home);
     let local = home_path.join(".local/bin/agy");
-    let mut cmd = Command::new(if local.is_file() {
+    let mut cmd = Command::new(if is_executable_file(&local) {
         local
     } else {
         PathBuf::from("agy")
@@ -88,7 +115,7 @@ pub fn command() -> Result<Command> {
 
 fn configure(cmd: &mut Command, auto_approve: bool, sandbox: bool) {
     cmd.args(["acp", "--agent", "droppy-chat"]);
-    if sandbox {
+    if sandbox || auto_approve {
         cmd.arg("--sandbox");
     }
     if auto_approve {
@@ -384,8 +411,21 @@ impl Job {
             .stderr(Stdio::piped())
             .spawn()
             .context("Could not launch AGY")?;
-        let input = child.stdin.take().context("Missing AGY stdin")?;
-        let output = child.stdout.take().context("Missing AGY stdout")?;
+        let input = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                terminate_group(child, false);
+                bail!("Missing AGY stdin");
+            }
+        };
+        let output = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                drop(input);
+                terminate_group(child, false);
+                bail!("Missing AGY stdout");
+            }
+        };
         let err = child.stderr.take();
         let session = Self {
             child: Some(child),
@@ -434,7 +474,8 @@ impl Job {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        // Always await bounded TERM->KILL escalation before returning from final shutdown.
+        // Runs on the droppy-stop background thread; await bounded TERM->KILL
+        // escalation before returning from final shutdown. (Drop/kill_async use false.)
         if let Some(child) = self.child.take() {
             terminate_group(child, true);
         }
@@ -495,8 +536,13 @@ impl Job {
                     if self.offset == self.unsent.len() {
                         self.offset = 0;
                         self.unsent.clear();
+                        if self.unsent.capacity() > 64 * 1024 {
+                            self.unsent.shrink_to(4096);
+                        }
                         self.write_deadline = None;
-                    } else if self.offset >= 64 * 1024 || self.offset >= self.unsent.len() / 2 {
+                    } else if self.offset >= self.unsent.len() / 2 {
+                        // Compact geometrically. Moving the entire remaining screenshot
+                        // every 64 KiB makes a backpressured send quadratic.
                         let rem = self.unsent.len() - self.offset;
                         self.unsent.copy_within(self.offset.., 0);
                         self.unsent[rem..].zeroize();
@@ -550,7 +596,8 @@ impl Job {
                             .receive(&self.partial, &mut self.unsent, events)?;
                     }
                     self.drain_stderr();
-                    let reason = String::from_utf8_lossy(&self.stderr).trim().to_owned();
+                    let reason =
+                        crate::config::sanitize_label(String::from_utf8_lossy(&self.stderr).trim());
                     events.push(Event::End(if reason.is_empty() {
                         "AGY closed before replying.".into()
                     } else {
@@ -588,7 +635,7 @@ impl Drop for Job {
     fn drop(&mut self) {
         self.unsent.zeroize();
         if let Some(child) = self.child.take() {
-            terminate_group(child, true);
+            terminate_group(child, false);
         }
     }
 }
@@ -652,6 +699,7 @@ mod tests {
                 "acp",
                 "--agent",
                 "droppy-chat",
+                "--sandbox",
                 "--dangerously-skip-permissions"
             ]
         );
@@ -825,5 +873,26 @@ mod tests {
             serde_json::from_slice(&std::fs::read(marker).unwrap()).unwrap();
         assert_eq!(msg["method"], "session/cancel");
         assert_eq!(msg["params"]["sessionId"], "s");
+    }
+
+    #[test]
+    fn resolve_app_dir_finds_prefix_share_and_rejects_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("bin/droppy");
+        let agent = tmp
+            .path()
+            .join("share/droppy/.agents/agents/droppy-chat.md");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        assert!(
+            resolve_app_dir(&exe).is_err()
+                || std::fs::metadata("/usr/share/droppy/.agents/agents/droppy-chat.md").is_ok()
+        );
+        std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        std::fs::write(&agent, "agent").unwrap();
+        let resolved = resolve_app_dir(&exe).unwrap();
+        assert_eq!(
+            resolved,
+            tmp.path().join("share/droppy").canonicalize().unwrap()
+        );
     }
 }

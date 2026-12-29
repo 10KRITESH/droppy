@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Droppy Settings
+Comment=Configure Droppy overlay, providers, privacy, and diagnostics
+Exec=droppy-settings
+Icon=droppy
+Terminal=false
+Categories=Settings;DesktopSettings;
+StartupNotify=true

@@ -1,15 +1,13 @@
 use super::*;
-use crate::wallpaper::material_card;
+use crate::config::MAX_PRESETS;
 
-const MATERIALS: [(Material, &str); 5] = [
+pub(super) const MATERIALS: [(Material, &str); 5] = [
     (Material::Frost, "Frost"),
     (Material::Clear, "Clear"),
     (Material::Smoke, "Smoke"),
     (Material::Opal, "Opal"),
     (Material::Solid, "Solid"),
 ];
-
-const MAX_PRESETS: usize = 12;
 
 fn starter_looks() -> [(&'static str, &'static str, Appearance); 3] {
     [
@@ -75,6 +73,47 @@ const ACCENTS: [(&str, &str, u32); 6] = [
 ];
 
 impl Settings {
+    pub(super) fn save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.inputs.preset_name.read(cx).value().trim().to_owned();
+        let candidate = AppearancePreset {
+            name,
+            appearance: self.appearance_ref(),
+        };
+        if !candidate.valid() {
+            return;
+        }
+        if let Some(idx) = self.editing_preset {
+            let duplicate = self
+                .draft
+                .presets
+                .iter()
+                .enumerate()
+                .any(|(i, p)| i != idx && p.name.trim().eq_ignore_ascii_case(&candidate.name));
+            if duplicate || idx >= self.draft.presets.len() {
+                return;
+            }
+            self.push_undo();
+            self.draft.presets[idx] = candidate;
+            self.editing_preset = None;
+        } else {
+            if self.draft.presets.len() >= MAX_PRESETS
+                || self
+                    .draft
+                    .presets
+                    .iter()
+                    .any(|p| p.name.trim().eq_ignore_ascii_case(&candidate.name))
+            {
+                return;
+            }
+            self.push_undo();
+            self.draft.presets.push(candidate);
+        }
+        self.inputs
+            .preset_name
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        cx.notify();
+    }
+
     pub(super) fn appearance_page(&self, a: Appearance, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let ring = theme.ring;
@@ -91,27 +130,42 @@ impl Settings {
             .items_center()
             .justify_center();
 
-        if let Some(image) = &self.preview {
+        if let Some(image) = &self.preview.preview {
             preview_stage =
                 preview_stage.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover));
-        } else if let Some(err) = &self.preview_error {
+        } else if let Some(err) = &self.preview.preview_error {
             preview_stage = preview_stage.child(hint(cx, format!("Preview unavailable · {err}")));
         } else {
             preview_stage = preview_stage.child(hint(cx, "Rendering…"));
         }
 
-        let mode_row = self.segmented(
-            "preview-mode",
-            &[("Compact", false), ("Expanded", true)],
-            self.expanded,
-            |s, val, cx| {
-                if s.expanded != val {
-                    s.expanded = val;
-                    s.refresh(cx);
-                }
-            },
-            cx,
-        );
+        let mode_row = h_flex()
+            .gap_3()
+            .items_center()
+            .child(self.segmented(
+                "preview-mode",
+                &[("Compact", false), ("Expanded", true)],
+                self.preview.expanded,
+                |s, val, cx| {
+                    if s.preview.expanded != val {
+                        s.preview.expanded = val;
+                        s.refresh(cx);
+                    }
+                },
+                cx,
+            ))
+            .child(self.segmented(
+                "preview-wallpaper",
+                &[("Dusk", 0usize), ("Ocean", 1usize), ("Warm", 2usize)],
+                self.preview.wallpaper,
+                |s, val, cx| {
+                    if s.preview.wallpaper != val {
+                        s.preview.wallpaper = val;
+                        s.refresh(cx);
+                    }
+                },
+                cx,
+            ));
 
         let mut material_row = h_flex().gap_2();
         for (idx, (material, name)) in MATERIALS.into_iter().enumerate() {
@@ -120,6 +174,8 @@ impl Settings {
                 v_flex()
                     .id(("material", idx))
                     .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label(name)
                     .flex_1()
                     .min_w_0()
                     .gap_1p5()
@@ -139,16 +195,14 @@ impl Settings {
                     .child(
                         div()
                             .w_full()
-                            .h(px(48.))
+                            .h(rems(3.))
                             .rounded_md()
                             .overflow_hidden()
                             .border_1()
                             .border_color(theme.border)
-                            .child(
-                                img(material_card(self.wallpaper, material))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            ),
+                            .when_some(self.preview.cards.get(idx), |d, card| {
+                                d.child(img(card.clone()).size_full().object_fit(ObjectFit::Cover))
+                            }),
                     )
                     .child(
                         h_flex()
@@ -173,8 +227,8 @@ impl Settings {
                                 d.child(div().size_1p5().rounded_full().bg(theme.primary))
                             }),
                     )
-                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
-                        if is_activate_key(event) {
+                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                        if group_key(event, idx, MATERIALS.len(), window, cx) {
                             cx.stop_propagation();
                             if s.appearance_ref().material != material {
                                 s.push_undo();
@@ -216,6 +270,8 @@ impl Settings {
                 div()
                     .id(("accent", idx))
                     .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label(name)
                     .size_6()
                     .rounded_full()
                     .flex()
@@ -230,8 +286,8 @@ impl Settings {
                     .focus_visible(move |s| s.border_color(ring))
                     .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
                     .child(div().size_4().rounded_full().bg(rgb(color)))
-                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
-                        if is_activate_key(event) {
+                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                        if group_key(event, idx, ACCENTS.len(), window, cx) {
                             cx.stop_propagation();
                             if s.appearance_ref().accent.as_deref() != Some(hex) {
                                 s.push_undo();
@@ -279,6 +335,8 @@ impl Settings {
                 h_flex()
                     .id(("starter-look", idx))
                     .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label(name)
                     .gap_1p5()
                     .h_7()
                     .px_3()
@@ -306,7 +364,7 @@ impl Settings {
                             .child(meta),
                     )
                     .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
-                        if is_activate_key(event) {
+                        if group_key(event, idx, 3, window, cx) {
                             cx.stop_propagation();
                             s.push_undo();
                             s.draft.appearance = Some(look_key.clone());
@@ -321,22 +379,20 @@ impl Settings {
             );
         }
 
-        let preset_input = self.preset_name.read(cx).value();
+        let preset_input = self.inputs.preset_name.read(cx).value();
         let preset_trimmed = preset_input.trim();
         let preset_candidate = AppearancePreset {
             name: preset_trimmed.to_owned(),
             appearance: a.clone(),
         };
         let preset_duplicate = !preset_trimmed.is_empty()
-            && self
-                .draft
-                .presets
-                .iter()
-                .any(|p| p.name.trim().eq_ignore_ascii_case(preset_trimmed));
-        let presets_full = self.draft.presets.len() >= MAX_PRESETS;
+            && self.draft.presets.iter().enumerate().any(|(i, p)| {
+                self.editing_preset != Some(i) && p.name.trim().eq_ignore_ascii_case(preset_trimmed)
+            });
+        let presets_full = self.editing_preset.is_none() && self.draft.presets.len() >= MAX_PRESETS;
         let can_save_preset = !presets_full && !preset_duplicate && preset_candidate.valid();
 
-        let mut presets_group = surface_group(cx)
+        let mut presets_group = SurfaceGroup::new()
             .child(starter_row)
             .child(pages::divider(cx))
             .child(
@@ -347,38 +403,46 @@ impl Settings {
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(&self.preset_name).cleanable(true)),
+                            .child(Input::new(&self.inputs.preset_name).cleanable(true)),
                     )
+                    .when(self.editing_preset.is_some(), |d| {
+                        d.child(
+                            Button::new("cancel-edit-preset")
+                                .ghost()
+                                .small()
+                                .label("Cancel")
+                                .accessibility_label("Cancel editing preset")
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.editing_preset = None;
+                                    s.inputs
+                                        .preset_name
+                                        .update(cx, |i, cx| i.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("save-preset")
-                            .primary()
+                            .outline()
                             .small()
-                            .label("Save current")
+                            .label(if self.editing_preset.is_some() {
+                                "Update preset"
+                            } else {
+                                "Save current"
+                            })
                             .disabled(!can_save_preset)
                             .on_click(cx.listener(|s, _, window, cx| {
-                                let name = s.preset_name.read(cx).value().trim().to_owned();
-                                let candidate = AppearancePreset {
-                                    name,
-                                    appearance: s.appearance_ref(),
-                                };
-                                if s.draft.presets.len() >= MAX_PRESETS
-                                    || !candidate.valid()
-                                    || s.draft.presets.iter().any(|p| {
-                                        p.name.trim().eq_ignore_ascii_case(&candidate.name)
-                                    })
-                                {
-                                    return;
-                                }
-                                s.push_undo();
-                                s.draft.presets.push(candidate);
-                                s.preset_name
-                                    .update(cx, |i, cx| i.set_value("", window, cx));
-                                cx.notify();
+                                s.save_preset(window, cx);
                             })),
                     ),
             );
         for (idx, preset) in self.draft.presets.iter().enumerate() {
             presets_group = presets_group.child(pages::divider(cx));
+            let expected = preset.clone();
+            let occurrence = self.draft.presets[..idx]
+                .iter()
+                .filter(|item| item.name == preset.name)
+                .count();
             let name_owned = preset.name.clone();
             let look_owned = preset.appearance.clone();
             let meta = format!(
@@ -387,10 +451,15 @@ impl Settings {
                 preset.appearance.opacity,
                 anchor_label(preset.appearance.anchor),
             );
-            let apply_id: ElementId =
-                ElementId::Name(format!("apply-preset:{idx}:{name_owned}").into());
-            let remove_id: ElementId =
-                ElementId::Name(format!("remove-preset:{idx}:{name_owned}").into());
+            let apply_id: ElementId = row_id("apply-preset", &name_owned, occurrence);
+            let up_id: ElementId = row_id("up-preset", &name_owned, occurrence);
+            let down_id: ElementId = row_id("down-preset", &name_owned, occurrence);
+            let edit_id: ElementId = row_id("edit-preset", &name_owned, occurrence);
+            let remove_id: ElementId = row_id("remove-preset", &name_owned, occurrence);
+            let preset_count = self.draft.presets.len();
+            let expected_up = expected.clone();
+            let expected_down = expected.clone();
+            let expected_edit = expected.clone();
             presets_group = presets_group.child(
                 h_flex()
                     .min_h_10()
@@ -423,6 +492,7 @@ impl Settings {
                             .outline()
                             .xsmall()
                             .label("Apply")
+                            .accessibility_label(format!("Apply preset {name_owned}"))
                             .on_click(cx.listener(move |s, _, window, cx| {
                                 s.push_undo();
                                 s.draft.appearance = Some(look_owned.clone());
@@ -430,18 +500,76 @@ impl Settings {
                             })),
                     )
                     .child(
+                        Button::new(up_id)
+                            .ghost()
+                            .xsmall()
+                            .label("↑")
+                            .accessibility_label(format!("Move preset {name_owned} up"))
+                            .disabled(idx == 0)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if idx > 0
+                                    && s.draft.presets.get(idx).is_some_and(|p| p == &expected_up)
+                                {
+                                    s.push_undo();
+                                    s.draft.presets.swap(idx - 1, idx);
+                                    s.editing_preset = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(down_id)
+                            .ghost()
+                            .xsmall()
+                            .label("↓")
+                            .accessibility_label(format!("Move preset {name_owned} down"))
+                            .disabled(idx + 1 >= preset_count)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if idx + 1 < s.draft.presets.len()
+                                    && s.draft
+                                        .presets
+                                        .get(idx)
+                                        .is_some_and(|p| p == &expected_down)
+                                {
+                                    s.push_undo();
+                                    s.draft.presets.swap(idx, idx + 1);
+                                    s.editing_preset = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(edit_id)
+                            .ghost()
+                            .xsmall()
+                            .label("Edit")
+                            .accessibility_label(format!("Edit preset {name_owned}"))
+                            .on_click(cx.listener(move |s, _, window, cx| {
+                                if s.draft
+                                    .presets
+                                    .get(idx)
+                                    .is_some_and(|p| p == &expected_edit)
+                                {
+                                    let val = expected_edit.name.clone();
+                                    s.editing_preset = Some(idx);
+                                    s.inputs
+                                        .preset_name
+                                        .update(cx, |i, cx| i.set_value(val, window, cx));
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
                         Button::new(remove_id)
                             .ghost()
                             .xsmall()
                             .label("Remove")
+                            .accessibility_label(format!("Remove preset {name_owned}"))
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                if s.draft
-                                    .presets
-                                    .get(idx)
-                                    .is_some_and(|p| p.name == name_owned)
-                                {
+                                if s.draft.presets.get(idx).is_some_and(|p| p == &expected) {
                                     s.push_undo();
                                     s.draft.presets.remove(idx);
+                                    s.editing_preset = None;
                                     cx.notify();
                                 }
                             })),
@@ -466,7 +594,7 @@ impl Settings {
             Some("Readability depends on the background behind blur.")
         };
 
-        let preview_controls = surface_group(cx)
+        let preview_controls = SurfaceGroup::new()
             .child(
                 h_flex()
                     .justify_between()
@@ -491,7 +619,7 @@ impl Settings {
                 cx,
             ));
 
-        let bar_controls = surface_group(cx)
+        let bar_controls = SurfaceGroup::new()
             .child(self.slider_row_opts(
                 SliderId::Opacity,
                 "Opacity",
@@ -524,7 +652,7 @@ impl Settings {
             Anchor::Center => ("Edge margin", "Unused when anchored to Center.", true),
         };
 
-        let motion = surface_group(cx)
+        let motion = SurfaceGroup::new()
             .child(self.slider_row(SliderId::PanelWidth, "Panel width", cx))
             .child(pages::divider(cx))
             .child(pages::row_item(
@@ -572,7 +700,7 @@ impl Settings {
                 cx,
             ));
 
-        let accent_group = surface_group(cx)
+        let accent_group = SurfaceGroup::new()
             .child(self.toggle_row(
                 "follow-ryoku-colors",
                 "Follow Ryoku colors",
@@ -603,7 +731,7 @@ impl Settings {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(section_title(cx, "Preview"))
+                    .child(SectionHeader::new("Preview"))
                     .child(preview_stage)
                     .child(preview_controls),
             )
@@ -613,7 +741,7 @@ impl Settings {
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(section_title(cx, "Bar"))
+                            .child(SectionHeader::new("Bar"))
                             .when(self.draft.appearance.is_some(), |d| {
                                 d.child(
                                     Button::new("reset-appearance")
@@ -634,13 +762,13 @@ impl Settings {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(section_title(cx, "Layout and motion"))
+                    .child(SectionHeader::new("Layout and motion"))
                     .child(motion),
             )
             .child(
                 v_flex()
                     .gap_2()
-                    .child(section_title(cx, "Colors"))
+                    .child(SectionHeader::new("Colors"))
                     .child(accent_group),
             )
             .child(
@@ -649,7 +777,7 @@ impl Settings {
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(section_title(cx, "Saved looks"))
+                            .child(SectionHeader::new("Saved looks"))
                             .child(hint(
                                 cx,
                                 format!("{} / {} saved", self.draft.presets.len(), MAX_PRESETS),

@@ -13,6 +13,7 @@ const MAX_CATALOG_BYTES: usize = 256 * 1024;
 const MAX_ERR_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Choice {
     pub id: String,
     pub family: String,
@@ -108,13 +109,10 @@ pub fn parse(text: &str) -> Catalog {
         let label = if display.is_empty() { id } else { display };
         let suffix = id.rsplit('-').next().unwrap_or("");
         let paren = label.strip_suffix(')').and_then(|s| s.rsplit_once(" ("));
-        let level = paren
-            .map(|(_, s)| s)
-            .filter(|s| levels.contains(&s.to_lowercase().as_str()))
-            .unwrap_or(suffix)
-            .to_lowercase();
+        let effort_paren = paren.filter(|(_, s)| levels.contains(&s.to_lowercase().as_str()));
+        let level = effort_paren.map_or(suffix, |(_, s)| s).to_lowercase();
         let (family, effort) = if levels.contains(&level.as_str()) {
-            let mut family = paren.map_or(label, |(base, _)| base).to_owned();
+            let mut family = effort_paren.map_or(label, |(base, _)| base).to_owned();
             for sep in [" - ", "-", " "] {
                 let ending = format!("{sep}{level}");
                 if family.len() >= ending.len()
@@ -184,7 +182,7 @@ impl Discovery {
                 .as_ref()
                 .is_none_or(|e| fcntl_setfl(e, OFlags::NONBLOCK).is_err())
         {
-            crate::agy::terminate_group(child, true);
+            crate::agy::terminate_group(child, false);
             bail!("Could not configure model discovery pipes");
         }
         Ok(Self {
@@ -246,8 +244,12 @@ impl Discovery {
                     Ok(None) => return Ok(None),
                     Ok(Some(_)) => {
                         // Signal remaining process-group members before reaping the leader.
+                        // Descendants may ignore TERM, so follow with KILL while the leader
+                        // still reserves the PGID.
                         let _ =
                             rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+                        let _ =
+                            rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
                         let Some(status) = child.try_wait()? else {
                             return Ok(None);
                         };
@@ -395,6 +397,33 @@ mod tests {
             }
         );
         assert_eq!(c[1][0].effort, "");
+        assert_eq!(c[1][0].family, "Other (Thinking)");
+    }
+
+    #[test]
+    fn preserves_non_effort_parentheticals() {
+        let c = parse("foo-low  Foo (Preview)\nbar-high  Bar (Preview) - High\n");
+        assert_eq!(c.len(), 2);
+        assert_eq!(
+            c[0][0],
+            Choice {
+                family: "Foo (Preview)".into(),
+                effort: "Low".into(),
+                id: "foo-low".into()
+            }
+        );
+        assert_eq!(c[0][0].title(), "Foo (Preview)");
+        assert_eq!(c[1][0].family, "Bar (Preview)");
+        assert_eq!(c[1][0].effort, "High");
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_saved_choice() {
+        assert!(
+            serde_json::from_str::<Choice>(r#"{"id":"a","family":"b","effort":"c","extra":1}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<Choice>(r#"{"id":"a","family":"b","effort":"c"}"#).is_ok());
     }
     #[test]
     fn rejects_invalid_ids_and_safe_step() {
@@ -494,6 +523,106 @@ mod tests {
                 "grandchild was not terminated"
             );
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[test]
+    fn discovery_sigkills_term_ignoring_grandchild_before_reaping() {
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "(trap '' TERM; exec sleep 30) >/dev/null 2>&1 & echo $!; exit 1",
+            ])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        let err = child.stderr.take().unwrap();
+        fcntl_setfl(&out, OFlags::NONBLOCK).unwrap();
+        fcntl_setfl(&err, OFlags::NONBLOCK).unwrap();
+        let mut disc = Discovery {
+            child: Some(child),
+            exit_status: None,
+            out: Some(out),
+            err: Some(err),
+            data: Vec::new(),
+            stderr: Vec::new(),
+            start: Instant::now(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            match disc.check() {
+                Ok(None) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for discovery exit"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => break other,
+            }
+        };
+        assert!(result.is_err());
+        assert!(disc.child.is_none());
+        let grandchild_pid: i32 = std::str::from_utf8(&disc.data)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(grandchild_pid).unwrap();
+        loop {
+            let alive = rustix::process::test_kill_process(pid).is_ok()
+                && std::fs::read_to_string(format!("/proc/{grandchild_pid}/stat"))
+                    .is_ok_and(|stat| !stat.contains(") Z "));
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "TERM-ignoring grandchild was not killed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn parse_models_produces_unique_valid_ids_and_bounded_picker(
+            text in "[a-zA-Z0-9 ()_\\-/\n]{0,256}",
+            steps in proptest::collection::vec(-5isize..=5, 0..16),
+        ) {
+            let catalog = parse(&text);
+            proptest::prop_assert!(catalog.iter().map(Vec::len).sum::<usize>() <= 1024);
+            let mut seen = std::collections::HashSet::new();
+            for group in &catalog {
+                for choice in group {
+                    proptest::prop_assert!(validate_id(&choice.id));
+                    proptest::prop_assert!(seen.insert(choice.id.as_str()));
+                }
+            }
+            if !catalog.is_empty() {
+                let mut picker = Picker {
+                    groups: catalog,
+                    open: true,
+                    right: false,
+                    family: 0,
+                    level: 0,
+                    active: Choice::default(),
+                    failed: false,
+                    first: 0,
+                };
+                for step in steps {
+                    picker.right = step.abs() % 2 == 1;
+                    picker.step(step.signum());
+                    proptest::prop_assert!(picker.family < picker.groups.len());
+                    proptest::prop_assert!(picker.level < picker.groups[picker.family].len());
+                }
+            }
         }
     }
 }

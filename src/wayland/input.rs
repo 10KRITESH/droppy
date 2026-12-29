@@ -26,6 +26,7 @@ pub(super) fn hit_permission_decision(hit: Hit) -> Option<crate::agy::Permission
 
 fn approval_button_rect(bounds: &Bounds, hit: Hit) -> Option<(f32, f32, f32, f32)> {
     match hit {
+        Hit::ApprovalDetail if bounds.approval_pages > 0 => bounds.approval_text_rect,
         Hit::Deny => bounds.deny_rect,
         Hit::ApproveAlways => bounds.approve_always_rect,
         Hit::Approve => bounds.approve_rect,
@@ -34,9 +35,14 @@ fn approval_button_rect(bounds: &Bounds, hit: Hit) -> Option<(f32, f32, f32, f32
 }
 
 fn step_approval_focus(bounds: &Bounds, current: Hit, forward: bool) -> Option<Hit> {
-    let mut buttons = [Hit::None; 3];
+    let mut buttons = [Hit::None; 4];
     let mut len = 0;
-    for candidate in [Hit::Deny, Hit::ApproveAlways, Hit::Approve] {
+    for candidate in [
+        Hit::ApprovalDetail,
+        Hit::Deny,
+        Hit::ApproveAlways,
+        Hit::Approve,
+    ] {
         if approval_button_rect(bounds, candidate).is_some() {
             buttons[len] = candidate;
             len += 1;
@@ -55,6 +61,24 @@ fn step_approval_focus(bounds: &Bounds, current: Hit, forward: bool) -> Option<H
 }
 
 impl State {
+    pub(super) fn middle_click_paste(&mut self) {
+        if self.app.ui.closing() {
+            return;
+        }
+        let d = &self.app.ui.draft;
+        if self.app.paste.is_some() {
+            self.app.ui.notify("Paste already in progress");
+        } else if self.app.copy.is_some() {
+            self.app.ui.notify("Wait for copy to finish");
+        } else {
+            match PasteJob::start(d) {
+                Ok(job) => self.app.paste = Some(job),
+                Err(msg) => self.app.ui.notify(msg),
+            }
+        }
+        self.app.dirty = true;
+    }
+
     pub(super) fn scroll(&mut self, delta: isize) {
         if self.app.ui.picker.open {
             self.app.ui.picker.right =
@@ -65,12 +89,15 @@ impl State {
         }
         if self.app.ui.quick_picker_open {
             let len = self.app.ui.quick_prompts.len();
-            if len > 0 {
+            if len == 0 {
+                self.app.ui.quick_picker_open = false;
+                self.app.ui.quick_picker_idx = 0;
+            } else {
                 let cur = self.app.ui.quick_picker_idx.min(len - 1) as isize;
                 self.app.ui.quick_picker_idx =
                     (cur + delta.signum()).rem_euclid(len as isize) as usize;
-                self.app.dirty = true;
             }
+            self.app.dirty = true;
             return;
         }
         let c = &mut self.app.ui.chat;
@@ -103,7 +130,9 @@ impl State {
         if !ui.quick_picker_open || ui.chat.approval.is_some() {
             return;
         }
-        let Some(qp) = ui.quick_prompts.get(index) else { return };
+        let Some(qp) = ui.quick_prompts.get(index) else {
+            return;
+        };
         ui.quick_picker_idx = index;
         ui.quick_picker_open = false;
         if !ui.draft.fits(&qp.prompt) {
@@ -113,8 +142,12 @@ impl State {
         ui.draft.insert(&qp.prompt);
         match qp.attach {
             crate::config::PromptAttach::None => {}
-            crate::config::PromptAttach::Full => self.pending_capture = Some(crate::capture::CaptureRequest::Full),
-            crate::config::PromptAttach::Region => self.pending_capture = Some(crate::capture::CaptureRequest::Region),
+            crate::config::PromptAttach::Full => {
+                self.pending_capture = Some(crate::capture::CaptureRequest::Full)
+            }
+            crate::config::PromptAttach::Region => {
+                self.pending_capture = Some(crate::capture::CaptureRequest::Region)
+            }
         }
         ui.set_expanded(now, true);
     }
@@ -138,24 +171,25 @@ impl State {
             return;
         }
         let ctrl = active(xkb::MOD_NAME_CTRL);
-        if ctrl && matches!(sym, k::KEY_q | k::KEY_Q) {
+        let alt = active(xkb::MOD_NAME_ALT);
+        let logo = active(xkb::MOD_NAME_LOGO);
+        if ctrl && !alt && !logo && matches!(sym, k::KEY_q | k::KEY_Q) {
             self.request_quit(now);
             return;
         }
-        if ctrl && sym == k::KEY_comma {
+        if ctrl && !alt && !logo && sym == k::KEY_comma {
             self.open_settings(now);
             return;
         }
-        if ctrl && matches!(sym, k::KEY_n | k::KEY_N) {
+        if ctrl && !alt && !logo && matches!(sym, k::KEY_n | k::KEY_N) {
             self.app.reset_chat(configured_style(&self.app.config));
             self.layout = Layout::default();
-            self.buffer_damage = [crate::render::Damage::FULL; 2];
             self.pressed_send = None;
             self.pressed_link = None;
             self.repeat = None;
             return;
         }
-        if ctrl && matches!(sym, k::KEY_m | k::KEY_M) {
+        if ctrl && !alt && !logo && matches!(sym, k::KEY_m | k::KEY_M) {
             if self.app.ui.chat.approval.is_some() {
                 self.app.ui.picker.open = false;
                 return;
@@ -169,30 +203,22 @@ impl State {
             }
             return;
         }
-        if ctrl && matches!(sym, k::KEY_p | k::KEY_P) {
+        if ctrl && !alt && !logo && matches!(sym, k::KEY_p | k::KEY_P) {
             if self.app.ui.chat.approval.is_some() {
                 self.app.ui.quick_picker_open = false;
                 self.app.ui.quick_picker_idx = 0;
                 return;
             }
             self.app.ui.picker.open = false;
-            if self.app.config.quick_prompts.is_empty() {
-                self.app.ui.quick_picker_open = false;
-                self.app.ui.quick_picker_idx = 0;
-                self.app.ui.quick_prompts.clear();
+            self.sync_quick_prompts();
+            if self.app.ui.quick_prompts.is_empty() {
                 self.app.ui.notify("No quick prompts saved in Settings");
                 return;
             }
-            self.app.ui.quick_prompts = self.app.config.quick_prompts.clone();
             if self.app.ui.quick_picker_open {
                 self.app.ui.quick_picker_open = false;
             } else {
                 self.app.ui.quick_picker_open = true;
-                self.app.ui.quick_picker_idx = self
-                    .app
-                    .ui
-                    .quick_picker_idx
-                    .min(self.app.ui.quick_prompts.len() - 1);
                 self.app.ui.set_expanded(now, true);
             }
             self.app.dirty = true;
@@ -244,8 +270,6 @@ impl State {
             }
             return;
         }
-        let alt = active(xkb::MOD_NAME_ALT);
-        let logo = active(xkb::MOD_NAME_LOGO);
         if self.app.ui.chat.approval.is_some() && !logo {
             let approval_id = self.app.ui.chat.approval.as_ref().map(|r| r.id);
             let bounds_fresh = approval_id.is_some() && self.bounds.approval_id == approval_id;
@@ -254,8 +278,11 @@ impl State {
                     k::KEY_Tab | k::KEY_ISO_Left_Tab => {
                         let forward = sym == k::KEY_Tab && !shift;
                         if bounds_fresh
-                            && let Some(next) =
-                                step_approval_focus(&self.bounds, self.app.ui.approval_focus, forward)
+                            && let Some(next) = step_approval_focus(
+                                &self.bounds,
+                                self.app.ui.approval_focus,
+                                forward,
+                            )
                         {
                             self.app.ui.approval_focus = next;
                             self.app.dirty = true;
@@ -310,16 +337,26 @@ impl State {
                         }
                         k::KEY_Return | k::KEY_KP_Enter | k::KEY_space => {
                             let focused = self.app.ui.approval_focus;
-                            self.app.ui.approval_focus = Hit::None;
-                            if bounds_fresh
-                                && approval_button_rect(&self.bounds, focused).is_some()
-                                && let Some(decision) = hit_permission_decision(focused)
-                            {
-                                #[cfg(test)]
+                            if focused == Hit::ApprovalDetail {
+                                if bounds_fresh
+                                    && approval_button_rect(&self.bounds, focused).is_some()
                                 {
-                                    self.last_permission_decision = Some(decision);
+                                    self.app.ui.approval_expanded = !self.app.ui.approval_expanded;
+                                } else {
+                                    self.app.ui.approval_focus = Hit::None;
                                 }
-                                self.app.respond_permission(decision);
+                            } else {
+                                self.app.ui.approval_focus = Hit::None;
+                                if bounds_fresh
+                                    && approval_button_rect(&self.bounds, focused).is_some()
+                                    && let Some(decision) = hit_permission_decision(focused)
+                                {
+                                    #[cfg(test)]
+                                    {
+                                        self.last_permission_decision = Some(decision);
+                                    }
+                                    self.app.respond_permission(decision);
+                                }
                             }
                             self.app.dirty = true;
                         }
@@ -340,7 +377,7 @@ impl State {
                 self.app.cancel_turn();
             }
             self.dismiss(now);
-        } else if ctrl {
+        } else if ctrl && !alt && !logo {
             match sym {
                 k::KEY_a | k::KEY_A => {
                     d.anchor = 0;
@@ -433,6 +470,9 @@ impl State {
             }
         }
     }
+    fn ui_moving(&self, now: Instant) -> bool {
+        self.app.ui.moving(now) || self.layout.animating(now)
+    }
     pub(super) fn hit_at(&self, x: f32, y: f32) -> Hit {
         if self.app.ui.expanded()
             && !self.app.ui.closing()
@@ -451,15 +491,44 @@ impl State {
             }
         }
         let hit = self.bounds.hit(x, y);
-        if hit == Hit::AutoApprove && self.app.ui.moving(Instant::now()) {
+        let now = Instant::now();
+        let moving = self.ui_moving(now);
+        if matches!(hit, Hit::AutoApprove | Hit::ApprovalDetail) && moving {
             return Hit::None;
         }
-        if hit == Hit::Sandbox
-            && (!self.app.ui.sandbox_available() || self.app.ui.moving(Instant::now()))
-        {
+        if hit == Hit::Sandbox && (!self.app.ui.sandbox_available() || moving) {
             return Hit::None;
         }
         hit
+    }
+    pub(super) fn refresh_cursor(&mut self) {
+        let shape = match self.app.ui.hover {
+            Hit::Draft => cursor::Shape::Text,
+            Hit::AutoApprove if !self.app.ui.approval_available() => cursor::Shape::Default,
+            Hit::Model
+            | Hit::AutoApprove
+            | Hit::Sandbox
+            | Hit::Approve
+            | Hit::ApproveAlways
+            | Hit::Deny
+            | Hit::ApprovalDetail
+            | Hit::Capture
+            | Hit::ClearAttachment
+            | Hit::QuickPrompt(_)
+            | Hit::Family(_)
+            | Hit::Level(_)
+            | Hit::Refresh
+            | Hit::Expand
+            | Hit::Close
+            | Hit::Send
+            | Hit::CopyBlock(_)
+            | Hit::Link(_)
+            | Hit::Details => cursor::Shape::Pointer,
+            Hit::Transcript | Hit::None => cursor::Shape::Default,
+        };
+        if let (Some(cursor), Some(serial)) = (&self.devices.cursor, self.devices.serial) {
+            cursor.set_shape(serial, shape);
+        }
     }
     pub(super) fn sync_hover(&mut self) -> bool {
         let hit = self.hit_at(self.pointer.0, self.pointer.1);
@@ -471,45 +540,14 @@ impl State {
             self.app.ui.hover = hit;
             self.app.ui.hovered_url = next_url;
             self.app.dirty = true;
-            if let (Some(cursor), Some(serial)) = (&self.devices.cursor, self.devices.serial) {
-                cursor.set_shape(
-                    serial,
-                    match hit {
-                        Hit::Draft => cursor::Shape::Text,
-                        Hit::AutoApprove if !self.app.ui.approval_available() => {
-                            cursor::Shape::Default
-                        }
-                        Hit::Model
-                        | Hit::AutoApprove
-                        | Hit::Sandbox
-                        | Hit::Approve
-                        | Hit::ApproveAlways
-                        | Hit::Deny
-                        | Hit::ApprovalDetail
-                        | Hit::Capture
-                        | Hit::ClearAttachment
-                        | Hit::QuickPrompt(_)
-                        | Hit::Family(_)
-                        | Hit::Level(_)
-                        | Hit::Refresh
-                        | Hit::Expand
-                        | Hit::Close
-                        | Hit::Send
-                        | Hit::CopyBlock(_)
-                        | Hit::Link(_)
-                        | Hit::Details => cursor::Shape::Pointer,
-                        Hit::Transcript => cursor::Shape::Default,
-                        Hit::None => cursor::Shape::Default,
-                    },
-                );
-            }
+            self.refresh_cursor();
             true
         } else {
             false
         }
     }
     pub(super) fn motion(&mut self, x: f64, y: f64) {
-        self.pointer = (x as f32, y as f32);
+        self.pointer = (x as f32, y as f32 - self.panel_offset as f32);
         self.sync_hover();
         if self.app.ui.pressed == Hit::Draft {
             let at = self
@@ -575,7 +613,7 @@ impl State {
                         self.app.ui.set_expanded(now, !self.app.ui.expanded());
                     }
                     Hit::AutoApprove
-                        if self.app.ui.approval_available() && !self.app.ui.moving(now) =>
+                        if self.app.ui.approval_available() && !self.ui_moving(now) =>
                     {
                         let prev = self.app.ui.auto_approve;
                         self.app.set_approval(!prev);
@@ -601,7 +639,7 @@ impl State {
                         });
                     }
                     Hit::Approve | Hit::ApproveAlways | Hit::Deny => {
-                        if !self.app.ui.moving(now)
+                        if !self.ui_moving(now)
                             && self.pressed_approval
                                 == self.app.ui.chat.approval.as_ref().map(|a| (a.id, hit))
                             && let Some(decision) = hit_permission_decision(hit)
@@ -614,7 +652,7 @@ impl State {
                             self.app.respond_permission(decision);
                         }
                     }
-                    Hit::ApprovalDetail => {
+                    Hit::ApprovalDetail if !self.ui_moving(now) => {
                         self.app.ui.approval_expanded = !self.app.ui.approval_expanded;
                         self.app.dirty = true;
                     }

@@ -1,0 +1,36 @@
+# Maintainer: Kritesh Goud
+pkgname=droppy
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Lightweight Wayland desktop AI overlay with companion GPUI settings app'
+arch=('x86_64')
+url='https://github.com/10KRITESH/dropy'
+# Update once a LICENSE file is added to the repository.
+license=('custom:UNLICENSED')
+depends=('wayland' 'libxkbcommon' 'curl' 'wl-clipboard')
+optdepends=(
+  'grim: fallback screenshot capture'
+  'slurp: region selection capture'
+  'libsecret: OS keyring storage via secret-tool'
+  'libnotify: background task notifications via notify-send'
+  'xdg-utils: open links and config folder'
+  'hyprland: focus-grab click-outside dismissal and private window checks'
+)
+makedepends=('cargo')
+source=()
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --locked
+  cargo build --release --locked --manifest-path settings/Cargo.toml
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 target/release/droppy "$pkgdir/usr/bin/droppy"
+  install -Dm755 settings/target/release/droppy-settings "$pkgdir/usr/bin/droppy-settings"
+  install -Dm644 .agents/agents/droppy-chat.md "$pkgdir/usr/share/droppy/.agents/agents/droppy-chat.md"
+  install -Dm644 packaging/droppy.desktop "$pkgdir/usr/share/applications/droppy.desktop"
+  install -Dm644 packaging/droppy-settings.desktop "$pkgdir/usr/share/applications/droppy-settings.desktop"
+  install -Dm644 assets/droppy.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/droppy.svg"
+}

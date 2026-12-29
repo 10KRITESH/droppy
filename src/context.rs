@@ -33,7 +33,13 @@ impl Context {
             question[..question.floor_char_boundary(question.len().min(512))].to_owned(),
         );
         if self.turns >= LIMIT || self.bytes >= MAX_BYTES {
-            self.pending = serde_json::to_string(&self.recent).ok();
+            self.pending = match serde_json::to_string(&self.recent) {
+                Ok(notes) => Some(notes),
+                Err(e) => {
+                    crate::log::line(&format!("context: rollover serialization failed: {e}"));
+                    None
+                }
+            };
             self.recent.clear();
             self.turns = 0;
             self.bytes = 0;
@@ -62,5 +68,33 @@ mod tests {
         c.complete(&"界".repeat(500), &"x".repeat(MAX_BYTES));
         assert!(c.fresh());
         assert!(c.prompt("next").len() < 800);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn context_rollover_never_leaks_answers_and_respects_thresholds(
+            turns in proptest::collection::vec(("[a-z ]{1,32}", "[A-Z0-9]{1,32}"), 1..40),
+            next_q in "[a-z]{1,16}",
+        ) {
+            let mut c = Context::default();
+            let mut sentinel_answers = Vec::new();
+            let mut total_bytes = 0usize;
+            for (i, (q, a)) in turns.iter().enumerate() {
+                let marker = format!("ANS_SENTINEL_{i}_{a}");
+                total_bytes = total_bytes.saturating_add(q.len() + marker.len());
+                c.complete(q, &marker);
+                sentinel_answers.push(marker);
+                let expected_fresh = (i + 1) >= LIMIT || total_bytes >= MAX_BYTES;
+                proptest::prop_assert_eq!(c.fresh(), expected_fresh);
+                if expected_fresh {
+                    let p = c.prompt(&next_q);
+                    for s in &sentinel_answers {
+                        proptest::prop_assert!(!p.contains(s.as_str()));
+                    }
+                    proptest::prop_assert!(p.contains(&next_q));
+                    break;
+                }
+            }
+        }
     }
 }

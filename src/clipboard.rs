@@ -96,6 +96,7 @@ impl Drop for CopyJob {
 }
 
 fn copy_with(mut command: Command, mut bytes: &[u8], cancel: &AtomicBool) -> bool {
+    crate::desktop_filter_env(&mut command);
     if cancel.load(Ordering::Relaxed) {
         return false;
     }
@@ -109,7 +110,10 @@ fn copy_with(mut command: Command, mut bytes: &[u8], cancel: &AtomicBool) -> boo
         return false;
     };
     let deadline = Instant::now() + COPY_TIMEOUT;
-    let mut pipe = child.stdin.take().unwrap();
+    let Some(mut pipe) = child.stdin.take() else {
+        crate::agy::terminate_group(child, false);
+        return false;
+    };
     let result = (|| -> anyhow::Result<bool> {
         rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK)?;
         while !bytes.is_empty() && Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
@@ -251,6 +255,7 @@ fn is_empty_clipboard_exit(status: std::process::ExitStatus, stderr: &[u8]) -> b
     }
     trimmed.contains("nothing is copied")
         || trimmed.contains("no selection")
+        || trimmed.contains("no suitable type")
         || trimmed.contains("clipboard is empty")
         || trimmed
             .find("selection")
@@ -258,6 +263,7 @@ fn is_empty_clipboard_exit(status: std::process::ExitStatus, stderr: &[u8]) -> b
 }
 
 fn paste_with(mut cmd: Command, cancel: &AtomicBool) -> PasteOutcome {
+    crate::desktop_filter_env(&mut cmd);
     if cancel.load(Ordering::Relaxed) {
         return PasteOutcome::Changed;
     }
@@ -380,10 +386,7 @@ fn paste_with(mut cmd: Command, cancel: &AtomicBool) -> PasteOutcome {
         return PasteOutcome::Failed;
     }
     let raw = String::from_utf8_lossy(&data);
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
-        .collect();
+    let cleaned = crate::config::sanitize_prose(&raw);
     if cleaned.is_empty() {
         PasteOutcome::Empty
     } else {
@@ -398,13 +401,17 @@ fn paste_text(cancel: &AtomicBool) -> PasteOutcome {
 }
 
 pub fn is_safe_url(url: &str) -> bool {
-    (url.starts_with("https://") || url.starts_with("http://"))
-        && url.len() <= 2048
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    url.len() <= 2048
         && !url.chars().any(|c| {
-            c.is_control()
-                || c.is_ascii_whitespace()
-                || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            c.is_control() || c.is_whitespace() || c == '\\' || crate::config::has_bidi_control(c)
         })
+        && crate::config::web_host(rest.split(['/', '?', '#']).next().unwrap_or_default()).is_ok()
 }
 
 #[derive(Default)]
@@ -431,7 +438,9 @@ impl UrlOpener {
             crate::log::line("clipboard: too many active xdg-open processes");
             return Err("Too many links opening; try again");
         }
-        let child = Command::new("xdg-open")
+        let mut cmd = Command::new("xdg-open");
+        crate::desktop_filter_env(&mut cmd);
+        let child = cmd
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -516,6 +525,18 @@ mod tests {
     fn url_validation() {
         assert!(is_safe_url("https://example.com/path?a=1"));
         assert!(is_safe_url("http://localhost:8080"));
+        assert!(is_safe_url("https://[::1]:443/a?b=@"));
+        for bad in [
+            "https:///foo",
+            "https://?q",
+            "https://a@b",
+            "http://a:99999",
+            "https://a\\b",
+            "https://a/\u{a0}",
+            "http://[invalid]",
+        ] {
+            assert!(!is_safe_url(bad), "{bad}");
+        }
         assert!(!is_safe_url("file:///etc/passwd"));
         assert!(!is_safe_url("javascript:alert(1)"));
         assert!(!is_safe_url("https://example.com/\nfoo"));
@@ -577,6 +598,10 @@ mod tests {
             b"Selection \"CLIPBOARD\" is empty"
         ));
         assert!(is_empty_clipboard_exit(code(1), b"Clipboard is empty"));
+        assert!(is_empty_clipboard_exit(
+            code(1),
+            b"No suitable type of content copied"
+        ));
 
         assert!(!is_empty_clipboard_exit(
             code(1),

@@ -1,3 +1,4 @@
+use super::tokens::{ALPHA_HAIRLINE, DRAFT_ROW_H, FONT_COMPOSER};
 use super::*;
 
 // Keep the same text bounds for wrapping, cursor positions, and glyph clipping.
@@ -20,6 +21,58 @@ fn draft_state(e: f32) -> (bool, f32) {
     (open, alpha)
 }
 
+pub(super) fn draw_well(p: &mut Pixmap, b: Bounds, s: &Style, alpha: f32) {
+    let well = round(
+        b.x + 12.,
+        TOP + b.h - 12. - b.field_h,
+        b.w - 24.,
+        b.field_h,
+        22.,
+    );
+    fill(p, &well, &paint(s.ink, alpha * 0.055));
+    stroke(p, &well, &paint(s.ink, alpha * ALPHA_HAIRLINE), 1.);
+}
+
+// The caret is the last layer. Save the pixels beneath it so a blink
+// doesn't have to redraw the shell, transcript, buttons or draft text.
+pub(super) struct Caret {
+    x: usize,
+    y: f32,
+    ink: Rgb,
+    alpha: f32,
+    background: [[PremultipliedColorU8; 2]; 21],
+}
+
+impl Layout {
+    pub fn blink(&mut self, canvas: &mut Pixmap, visible: bool) -> bool {
+        let Some(caret) = &self.caret else {
+            return false;
+        };
+        let y = caret.y.floor() as usize;
+        for (i, row) in caret.background.iter().enumerate() {
+            let at = (y + i) * WIDTH as usize + caret.x;
+            canvas.pixels_mut()[at..at + 2].copy_from_slice(row);
+        }
+        if visible {
+            rect(
+                canvas,
+                caret.x as f32,
+                caret.y,
+                1.6,
+                19.5,
+                &paint(caret.ink, caret.alpha),
+            );
+        }
+        self.last_damage = Damage {
+            x: caret.x as u32,
+            y: y as u32,
+            w: 2,
+            h: 21,
+        };
+        true
+    }
+}
+
 impl Layout {
     pub(super) fn prepare(&mut self, f: &mut Font, d: &Draft, panel_width: f32) -> usize {
         let width = expanded_text_width(panel_width) - 2.; // leave room for the caret
@@ -32,12 +85,12 @@ impl Layout {
         let mut row = 0;
         let mut x = 0.;
         for (i, ch) in d.text.char_indices() {
-            let w = f.advance(ch) * 16. / f.em;
+            let w = f.advance(ch) * FONT_COMPOSER / f.em;
             if ch != '\n' && x + w > width {
                 row += 1;
                 x = 0.;
             }
-            self.stops_base.push((i, x, row as f32 * ROW));
+            self.stops_base.push((i, x, row as f32 * DRAFT_ROW_H));
             if ch == '\n' {
                 row += 1;
                 x = 0.;
@@ -45,7 +98,8 @@ impl Layout {
                 x += w
             }
         }
-        self.stops_base.push((d.text.len(), x, row as f32 * ROW));
+        self.stops_base
+            .push((d.text.len(), x, row as f32 * DRAFT_ROW_H));
         self.stops_rows = (row + 1).min(3);
         self.stops_rows
     }
@@ -64,16 +118,20 @@ impl Layout {
         let cy = TOP + b.h - 12. - b.field_h + 22.;
         let alpha = a * fade;
         let (x, y, limit, lines) = if open {
-            let well = round(b.x + 12., cy - 22., b.w - 24., b.field_h, 22.);
-            fill(p, &well, &paint(s.ink, alpha * 0.055));
-            stroke(p, &well, &paint(s.ink, alpha * 0.065), 1.);
+            if !self
+                .shell_cache
+                .as_ref()
+                .is_some_and(shell::ShellCache::includes_well)
+            {
+                draw_well(p, b, s, alpha);
+            }
             widgets::capture_button(p, ui, b, cy, alpha);
             widgets::send(p, ui, b, alpha);
             (
                 b.x + 56.,
                 cy,
                 expanded_text_width(b.w),
-                ((b.field_h - 44.) / ROW).round(),
+                ((b.field_h - 44.) / DRAFT_ROW_H).round(),
             )
         } else {
             (b.x + 57., TOP + 30., b.w - 148., 0.)
@@ -91,7 +149,7 @@ impl Layout {
             let lookahead = 16_f32.min(limit * 0.25);
             x - (cx - (limit - lookahead)).max(0.)
         };
-        let dy = y - (caret - lines * ROW).max(0.);
+        let dy = y - (caret - lines * DRAFT_ROW_H).max(0.);
         self.stops.clear();
         self.stops.extend(
             self.stops_base
@@ -103,9 +161,9 @@ impl Layout {
         }
         let ink_a = (alpha * 255.) as u32;
         let selection = paint(s.blue, alpha * 0.28);
-        let scale = 16. / f.em;
+        let scale = FONT_COMPOSER / f.em;
         for ((i, ch), &(_, px, py)) in d.text.char_indices().zip(&self.stops) {
-            if py < y - 0.01 || py > y + lines * ROW + 0.01 || ch == '\n' || px < x {
+            if py < y - 0.01 || py > y + lines * DRAFT_ROW_H + 0.01 || ch == '\n' || px < x {
                 continue;
             }
             let adv = f.advance(ch) * scale;
@@ -115,13 +173,8 @@ impl Layout {
             if d.range().contains(&i) {
                 rect(p, px, py - 10., adv, 21., &selection)
             }
-            let mut ix = px.floor() as i32;
-            let mut sub = ((px - ix as f32) * 4.).round() as u8;
-            if sub == 4 {
-                ix += 1;
-                sub = 0;
-            }
-            let bm = f.bitmap(ch, 16., sub, FaceKind::Regular);
+            let (ix, sub) = subpixel_x(px);
+            let bm = f.bitmap(ch, FONT_COMPOSER, sub, FaceKind::Regular);
             if bm.w > 0 {
                 blit_glyph(p, bm, ix, (py + 6.).round() as i32, s.ink, ink_a);
             }
@@ -144,7 +197,7 @@ impl Layout {
                 placeholder,
                 x,
                 y + 5.5,
-                16.,
+                FONT_COMPOSER,
                 &paint(
                     s.ink,
                     alpha
@@ -153,33 +206,39 @@ impl Layout {
                         } else if s.material.is_some() {
                             0.72
                         } else {
-                            0.42
+                            0.58
                         },
                 ),
             );
         }
-        if d.range().is_empty() && ui.caret_on {
-            rect(
-                p,
-                (dx + cx).round(),
-                dy + caret - 9.5,
-                1.6,
-                19.5,
-                &paint(
-                    if s.material.is_some() {
-                        s.blue
-                    } else {
-                        [82, 165, 255]
-                    },
+        if d.range().is_empty() {
+            let x = (dx + cx).round();
+            let y = dy + caret - 9.5;
+            let ink = s.blue;
+            if x >= 0. && x + 2. <= WIDTH as f32 && y >= 0. && y + 21. <= HEIGHT as f32 {
+                let x = x as usize;
+                let background = std::array::from_fn(|i| {
+                    let at = (y.floor() as usize + i) * WIDTH as usize + x;
+                    [p.pixels()[at], p.pixels()[at + 1]]
+                });
+                self.caret = Some(Caret {
+                    x,
+                    y,
+                    ink,
                     alpha,
-                ),
-            )
+                    background,
+                });
+            }
+            if ui.caret_visible() {
+                rect(p, x, y, 1.6, 19.5, &paint(ink, alpha));
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::tokens::{DRAFT_ROW_H, FONT_COMPOSER};
     use super::*;
 
     fn first_ink_diff_x(a: &Pixmap, b: &Pixmap, x0: u32, x1: u32, y0: u32, y1: u32) -> Option<u32> {
@@ -203,13 +262,14 @@ mod tests {
         let mut style = Style::load();
         style.panel_width = 420.;
         let mut ui = Ui::new(style, now);
-        let fill_line = "m".repeat((expanded_text_width(420.) / (f.advance('m') * 16. / f.em)) as usize);
+        let fill_line = "m"
+            .repeat((expanded_text_width(420.) / (f.advance('m') * FONT_COMPOSER / f.em)) as usize);
         ui.insert(now, &format!("{fill_line}\nsecond"));
         let rows = layout.prepare(&mut f, &ui.draft, 420.);
         assert!(rows >= 2);
         for e in [0.6_f32, 1.0_f32] {
             let mut b = Bounds::with_panel_width(1., e, 420.);
-            b.field_h = 44. + (rows - 1) as f32 * ROW;
+            b.field_h = 44. + (rows - 1) as f32 * DRAFT_ROW_H;
             let expected_x = b.x + 56.;
             let mut baseline = None;
             for cursor in [0, fill_line.len(), ui.draft.text.len()] {

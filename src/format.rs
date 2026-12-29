@@ -1,6 +1,6 @@
 // Structured Markdown parser yielding styled prose spans and fenced code blocks.
 // Raw HTML tags and file:// targets are stripped; http(s):// links stay clickable.
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +21,10 @@ pub struct StyledSpan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocBlock {
     Prose(Vec<StyledSpan>),
-    CodeBlock { code: Arc<str> },
+    CodeBlock {
+        code: Arc<str>,
+        lang: Option<Arc<str>>,
+    },
 }
 
 fn keep_url(url: &str) -> bool {
@@ -105,9 +108,13 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
     let mut spans: Vec<StyledSpan> = Vec::new();
     let mut list: Vec<Option<u64>> = Vec::new();
     let mut strong_depth = 0usize;
+    // Track emphasis separately from strong; both currently render as Bold because
+    // the renderer's exhaustive SpanStyle match has no Italic face yet.
+    let mut emphasis_depth = 0usize;
     let mut heading_depth = 0usize;
     let mut active_link: Option<Arc<str>> = None;
     let mut code_block: Option<String> = None;
+    let mut code_lang: Option<Arc<str>> = None;
 
     let mut cell = 0;
     for event in Parser::new_ext(text, pulldown_cmark::Options::ENABLE_TABLES) {
@@ -116,9 +123,11 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                 Event::Text(s) => code.push_str(&s),
                 Event::End(TagEnd::CodeBlock) => {
                     let trimmed = code.trim_end_matches('\n');
+                    let lang = code_lang.take();
                     if !trimmed.is_empty() {
                         blocks.push(DocBlock::CodeBlock {
                             code: Arc::from(trimmed),
+                            lang,
                         });
                     }
                     code_block = None;
@@ -129,15 +138,37 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
         }
 
         match event {
-            Event::Start(Tag::CodeBlock(_)) => {
+            Event::Start(Tag::CodeBlock(kind)) => {
                 flush_prose(&mut blocks, &mut spans);
+                code_lang = match kind {
+                    CodeBlockKind::Fenced(info) => {
+                        let info = info.trim();
+                        if info.is_empty() {
+                            None
+                        } else {
+                            Some(Arc::from(info))
+                        }
+                    }
+                    CodeBlockKind::Indented => None,
+                };
                 code_block = Some(String::new());
             }
-            Event::Start(Tag::Strong | Tag::Emphasis) => strong_depth += 1,
-            Event::End(TagEnd::Strong | TagEnd::Emphasis) => {
-                strong_depth = strong_depth.saturating_sub(1)
+            Event::Start(Tag::Strong) => strong_depth += 1,
+            Event::End(TagEnd::Strong) => strong_depth = strong_depth.saturating_sub(1),
+            Event::Start(Tag::Emphasis) => emphasis_depth += 1,
+            Event::End(TagEnd::Emphasis) => emphasis_depth = emphasis_depth.saturating_sub(1),
+            Event::Start(Tag::Heading { .. }) => {
+                heading_depth += 1;
+                let break_text = match spans.last() {
+                    None => None,
+                    Some(s) if s.text.is_empty() || s.text.ends_with("\n\n") => None,
+                    Some(s) if s.text.ends_with('\n') => Some("\n"),
+                    Some(_) => Some("\n\n"),
+                };
+                if let Some(break_text) = break_text {
+                    push_span(&mut spans, break_text, SpanStyle::Normal, None);
+                }
             }
-            Event::Start(Tag::Heading { .. }) => heading_depth += 1,
             Event::End(TagEnd::Heading(_)) => {
                 heading_depth = heading_depth.saturating_sub(1);
                 push_span(&mut spans, "\n\n", SpanStyle::Normal, None);
@@ -153,7 +184,7 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
             Event::Text(s) => {
                 let (style, url) = if let Some(ref u) = active_link {
                     (SpanStyle::Link, Some(u))
-                } else if strong_depth > 0 || heading_depth > 0 {
+                } else if strong_depth > 0 || heading_depth > 0 || emphasis_depth > 0 {
                     (SpanStyle::Bold, None)
                 } else {
                     (SpanStyle::Normal, None)
@@ -178,7 +209,7 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                 " ",
                 if active_link.is_some() {
                     SpanStyle::Link
-                } else if strong_depth + heading_depth > 0 {
+                } else if strong_depth + heading_depth + emphasis_depth > 0 {
                     SpanStyle::Bold
                 } else {
                     SpanStyle::Normal
@@ -239,6 +270,7 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
         if !trimmed.is_empty() {
             blocks.push(DocBlock::CodeBlock {
                 code: Arc::from(trimmed),
+                lang: code_lang.take(),
             });
         }
     }
@@ -259,7 +291,7 @@ pub fn plain(text: &str) -> String {
                     out.push_str(&s.text);
                 }
             }
-            DocBlock::CodeBlock { code } => out.push_str(&code),
+            DocBlock::CodeBlock { code, .. } => out.push_str(&code),
         }
     }
     out.trim_end().to_owned()
@@ -273,7 +305,9 @@ fn parses_links_code_bold_and_blocks() {
     );
     let parsed = parse("Docs: [Example](https://example.com/docs)\n\n```rs\nfn hi() {}\n```");
     assert_eq!(parsed.len(), 2);
-    assert!(matches!(&parsed[1], DocBlock::CodeBlock { code } if code.as_ref() == "fn hi() {}"));
+    assert!(
+        matches!(&parsed[1], DocBlock::CodeBlock { code, .. } if code.as_ref() == "fn hi() {}")
+    );
     if let DocBlock::Prose(spans) = &parsed[0] {
         assert!(
             spans.iter().any(|s| s.style == SpanStyle::Link
@@ -294,4 +328,116 @@ fn multiline_and_code_links() {
     };
     assert_eq!(spans[0].text, "one two");
     assert_eq!(spans.last().unwrap().style, SpanStyle::Link);
+}
+
+#[test]
+fn fenced_code_preserves_language_info() {
+    let blocks = parse("```  rust  \nfn main() {}\n```");
+    assert!(matches!(
+        &blocks[0],
+        DocBlock::CodeBlock { code, lang }
+            if code.as_ref() == "fn main() {}" && lang.as_deref() == Some("rust")
+    ));
+
+    let blocks = parse("```rust title=demo\nlet x = 1;\n```");
+    assert!(matches!(
+        &blocks[0],
+        DocBlock::CodeBlock { lang: Some(lang), .. }
+            if lang.as_ref() == "rust title=demo"
+    ));
+
+    let blocks = parse("```\nplain\n```");
+    assert!(matches!(&blocks[0], DocBlock::CodeBlock { lang: None, .. }));
+
+    let blocks = parse("    indented\n");
+    assert!(matches!(&blocks[0], DocBlock::CodeBlock { lang: None, .. }));
+}
+
+#[test]
+fn headings_start_on_a_new_line_and_stay_bold() {
+    assert_eq!(plain("- item\n# Heading"), "• item\n\nHeading");
+    assert_eq!(
+        plain("intro\n# Heading\n\nbody"),
+        "intro\n\nHeading\n\nbody"
+    );
+
+    let blocks = parse("# Title\n\nbody");
+    let DocBlock::Prose(spans) = &blocks[0] else {
+        panic!()
+    };
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.text.contains("Title") && s.style == SpanStyle::Bold)
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.text.contains("body") && s.style == SpanStyle::Normal)
+    );
+}
+
+#[test]
+fn emphasis_is_tracked_and_parsed_without_markers() {
+    let blocks = parse("before *italic* after **bold** done");
+    let DocBlock::Prose(spans) = &blocks[0] else {
+        panic!()
+    };
+    let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(joined, "before italic after bold done");
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.text == "italic" && s.style == SpanStyle::Bold)
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.text == "bold" && s.style == SpanStyle::Bold)
+    );
+    assert!(
+        spans
+            .last()
+            .is_some_and(|s| s.text.ends_with("done") && s.style == SpanStyle::Normal)
+    );
+    assert_eq!(plain("*a **b** c* _d_"), "a b c d");
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn parse_invariants_safe_links_and_merged_spans(
+            input in prop::string::string_regex("[a-zA-Z0-9*_`\\[\\]()<>/:\n#.-]{0,160}").unwrap()
+        ) {
+            let blocks = parse(&input);
+            for block in blocks {
+                if let DocBlock::Prose(spans) = block {
+                    for pair in spans.windows(2) {
+                        let a = &pair[0];
+                        let b = &pair[1];
+                        prop_assert!(!a.text.is_empty() && !b.text.is_empty());
+                        prop_assert!(
+                            a.style != b.style || a.url.as_deref() != b.url.as_deref(),
+                            "adjacent mergeable spans: {:?} {:?}",
+                            a,
+                            b
+                        );
+                    }
+                    for span in spans {
+                        prop_assert!(!span.text.is_empty());
+                        if let Some(url) = span.url.as_deref() {
+                            prop_assert!(
+                                crate::clipboard::is_safe_url(url),
+                                "unsafe link leaked: {url}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

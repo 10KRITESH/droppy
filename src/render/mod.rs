@@ -3,6 +3,7 @@ mod draft;
 mod measure;
 mod orb;
 mod shell;
+pub mod tokens;
 mod transcript;
 mod widgets;
 
@@ -10,10 +11,11 @@ use crate::{
     font::{FaceKind, Font},
     ui::*,
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tiny_skia::*;
 
 use blocks::{Block, Kind, build_doc_blocks_with_width, build_plain_block_with_width};
+use tokens::{DRAFT_ROW_H, FONT_BODY, MENU_ROW_H, RESIZE_MS, TRANSCRIPT_ROW_H};
 use transcript::TranscriptCache;
 pub use transcript::{CopyTarget, LinkTarget};
 
@@ -48,6 +50,14 @@ pub fn rect(p: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, fill: &Paint) {
 }
 
 pub fn round(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
+    let finite = |v: f32| {
+        if v.is_finite() {
+            v.clamp(-1e6, 1e6)
+        } else {
+            0.
+        }
+    };
+    let (x, y, w, h, r) = (finite(x), finite(y), finite(w), finite(h), finite(r));
     let r = r.min(w / 2.).min(h / 2.).max(0.);
     let mut b = PathBuilder::new();
     let k = r * 0.5522848;
@@ -61,7 +71,13 @@ pub fn round(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
     b.line_to(x, y + r);
     b.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
     b.close();
-    b.finish().expect("valid rounded rect path")
+    match b.finish() {
+        Some(path) => path,
+        None => match Rect::from_ltrb(0., 0., 0., 0.) {
+            Some(rect) => PathBuilder::from_rect(rect),
+            None => unreachable!("zero rect is always valid"),
+        },
+    }
 }
 
 pub fn fill(p: &mut Pixmap, path: &Path, brush: &Paint) {
@@ -232,13 +248,47 @@ fn paint_color(brush: &Paint) -> (Rgb, u32) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weight {
+    Regular,
+    Bold,
+}
+
+impl Weight {
+    #[inline]
+    fn face(self) -> FaceKind {
+        match self {
+            Self::Regular => FaceKind::Regular,
+            Self::Bold => FaceKind::Bold,
+        }
+    }
+}
+
+#[inline]
+pub(super) fn subpixel_x(x: f32) -> (i32, u8) {
+    let mut ix = x.floor() as i32;
+    let mut sub = ((x - ix as f32) * 4.).round() as u8;
+    if sub == 4 {
+        ix += 1;
+        sub = 0;
+    }
+    (ix, sub)
+}
+
 pub fn label(p: &mut Pixmap, f: &mut Font, text: &str, x: f32, y: f32, size: f32, brush: &Paint) {
-    let kind = if size < 0. {
-        FaceKind::Bold
-    } else {
-        FaceKind::Regular
-    };
-    label_kind(p, f, text, (x, y), size.abs(), kind, brush);
+    label_kind(p, f, text, (x, y), size, FaceKind::Regular, brush);
+}
+
+pub fn label_weight(
+    p: &mut Pixmap,
+    f: &mut Font,
+    text: &str,
+    pos: (f32, f32),
+    size: f32,
+    weight: Weight,
+    brush: &Paint,
+) {
+    label_kind(p, f, text, pos, size, weight.face(), brush);
 }
 
 pub fn label_kind(
@@ -261,12 +311,7 @@ pub fn label_kind(
             x += scale * f.advance_kind('\t', kind);
             continue;
         }
-        let mut ix = x.floor() as i32;
-        let mut sub = ((x - ix as f32) * 4.).round() as u8;
-        if sub == 4 {
-            ix += 1;
-            sub = 0;
-        }
+        let (ix, sub) = subpixel_x(x);
         let bm = f.bitmap(c, size, sub, kind);
         if bm.w > 0 {
             blit_glyph(p, bm, ix, iy, rgb, src_a);
@@ -276,13 +321,24 @@ pub fn label_kind(
 }
 
 pub fn fitted(f: &mut Font, text: &str, size: f32, limit: f32) -> (String, f32) {
+    fitted_weight(f, text, size, Weight::Regular, limit)
+}
+
+pub fn fitted_weight(
+    f: &mut Font,
+    text: &str,
+    size: f32,
+    weight: Weight,
+    limit: f32,
+) -> (String, f32) {
     let mut result = String::new();
     let mut width = 0.;
-    let scale = size.abs() / f.em;
-    let ell = f.weight('…', size < 0.).advance * scale;
+    let scale = size / f.em;
+    let kind = weight.face();
+    let ell = f.advance_kind('…', kind) * scale;
     let mut truncated = false;
     for c in text.chars() {
-        let step = f.weight(c, size < 0.).advance * scale;
+        let step = f.advance_kind(c, kind) * scale;
         if width + step > limit {
             truncated = true;
             break;
@@ -293,7 +349,7 @@ pub fn fitted(f: &mut Font, text: &str, size: f32, limit: f32) -> (String, f32) 
     if truncated {
         while !result.is_empty() && width + ell > limit {
             if let Some(last) = result.pop() {
-                width -= f.weight(last, size < 0.).advance * scale;
+                width -= f.advance_kind(last, kind) * scale;
             }
         }
         if ell <= limit {
@@ -319,7 +375,7 @@ pub fn wrap_bounded(
     if max_rows == 0 {
         return (Vec::new(), 0., !text.is_empty());
     }
-    let scale = 15. / f.em;
+    let scale = FONT_BODY / f.em;
     let mut rows = Vec::new();
     let mut longest = 0_f32;
     let flush = |row: &mut String,
@@ -377,17 +433,28 @@ pub fn wrap_bounded(
     (rows, longest.ceil(), false)
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn explanation(text: &str) -> &'static str {
-    let msg = text.to_lowercase();
-    if msg.contains("model selection") || msg.contains("unsupported model") {
+    if contains_ascii_ci(text, "model selection") || contains_ascii_ci(text, "unsupported model") {
         "Selected model is unavailable"
-    } else if msg.contains("quota") || msg.contains("rate limit") {
+    } else if contains_ascii_ci(text, "quota") || contains_ascii_ci(text, "rate limit") {
         "Provider usage limit reached"
-    } else if msg.contains("login") || msg.contains("unauthenticated") {
+    } else if contains_ascii_ci(text, "login") || contains_ascii_ci(text, "unauthenticated") {
         "Sign in to the provider to continue"
-    } else if msg.contains("timeout") || msg.contains("timed out") {
+    } else if contains_ascii_ci(text, "timeout") || contains_ascii_ci(text, "timed out") {
         "The request timed out"
-    } else if msg.contains("connect") || msg.contains("offline") {
+    } else if contains_ascii_ci(text, "connect") || contains_ascii_ci(text, "offline") {
         "Couldn’t connect to the provider"
     } else {
         "The provider couldn’t finish the request"
@@ -401,13 +468,15 @@ pub struct Layout {
     pub copy_targets: Vec<CopyTarget>,
     pub link_targets: Vec<LinkTarget>,
     prev_damage: Damage,
+    caret: Option<draft::Caret>,
     shell_cache: Option<shell::ShellCache>,
-    pip: Pixmap,
+    pip: Option<Pixmap>,
     orb_cache: Option<orb::OrbCache>,
     header_cache: Option<widgets::HeaderCache>,
     approval_layout: Option<widgets::ApprovalLayout>,
     transcript_cache: Option<TranscriptCache>,
     last_stream_format: Option<Instant>,
+    measure_due: Option<Instant>,
     history_seqs: Vec<u64>,
     history_blocks: Vec<Vec<Block>>,
     revision: u64,
@@ -436,14 +505,15 @@ impl Default for Layout {
             copy_targets: Vec::new(),
             link_targets: Vec::new(),
             prev_damage: Damage::FULL,
+            caret: None,
             shell_cache: None,
-            pip: Pixmap::decode_png(include_bytes!("../../assets/droppy-44.png"))
-                .expect("valid embedded droppy icon"),
+            pip: Pixmap::decode_png(include_bytes!("../../assets/droppy-44.png")).ok(),
             orb_cache: None,
             header_cache: None,
             approval_layout: None,
             transcript_cache: None,
             last_stream_format: None,
+            measure_due: None,
             history_seqs: Vec::new(),
             history_blocks: Vec::new(),
             revision: 0,
@@ -477,7 +547,7 @@ impl Layout {
             .iter()
             .min_by_key(|(_, px, py)| {
                 (
-                    ((y - py).abs() / ROW).round() as u32,
+                    ((y - py).abs() / DRAFT_ROW_H).round() as u32,
                     ((px - x).abs() * 10.) as u32,
                 )
             })
@@ -506,16 +576,23 @@ impl Layout {
             return draft.cursor;
         }
         let at = draft.cursor;
-        self.stops
-            .iter()
-            .find(|s| s.0 == at)
-            .map_or(at, |s| self.nearest(draft, s.1, s.2 + direction * ROW))
+        self.stops.iter().find(|s| s.0 == at).map_or(at, |s| {
+            self.nearest(draft, s.1, s.2 + direction * DRAFT_ROW_H)
+        })
     }
     pub fn needs_measure(&self, ui: &Ui) -> bool {
         self.revision != ui.revision
             || self.measured_panel_width != ui.style.panel_width.clamp(420., 580.).round() as u16
     }
+    pub fn measure_due_at(&self) -> Option<Instant> {
+        self.measure_due
+    }
+    pub fn measure_blocked(&self, ui: &Ui) -> bool {
+        self.measure_due.is_some()
+            && self.measured_panel_width == ui.style.panel_width.clamp(420., 580.).round() as u16
+    }
     pub fn draw(&mut self, p: &mut Pixmap, f: &mut Font, ui: &Ui, now: Instant) -> Bounds {
+        self.caret = None;
         self.copy_targets.clear();
         self.link_targets.clear();
         let since = *self.since.get_or_insert(now);
@@ -573,13 +650,12 @@ impl Layout {
             }
             self.approval_layout
                 .as_ref()
-                .unwrap()
-                .height(ui.approval_expanded)
+                .map_or(0., |layout| layout.height(ui.approval_expanded))
         } else {
             self.approval_layout = None;
             0.
         };
-        let capacity = (216. - chip_h - approval_h - (rows - 1) as f32 * ROW).max(40.);
+        let capacity = (216. - chip_h - approval_h - (rows - 1) as f32 * DRAFT_ROW_H).max(40.);
         let view = self.total.min(capacity);
         let extra = if ui.picker.open {
             let count = ui
@@ -588,49 +664,36 @@ impl Layout {
                 .get(ui.picker.family)
                 .map_or(1, |g| g.len().max(ui.picker.groups.len()))
                 .clamp(1, crate::models::VISIBLE);
-            36. * count as f32 - 11.
+            MENU_ROW_H * count as f32 - 11.
         } else if quick_open {
             let count = ui.quick_prompts.len().clamp(1, QUICK_VISIBLE);
-            (36. * count as f32 + 6.).min(232.)
+            (MENU_ROW_H * count as f32 + 6.).min(232.)
         } else if view > 0. {
             view + 16.
         } else {
             0.
         };
         let resize = self.resize.get_or_insert_with(|| Motion::zero(now));
-        resize.go(now, extra / 232., 375. * ui.style.speed);
+        resize.go(now, extra / 232., RESIZE_MS * ui.style.speed);
         let mut b = Bounds::with_panel_width(show, e, panel_w);
         b.chip_h = chip_h;
         b.approval_h = approval_h;
         if !ui.picker.open && !quick_open {
-            b.field_h = 44. + (rows - 1) as f32 * ROW;
+            b.field_h = 44. + (rows - 1) as f32 * DRAFT_ROW_H;
         }
         let min_extra = b.field_h - 44. + chip_h + approval_h;
         let max_transcript_extra = (232. - min_extra).max(0.);
         let transcript_extra = (resize.at(now) * 232.).min(max_transcript_extra);
         b.h += ((transcript_extra + min_extra).min(232.) * show * e).round();
-        b.menu = ui.picker.open;
-        b.quick_menu = quick_open;
+        b.menu = false;
+        b.quick_menu = false;
         b.header_busy = ui.notice.is_some() || ui.chat.approval.is_some() || ui.chat.waiting;
         b.auto_approve = ui.auto_approve;
         b.badge_visible &= ui.provider_kind.supports_approvals();
         b.refreshing = ui.refreshing;
-        if b.menu {
-            b.family_count = ui
-                .picker
-                .groups
-                .len()
-                .saturating_sub(ui.picker.first)
-                .min(crate::models::VISIBLE);
-            b.level_count = ui
-                .picker
-                .groups
-                .get(ui.picker.family)
-                .map_or(0, |g| g.len().min(crate::models::VISIBLE));
-        }
         let overflow = (self.total - view).max(0.);
-        self.min_scroll = -(self.latest.min(overflow) / 21.).ceil() as isize;
-        self.max_scroll = ((overflow - self.latest).max(0.) / 21.).ceil() as isize;
+        self.min_scroll = -(self.latest.min(overflow) / TRANSCRIPT_ROW_H).ceil() as isize;
+        self.max_scroll = ((overflow - self.latest).max(0.) / TRANSCRIPT_ROW_H).ceil() as isize;
         let effective_scroll =
             if ui.auto_scroll && !ui.chat.manual_scroll && (ui.chat.waiting || ui.chat.follow_tail)
             {
@@ -646,7 +709,9 @@ impl Layout {
         let dirty = self.prev_damage.union(curr_damage);
         self.last_damage = dirty;
         self.prev_damage = curr_damage;
-        if !dirty.is_empty() {
+        // The shell fills its entire cached rectangle. Only shrinking or
+        // hiding the panel can leave pixels outside that rectangle.
+        if dirty != curr_damage {
             let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
             let x0 = dirty.x as usize;
             let x1 = (dirty.x + dirty.w) as usize;
@@ -664,7 +729,17 @@ impl Layout {
         }
         let x = b.x as i32 + 30;
         let y = TOP as i32 + 30;
-        if ui.chat.waiting {
+        if ui.chat.approval.is_some() {
+            // Calm amber decision indicator while paused waiting for human approval.
+            let warn = ui.style.warning();
+            if let Some(outer) = PathBuilder::from_circle(x as f32, y as f32, 13.) {
+                fill(p, &outer, &paint(warn, a * 0.16));
+                stroke(p, &outer, &paint(warn, a * 0.55), 1.25);
+            }
+            if let Some(dot) = PathBuilder::from_circle(x as f32, y as f32, 4.5) {
+                fill(p, &dot, &paint(warn, a * 0.95));
+            }
+        } else if ui.chat.waiting {
             orb::draw(
                 p,
                 x,
@@ -674,11 +749,11 @@ impl Layout {
                 a,
                 &mut self.orb_cache,
             );
-        } else {
+        } else if let Some(pip) = &self.pip {
             p.draw_pixmap(
-                x - self.pip.width() as i32 / 2,
-                y - self.pip.height() as i32 / 2,
-                self.pip.as_ref(),
+                x - pip.width() as i32 / 2,
+                y - pip.height() as i32 / 2,
+                pip.as_ref(),
                 &PixmapPaint {
                     opacity: a,
                     ..Default::default()
@@ -690,12 +765,25 @@ impl Layout {
         widgets::header(p, f, ui, &mut b, a, e, &mut self.header_cache);
         if ui.picker.open {
             if e > 0.85 && b.w >= 380. && b.h >= 127. {
+                b.menu = true;
+                b.family_count = ui
+                    .picker
+                    .groups
+                    .len()
+                    .saturating_sub(ui.picker.first)
+                    .min(crate::models::VISIBLE);
+                b.level_count = ui
+                    .picker
+                    .groups
+                    .get(ui.picker.family)
+                    .map_or(0, |g| g.len().min(crate::models::VISIBLE));
                 widgets::menu(p, f, ui, b, a * ((e - 0.85) / 0.15).min(1.));
             }
             return b;
         }
         if quick_open {
             if e > 0.85 && b.w >= 380. && b.h >= 127. {
+                b.quick_menu = true;
                 widgets::quick_picker(p, f, ui, &mut b, a * ((e - 0.85) / 0.15).min(1.));
             }
             return b;
@@ -734,31 +822,55 @@ impl Layout {
     }
 }
 
-pub fn bgra_rect(src: &[u8], dst: &mut [u8], rect: Damage) {
-    if rect.is_empty() {
-        return;
-    }
-    let stride = WIDTH as usize * 4;
-    let x0 = rect.x as usize * 4;
-    let x1 = (rect.x + rect.w) as usize * 4;
-    for y in rect.y as usize..(rect.y + rect.h) as usize {
-        let row = y * stride;
-        for (s, d) in src[row + x0..row + x1]
+/// Convert one row at a time, skipping shared-memory writes for unchanged pixels.
+/// The destination must contain the last submitted frame on entry.
+pub fn bgra_rect(src: &[u8], dst: &mut [u8], rect: Damage) -> Damage {
+    let mut changed = Damage::EMPTY;
+    let mut line = [[0u8; 4]; WIDTH as usize];
+    let line = &mut line[..rect.w as usize];
+    for y in rect.y..rect.y + rect.h {
+        let start = (y * WIDTH + rect.x) as usize * 4;
+        let range = start..start + rect.w as usize * 4;
+        for (s, d) in src[range.clone()]
             .as_chunks::<4>()
             .0
             .iter()
-            .zip(dst[row + x0..row + x1].as_chunks_mut::<4>().0)
+            .zip(line.iter_mut())
         {
-            let px = u32::from_ne_bytes(*s);
+            let px = u32::from_le_bytes(*s);
             *d = ((px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16))
-                .to_ne_bytes();
+                .to_le_bytes();
         }
+        let row = dst[range].as_chunks_mut::<4>().0;
+        if row == line {
+            continue;
+        }
+        let mut left = 0;
+        let mut right = line.len();
+        // Compare cache lines at a time. Over-reporting at most 15 pixels per
+        // side is cheaper than scanning individual channels on wide updates.
+        while left + 16 <= right && row[left..left + 16] == line[left..left + 16] {
+            left += 16;
+        }
+        while left + 16 <= right && row[right - 16..right] == line[right - 16..right] {
+            right -= 16;
+        }
+        row[left..right].copy_from_slice(&line[left..right]);
+        changed = changed.union(Damage {
+            x: rect.x + left as u32,
+            y,
+            w: (right - left) as u32,
+            h: 1,
+        });
     }
+    changed
 }
 
 #[cfg(test)]
 mod tests {
+    use super::tokens::FONT_COMPOSER;
     use super::*;
+    use std::time::Duration;
     #[test]
     fn composer_reflows_unchanged_text_at_the_live_panel_width() {
         let data = crate::font::load().unwrap();
@@ -769,17 +881,17 @@ mod tests {
         let mut style = Style::load();
         style.speed = 0.;
         let mut ui = Ui::new(style, now);
-        let count = (390. / (f.advance('m') * 16. / f.em)).floor() as usize;
+        let count = (390. / (f.advance('m') * FONT_COMPOSER / f.em)).floor() as usize;
         ui.insert(now, &"m".repeat(count));
         for (width, rows) in [(580., 1), (420., 2), (520., 1)] {
             ui.style.panel_width = width;
             let b = layout.draw(&mut canvas, &mut f, &ui, now);
             assert_eq!(layout.stops_rows, rows);
-            assert_eq!(b.field_h, 44. + (rows - 1) as f32 * ROW);
+            assert_eq!(b.field_h, 44. + (rows - 1) as f32 * DRAFT_ROW_H);
             let start = b.x + 56.;
             let end = b.x + b.w - 66.;
             for ((_, x, _), ch) in layout.stops.iter().zip(ui.draft.text.chars()) {
-                assert!(*x >= start && x + f.advance(ch) * 16. / f.em <= end);
+                assert!(*x >= start && x + f.advance(ch) * FONT_COMPOSER / f.em <= end);
             }
             let (_, x, y) = layout.stops.last().copied().unwrap();
             assert!(x + 2. <= end);
@@ -824,7 +936,7 @@ mod tests {
     fn stale_layout_cannot_move_cursor_into_replacement_text() {
         let layout = Layout {
             stops_text: "ab\ncd".into(),
-            stops: vec![(2, 20., 0.), (5, 20., ROW)],
+            stops: vec![(2, 20., 0.), (5, 20., DRAFT_ROW_H)],
             ..Default::default()
         };
         let mut d = Draft::default();
@@ -1004,7 +1116,7 @@ mod tests {
             &mut f,
             "\t",
             (10., 30.),
-            15.,
+            FONT_BODY,
             FaceKind::Regular,
             &brush,
         );
@@ -1017,7 +1129,7 @@ mod tests {
             &mut f,
             "a\tb",
             (10., 30.),
-            15.,
+            FONT_BODY,
             FaceKind::Mono,
             &brush,
         );
@@ -1026,14 +1138,37 @@ mod tests {
             &mut f,
             "a    b",
             (10., 30.),
-            15.,
+            FONT_BODY,
             FaceKind::Mono,
             &brush,
         );
         assert_eq!(p_a.data(), p_b.data());
     }
     #[test]
-    fn throttled_stream_requests_another_frame() {
+    fn blink_matches_full_raster_and_only_updates_the_caret() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut reference = p.clone();
+        let mut layout = Layout::default();
+        let mut full = Layout::default();
+        let now = Instant::now();
+        let mut ui = Ui::new(Style::load(), now);
+        ui.style.speed = 1.;
+        ui.insert(now, "multi-line\ntext");
+        let t = now + Duration::from_secs(1);
+        layout.draw(&mut p, &mut f, &ui, t);
+        for visible in [false, true, false, true] {
+            ui.caret_on = visible;
+            assert!(layout.blink(&mut p, visible));
+            assert_eq!(layout.last_damage.w * layout.last_damage.h, 42);
+            full.draw(&mut reference, &mut f, &ui, t);
+            assert!(p.data() == reference.data());
+        }
+    }
+
+    #[test]
+    fn throttled_stream_uses_a_measurement_deadline() {
         let data = crate::font::load().unwrap();
         let mut f = Font::new(&data).unwrap();
         let mut layout = Layout::default();
@@ -1046,6 +1181,8 @@ mod tests {
         ui.revision += 1;
         layout.measure(&mut f, &ui, now);
         assert!(layout.needs_measure(&ui));
+        assert!(layout.measure_blocked(&ui));
+        assert_eq!(layout.measure_due_at(), Some(now + tokens::STREAM_THROTTLE));
         layout.measure(&mut f, &ui, now + Duration::from_millis(51));
         assert!(!layout.needs_measure(&ui));
     }
@@ -1080,7 +1217,13 @@ mod tests {
         let (rows, _) = wrap(&mut f, "    indented\nline", 456.);
         assert_eq!(rows[0], "    indented");
         assert_eq!(rows[1], "line");
-        let (_, w) = fitted(&mut f, "A very long model name indeed", -15.5, 90.);
+        let (_, w) = fitted_weight(
+            &mut f,
+            "A very long model name indeed",
+            15.5,
+            Weight::Bold,
+            90.,
+        );
         assert!(w <= 90.01);
         assert_eq!(
             explanation("unsupported model"),

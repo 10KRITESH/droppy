@@ -2,10 +2,21 @@
 name = "droppy"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
+description = "Lightweight Wayland layer-shell AI chat overlay for Linux desktops"
+repository = "https://github.com/10KRITESH/dropy"
+readme = "README.md"
+categories = ["command-line-utilities", "gui"]
+keywords = ["wayland", "hyprland", "ai", "overlay", "desktop"]
 publish = false
 
+[features]
+default = []
+devtools = []
+
 [dev-dependencies]
-tempfile="3"
+tempfile = "3"
+proptest = "1"
 
 [dependencies]
 zeroize="1"

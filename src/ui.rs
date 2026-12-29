@@ -29,7 +29,8 @@ pub fn sanitize_text(message: &str, max_chars: usize) -> String {
 }
 
 pub fn parse_hex_color(raw: &str, default: u32) -> [u8; 3] {
-    let hex = raw.trim().trim_start_matches('#');
+    let raw = raw.trim();
+    let hex = raw.strip_prefix('#').unwrap_or(raw);
     let num = if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         u32::from_str_radix(hex, 16).unwrap_or(default)
     } else if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -268,7 +269,7 @@ impl Bounds {
             if (x - (self.x + 32.)).abs() <= 15. && (y - cy).abs() <= 15. {
                 return Hit::Capture;
             }
-            if y < bottom - self.field_h - self.chip_h || y > bottom {
+            if y < bottom - self.field_h || y > bottom {
                 return Hit::Transcript;
             }
         }
@@ -316,6 +317,37 @@ struct RyokuSettings {
     theme: RyokuTheme,
 }
 
+pub(crate) fn relative_luminance(rgb: [u8; 3]) -> f32 {
+    let channel = |c: u8| {
+        let s = c as f32 / 255.;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2])
+}
+
+pub(crate) fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+pub(crate) fn ensure_contrast(fg: [u8; 3], bg: [u8; 3], ink: [u8; 3], target: f32) -> [u8; 3] {
+    if contrast_ratio(fg, bg) >= target {
+        return fg;
+    }
+    for step in 1..=20 {
+        let candidate = crate::render::mix(fg, ink, step as f32 / 20.);
+        if contrast_ratio(candidate, bg) >= target {
+            return candidate;
+        }
+    }
+    ink
+}
+
 impl Style {
     pub fn with_appearance(mut self, prefs: &Appearance) -> Self {
         self.material = Some(prefs.material);
@@ -356,11 +388,7 @@ impl Style {
         }
         // Accent also paints links and approval labels. Keep them legible when
         // a light desktop palette is paired with dark glass, or vice versa.
-        let [r, g, b] = self.blue.map(u32::from);
-        let brightness = (299 * r + 587 * g + 114 * b) / 1000;
-        if (light && brightness > 110) || (!light && brightness < 145) {
-            self.blue = crate::render::mix(self.blue, self.ink, 0.62);
-        }
+        self.blue = ensure_contrast(self.blue, self.surface, self.ink, 4.5);
         self
     }
 
@@ -418,6 +446,24 @@ impl Style {
             } else {
                 settings.theme.motion.scale.unwrap_or(1.).clamp(0., 3.) as f32
             },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_default() -> Self {
+        Self {
+            material: None,
+            opacity: 100,
+            corner_radius: 26.,
+            shadow: 1.,
+            border_opacity: 1.,
+            panel_width: 520.,
+            surface: [10, 12, 15],
+            ink: [224, 225, 231],
+            blue: [158, 200, 251],
+            lilac: [212, 188, 227],
+            contrast: false,
+            speed: 1.,
         }
     }
 }
@@ -482,14 +528,21 @@ impl Draft {
         &self.text[self.range()]
     }
     fn snapshot(&mut self) {
-        let state = (self.text.clone(), self.cursor, self.anchor);
-        if self.undo_stack.last() != Some(&state) {
-            if self.undo_stack.len() >= MAX_UNDO {
-                self.undo_stack.remove(0);
-            }
-            self.undo_stack.push(state);
-            self.redo_stack.clear();
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(text, cursor, anchor)| {
+                *cursor == self.cursor && *anchor == self.anchor && text == &self.text
+            })
+        {
+            return;
         }
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack
+            .push((self.text.clone(), self.cursor, self.anchor));
+        self.redo_stack.clear();
     }
     pub fn undo(&mut self) -> bool {
         let Some((text, cursor, anchor)) = self.undo_stack.pop() else {
@@ -708,6 +761,11 @@ pub struct Ui {
     pub pressed: Hit,
 }
 impl Ui {
+    /// Returns whether the draft caret should be drawn, keeping it solid under reduced motion.
+    pub fn caret_visible(&self) -> bool {
+        self.caret_on || self.style.speed <= 0.
+    }
+
     pub fn new(style: Style, now: Instant) -> Self {
         let mut show = Motion::zero(now);
         show.go(now, 1., 340. * style.speed);
@@ -779,6 +837,8 @@ impl Ui {
         detail: String,
         truncated_chars: Option<usize>,
     ) {
+        let title = sanitize_approval_text(&title);
+        let detail = sanitize_approval_text(&detail);
         self.approval_seq = self.approval_seq.wrapping_add(1);
         self.approval_expanded = false;
         self.approval_page = 0;
@@ -978,6 +1038,18 @@ impl Ui {
     }
 }
 
+fn sanitize_approval_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\n' | '\r' | '\t') {
+            out.push(' ');
+        } else if !c.is_control() && !crate::config::has_bidi_control(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,7 +1124,10 @@ mod tests {
             Bounds::new(1., 1.).w
         );
         assert_eq!(Bounds::with_panel_width(1., 1., 499.6).w, 500.);
-        assert_eq!(Bounds::with_panel_width(1., 0.5, 499.6).w, Bounds::with_panel_width(1., 0.5, 500.).w);
+        assert_eq!(
+            Bounds::with_panel_width(1., 0.5, 499.6).w,
+            Bounds::with_panel_width(1., 0.5, 500.).w
+        );
 
         let now = Instant::now();
         let mut ui = Ui::new(solid, now);
@@ -1157,7 +1232,21 @@ mod tests {
         assert_eq!(parse_hex_color("#123456", 0), [0x12, 0x34, 0x56]);
         assert_eq!(parse_hex_color("#12345680", 0), [0x12, 0x34, 0x56]);
         assert_eq!(parse_hex_color("#12", 0xabcdef), [0xab, 0xcd, 0xef]);
+        assert_eq!(parse_hex_color("###fff", 0xabcdef), [0xab, 0xcd, 0xef]);
+        assert_eq!(parse_hex_color("  #fff  ", 0), [255, 255, 255]);
         assert_eq!(sanitize_text("a\tb\nc\x07d", 10), "a\tb\ncd");
+    }
+    #[test]
+    fn caret_visible_respects_reduced_motion() {
+        let now = Instant::now();
+        let mut ui = Ui::new(Style::load(), now);
+        ui.style.speed = 1.;
+        ui.caret_on = true;
+        assert!(ui.caret_visible());
+        ui.caret_on = false;
+        assert!(!ui.caret_visible());
+        ui.style.speed = 0.;
+        assert!(ui.caret_visible());
     }
     #[test]
     fn word_nav_erase_and_undo_redo() {
@@ -1208,5 +1297,113 @@ mod tests {
         ui.answered("reply2".into(), false);
         assert_eq!(ui.chat.scroll, 2);
         assert!(!ui.chat.follow_tail);
+    }
+    #[test]
+    fn approval_prompt_strips_controls_and_bidi() {
+        let mut ui = Ui::new(Style::load(), Instant::now());
+        ui.set_approval_prompt(
+            "run\n\u{202E}cmd".into(),
+            "arg\t1\r\n\u{2066}hidden\u{2069}\u{0007}".into(),
+            None,
+        );
+        let req = ui.chat.approval.unwrap();
+        assert_eq!(req.title, "run cmd");
+        assert_eq!(req.detail, "arg 1  hidden");
+    }
+    #[test]
+    fn ensure_contrast_meets_aa_without_mutating_accessible_colors() {
+        let dark_surf = [10, 12, 15];
+        let dark_ink = [224, 225, 231];
+        let good_blue = [158, 200, 251];
+        assert_eq!(
+            ensure_contrast(good_blue, dark_surf, dark_ink, 4.5),
+            good_blue
+        );
+
+        let frost_surf = [222, 234, 250];
+        let frost_ink = [23, 28, 60];
+        let low_blue = [106, 179, 214];
+        let adj = ensure_contrast(low_blue, frost_surf, frost_ink, 4.5);
+        assert!(contrast_ratio(adj, frost_surf) >= 4.5);
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn parse_hex_color_invariants(
+            r in 0u8..=15,
+            g in 0u8..=15,
+            b in 0u8..=15,
+            a in 0u8..=255,
+            upper in any::<bool>(),
+            default in any::<u32>(),
+        ) {
+            let mut s3 = format!("#{r:x}{g:x}{b:x}");
+            let mut s6 = format!("#{r:x}{r:x}{g:x}{g:x}{b:x}{b:x}");
+            let mut s8 = format!("#{r:x}{r:x}{g:x}{g:x}{b:x}{b:x}{a:02x}");
+            if upper {
+                s3 = s3.to_ascii_uppercase();
+                s6 = s6.to_ascii_uppercase();
+                s8 = s8.to_ascii_uppercase();
+            }
+            let c3 = parse_hex_color(&s3, default);
+            prop_assert_eq!(c3, parse_hex_color(&s6, default));
+            prop_assert_eq!(c3, parse_hex_color(&s8, default));
+            // Multiple leading '#' must fail closed to default.
+            let bad = format!("##{s3}");
+            let def_rgb = [(default >> 16) as u8, (default >> 8) as u8, default as u8];
+            prop_assert_eq!(parse_hex_color(&bad, default), def_rgb);
+        }
+
+        #[test]
+        fn draft_editing_preserves_utf8_bounds_and_undo_roundtrip(
+            ops in prop::collection::vec(
+                prop_oneof![
+                    prop::string::string_regex("[a-zA-Z0-9 🐧é\n\t]{0,16}").unwrap().prop_map(Ok),
+                    any::<bool>().prop_map(Err),
+                ],
+                0..40
+            )
+        ) {
+            let mut d = Draft::default();
+            for op in ops {
+                match op {
+                    Ok(s) => {
+                        let before = d.text.clone();
+                        let fits = d.fits(&s);
+                        d.insert(&s);
+                        if !fits {
+                            prop_assert_eq!(&d.text, &before);
+                        }
+                    }
+                    Err(true) => { d.undo(); }
+                    Err(false) => { d.redo(); }
+                }
+                prop_assert!(d.text.len() <= 8192);
+                prop_assert!(d.text.is_char_boundary(d.cursor));
+                prop_assert!(d.text.is_char_boundary(d.anchor));
+                prop_assert!(d.cursor <= d.text.len());
+                prop_assert!(d.anchor <= d.text.len());
+                prop_assert!(d.undo_stack.len() <= 64);
+            }
+            let snapshot = d.text.clone();
+            let snapshot_cursor = d.cursor;
+            let snapshot_anchor = d.anchor;
+            let mut undone = 0usize;
+            while d.undo() {
+                undone += 1;
+            }
+            for _ in 0..undone {
+                prop_assert!(d.redo());
+            }
+            prop_assert_eq!(d.text, snapshot);
+            prop_assert_eq!(d.cursor, snapshot_cursor);
+            prop_assert_eq!(d.anchor, snapshot_anchor);
+        }
     }
 }

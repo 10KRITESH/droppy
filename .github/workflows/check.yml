@@ -13,6 +13,18 @@ jobs:
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
+        env:
+          DROPPY_DIR: ${{ github.workspace }}
+          XDG_CONFIG_HOME: /tmp/droppy-ci-cfg
+          XDG_CACHE_HOME: /tmp/droppy-ci-cache
+          XDG_STATE_HOME: /dev/null
+      - name: Smoke-test offscreen preview rendering
+        run: |
+          cargo +stable build --locked
+          SHOTS=$(mktemp -d)
+          XDG_CONFIG_HOME=/tmp/droppy-ci-cfg XDG_CACHE_HOME=/tmp/droppy-ci-cache XDG_STATE_HOME=/dev/null DROPPY_DIR="${{ github.workspace }}" ./target/debug/droppy --preview "$SHOTS"
+          test -s "$SHOTS/compact.png" && test -s "$SHOTS/expanded.png" && test -s "$SHOTS/approval.png"
+          rm -rf "$SHOTS"
   settings:
     name: Settings (droppy-settings)
     runs-on: ubuntu-latest
@@ -22,4 +34,18 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: cargo +stable fmt --manifest-path settings/Cargo.toml --check
       - run: cargo +stable clippy --manifest-path settings/Cargo.toml --locked --all-targets -- -D warnings
-      - run: cargo +stable test --manifest-path settings/Cargo.toml --locked
+      - run: cargo +stable test --manifest-path settings/Cargo.toml --locked --features driver
+  security:
+    name: Advisories & Licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: Cargo.toml
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: settings/Cargo.toml
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

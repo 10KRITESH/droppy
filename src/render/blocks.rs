@@ -1,4 +1,7 @@
-use super::wrap_bounded;
+use super::{
+    tokens::{CODE_PAD, CODE_ROW_H, COPY_ICON_SIZE, FONT_BODY, FONT_CODE, TRANSCRIPT_ROW_H},
+    wrap_bounded,
+};
 use crate::{
     font::{FaceKind, Font},
     format::{DocBlock, SpanStyle, StyledSpan},
@@ -36,7 +39,7 @@ pub struct Block {
 
 impl Block {
     pub const COPY_GAP: f32 = 2.;
-    pub const COPY_SIZE: f32 = 18.;
+    pub const COPY_SIZE: f32 = COPY_ICON_SIZE;
     pub fn history_gap(&self, index: usize) -> f32 {
         if self.kind == Kind::CopyButton {
             Self::COPY_GAP
@@ -66,9 +69,9 @@ impl Block {
     pub fn height(&self) -> f32 {
         match self.kind {
             Kind::CopyButton => Self::COPY_SIZE,
-            Kind::Question => self.rows.len() as f32 * 21. + 12.,
-            Kind::CodeBlock => self.code_lines.len() as f32 * 19. + 30.,
-            _ => self.rows.len() as f32 * 21.,
+            Kind::Question => self.rows.len() as f32 * TRANSCRIPT_ROW_H + 12.,
+            Kind::CodeBlock => self.code_lines.len() as f32 * CODE_ROW_H + 30.,
+            _ => self.rows.len() as f32 * TRANSCRIPT_ROW_H,
         }
     }
     #[cfg(test)]
@@ -111,7 +114,7 @@ fn code_rows(
     if max_rows == 0 {
         return (Vec::new(), true);
     }
-    let scale = 13.5 / f.em;
+    let scale = FONT_CODE / f.em;
     let mut rows = Vec::new();
     let mut start = 0;
     let mut used = 0.;
@@ -144,9 +147,9 @@ fn code_rows(
 
 fn span_face(style: SpanStyle) -> (FaceKind, f32) {
     match style {
-        SpanStyle::Bold => (FaceKind::Bold, 15.),
-        SpanStyle::Code => (FaceKind::Mono, 13.5),
-        SpanStyle::Normal | SpanStyle::Link => (FaceKind::Regular, 15.),
+        SpanStyle::Bold => (FaceKind::Bold, FONT_BODY),
+        SpanStyle::Code => (FaceKind::Mono, FONT_CODE),
+        SpanStyle::Normal | SpanStyle::Link => (FaceKind::Regular, FONT_BODY),
     }
 }
 
@@ -189,7 +192,7 @@ fn styled_rows(
         let (kind, size) = span_face(span.style);
         let scale = size / f.em;
         let pad = if span.style == SpanStyle::Code {
-            3.
+            CODE_PAD
         } else {
             0.
         };
@@ -275,13 +278,11 @@ fn styled_rows(
                 }
                 if !piece_text.is_empty() {
                     let px = cur_x - piece_w;
-                    let can_merge = current.last().is_some_and(|last| {
-                        last.style == span.style
-                            && last.url == span.url
-                            && span.style != SpanStyle::Code
-                    });
-                    if can_merge {
-                        let last = current.last_mut().expect("checked");
+                    if span.style != SpanStyle::Code
+                        && let Some(last) = current
+                            .last_mut()
+                            .filter(|last| last.style == span.style && last.url == span.url)
+                    {
                         last.text.push_str(&piece_text);
                         last.w += piece_w;
                     } else {
@@ -338,7 +339,7 @@ pub fn wrap_widths(panel_width: f32) -> (f32, f32, f32) {
     (prose, code, question)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn build_doc_blocks(f: &mut Font, text: &str, top: f32) -> (Vec<Block>, f32) {
     build_doc_blocks_with_width(f, text, top, 456., 434.)
 }
@@ -356,7 +357,7 @@ pub fn build_doc_blocks_with_width(
     let mut budget = 4096usize;
     // A partial fence must never acquire a full-block Copy button.
     let docs = if truncated {
-        let preview = build_plain_block_with_width(f, Kind::Answer, prefix, top, prose_w);
+        let preview = build_plain_block_inner(f, Kind::Answer, prefix, top, prose_w, false);
         top += preview.height();
         out.push(preview);
         Vec::new()
@@ -387,7 +388,7 @@ pub fn build_doc_blocks_with_width(
                     cut,
                 )
             }
-            DocBlock::CodeBlock { code } => {
+            DocBlock::CodeBlock { code, .. } => {
                 let (lines, cut) = code_rows(f, &code, code_w, budget);
                 let cost = lines.len();
                 (
@@ -440,7 +441,7 @@ pub fn build_doc_blocks_with_width(
     (out, top)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn build_plain_block(f: &mut Font, kind: Kind, text: &str, top: f32) -> Block {
     let max_w = if kind == Kind::Question { 360. } else { 456. };
     build_plain_block_with_width(f, kind, text, top, max_w)
@@ -453,12 +454,28 @@ pub fn build_plain_block_with_width(
     top: f32,
     max_w: f32,
 ) -> Block {
+    build_plain_block_inner(f, kind, text, top, max_w, true)
+}
+
+fn build_plain_block_inner(
+    f: &mut Font,
+    kind: Kind,
+    text: &str,
+    top: f32,
+    max_w: f32,
+    mark_truncated: bool,
+) -> Block {
     let prefix = display_prefix(text);
     let prefix_truncated = prefix.len() != text.len();
     let (mut rows, mut width, layout_truncated) = plain_rows(f, prefix, max_w, 2048);
-    if layout_truncated || prefix_truncated {
+    if mark_truncated && (layout_truncated || prefix_truncated) {
         let marker = "… (preview limited)";
-        let marker_w: f32 = marker.chars().map(|c| f.advance(c)).sum::<f32>() * 15. / f.em;
+        let marker_w: f32 = marker
+            .chars()
+            .map(|c| f.advance_kind(c, FaceKind::Regular))
+            .sum::<f32>()
+            * FONT_BODY
+            / f.em;
         width = width.max(marker_w.ceil());
         let note = vec![SpanPiece {
             text: marker.into(),
@@ -564,5 +581,19 @@ mod tests {
 
         let q = build_plain_block_with_width(&mut f, Kind::Question, &long_prose, 0., question);
         assert!(q.width <= question + 1.);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn display_prefix_bounded_char_aligned_and_idempotent(
+            text in "[a-zA-Z0-9é🐧\n ]{0,2000}"
+        ) {
+            let p1 = display_prefix(&text);
+            let p2 = display_prefix(p1);
+            proptest::prop_assert_eq!(p1, p2);
+            proptest::prop_assert!(p1.len() <= 64 * 1024);
+            proptest::prop_assert!(p1.lines().count() <= 1024);
+            proptest::prop_assert!(text.is_char_boundary(p1.len()));
+        }
     }
 }

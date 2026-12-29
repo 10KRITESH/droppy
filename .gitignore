@@ -3,3 +3,8 @@
 
 /settings/target/
 /droppy-settings
+/proptest-regressions/
+
+# Local audit reports
+audit/
+AUDIT.md

@@ -33,13 +33,22 @@ pub fn draw(
         blue: s.blue,
         lilac: s.lilac,
     };
-    let samples = if let Some(c) = cache.as_ref()
-        && c.key == key
-    {
-        &c.samples
-    } else {
-        let blue = mix(s.blue, [12, 91, 255], 0.71);
-        let violet = mix(s.lilac, [198, 41, 255], 0.76);
+    if cache.as_ref().is_none_or(|c| c.key != key) {
+        let cached = cache.get_or_insert_with(|| OrbCache {
+            key,
+            samples: Box::new([([0; 3], [0; 3], 0u8, 0u8); 56 * 56]),
+        });
+        cached.key = key;
+        let blue = mix(s.blue, s.ink, 0.08);
+        let violet = mix(s.lilac, s.blue, 0.35);
+        let core = mix(s.surface, violet, 0.28);
+        let rim_tint = mix(s.blue, s.ink, 0.65);
+        let highlight = mix(s.blue, s.ink, 0.78);
+        let wave_shades = [
+            mix(s.blue, s.ink, 0.45),
+            mix(s.lilac, s.ink, 0.35),
+            mix(s.blue, s.ink, 0.72),
+        ];
         let waves: [[f32; 3]; 56] = std::array::from_fn(|i| {
             let u = (i as f32 - 27.5) / 17.;
             std::array::from_fn(|k| {
@@ -48,7 +57,7 @@ pub fn draw(
                     + 0.14 * (t - 1.)
             })
         });
-        let mut grid = Box::new([([0; 3], [0; 3], 0u8, 0u8); 56 * 56]);
+        let grid = &mut *cached.samples;
         for j in -28..28 {
             let v = (j as f32 + 0.5) / 17.;
             for i in -28..28 {
@@ -58,19 +67,16 @@ pub fn draw(
                     continue;
                 }
                 let base = mix(blue, violet, (u + v) * 0.45 + 0.5);
-                let mut c = mix([21, 14, 68], base, 0.14 + 0.69 * r * r - 0.16 * v);
+                let mut c = mix(core, base, 0.14 + 0.69 * r * r - 0.16 * v);
                 let rim = (1. - (r - 0.93).abs() * 11.).max(0.);
-                c = mix(c, [198, 238, 255], rim * 0.22);
-                for (k, shade) in [[44, 247, 255], [255, 122, 205], [205, 240, 255]]
-                    .iter()
-                    .enumerate()
-                {
+                c = mix(c, rim_tint, rim * 0.22);
+                for (k, shade) in wave_shades.iter().enumerate() {
                     let dy = v - waves[(i + 28) as usize][k];
                     let glow = (1. - dy.abs() * 2.3).max(0.).powi(2);
                     c = mix(c, *shade, 0.76 * glow + 0.39 * (1. - dy.abs() * 9.).max(0.));
                 }
                 let light = (1. - ((u + 0.38).powi(2) + (v + 0.57).powi(2)) * 3.1).max(0.);
-                c = mix(c, [230, 252, 255], light * light * 0.84);
+                c = mix(c, highlight, light * light * 0.84);
                 let halo_w = (alpha * 0.25 * ((1.64 - r) / 0.64).clamp(0., 1.).powi(2) * 255.)
                     .round()
                     .clamp(0., 255.) as u8;
@@ -80,9 +86,11 @@ pub fn draw(
                 grid[((j + 28) * 56 + i + 28) as usize] = (base, c, halo_w, inner_w);
             }
         }
-        *cache = Some(OrbCache { key, samples: grid });
-        &cache.as_ref().expect("orb cached").samples
+    }
+    let Some(cached) = cache.as_ref() else {
+        return;
     };
+    let samples = &cached.samples;
     let pixels = p.pixels_mut();
     for j in -28..28 {
         let py = j + y;

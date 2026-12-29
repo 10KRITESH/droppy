@@ -1,5 +1,6 @@
 //! Standalone settings process. Keep the GPUI dependency graph out of droppy.
 mod appearance;
+mod components;
 #[path = "../../src/config.rs"]
 mod config;
 mod diagnostics;
@@ -8,6 +9,7 @@ mod persistence;
 mod preview;
 mod prompts;
 mod providers;
+mod subproc;
 mod theme;
 mod wallpaper;
 
@@ -17,6 +19,7 @@ mod log {
     }
 }
 
+use components::{SectionHeader, SurfaceGroup};
 use config::{
     Anchor, Appearance, AppearancePreset, CameraMode, Config, EscapeMode, Material, PromptAttach,
     QuickPrompt, ScreenMode,
@@ -24,11 +27,12 @@ use config::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Disableable, Icon, Sizable,
+        ActiveTheme, Disableable, Icon, Sizable, WindowExt,
         alert::Alert,
         button::*,
         input::{Input, InputEvent, InputState},
         kbd::Kbd,
+        scroll::ScrollableElement,
         slider::{Slider, SliderEvent, SliderState},
         switch::Switch,
         tag::Tag,
@@ -37,14 +41,20 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use preview::{IpcOutcome, OverlayState, OverlayStatus, Request, texture};
+use preview::{IpcOutcome, OverlayStatus, Request, texture};
 use std::{sync::Arc, time::Duration};
 
 const MAX_UNDO: usize = 20;
 
 actions!(
     droppy_settings,
-    [FocusSearch, ApplySettings, UndoChange, ClearSearch]
+    [
+        FocusSearch,
+        ApplySettings,
+        UndoChange,
+        RedoChange,
+        ClearSearch
+    ]
 );
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,15 +94,27 @@ impl SliderId {
         match self {
             SliderId::Opacity => (0., 100., 1.),
             SliderId::Blur => (0., 64., 1.),
-            SliderId::CornerRadius => (16., 32., 1.),
+            SliderId::CornerRadius => (
+                config::MIN_CORNER_RADIUS as f32,
+                config::MAX_CORNER_RADIUS as f32,
+                1.,
+            ),
             SliderId::Shadow => (0., 100., 1.),
             SliderId::BorderOpacity => (0., 100., 1.),
-            SliderId::TopMargin => (16., 80., 2.),
-            SliderId::PanelWidth => (420., 580., 10.),
+            SliderId::TopMargin => (0., config::MAX_TOP_MARGIN as f32, 2.),
+            SliderId::PanelWidth => (
+                config::MIN_PANEL_WIDTH as f32,
+                config::MAX_PANEL_WIDTH as f32,
+                10.,
+            ),
             SliderId::AnimationSpeed => (0., 200., 5.),
             SliderId::CaptureDelay => (0., 5000., 250.),
             SliderId::JpegQuality => (60., 95., 1.),
-            SliderId::MaxImageWidth => (640., 3840., 10.),
+            SliderId::MaxImageWidth => (
+                config::MIN_IMAGE_WIDTH as f32,
+                config::MAX_IMAGE_WIDTH as f32,
+                10.,
+            ),
             SliderId::PermissionTimeout => (2., 30., 1.),
         }
     }
@@ -216,67 +238,67 @@ impl Page {
             Appearance => (
                 "Appearance",
                 IconName::Paintbrush,
-                "material glass smoke clear frost opal solid wallpaper blur opacity border radius shadow margin anchor top center bottom width panel speed animation accent ryoku color theme preset starter look quiet graphite airy clear daylight frost",
+                "appearance material glass smoke clear frost opal solid wallpaper blur opacity border radius shadow margin anchor top center bottom width panel speed animation accent ryoku color theme preset starter look quiet graphite airy clear daylight frost",
             ),
             General => (
                 "General",
                 IconName::Settings,
-                "profile balanced minimal private open expanded compact startup new chat confirm quit prewarm session agy auto scroll streaming tool activity escape cancel hide background task model reload config",
+                "general profile balanced minimal private open expanded compact startup new chat confirm quit prewarm session agy auto scroll streaming tool activity escape cancel hide background task model reload config",
             ),
             Accessibility => (
                 "Accessibility",
                 IconName::Accessibility,
-                "reduce motion animation speed high contrast opaque",
+                "accessibility reduce motion animation speed high contrast opaque",
             ),
             Providers => (
                 "Providers",
                 IconName::Cpu,
-                "provider backend agy opencode codex claude ollama local lm studio openai openrouter groq deepseek mistral gemini anthropic api key keyring secret-tool endpoint model url env fallback test connection",
+                "providers provider backend agy opencode codex claude ollama local lm studio openai openrouter groq deepseek mistral gemini anthropic api key keyring secret-tool endpoint model url env fallback test connection",
             ),
             Capture => (
                 "Screenshots",
                 IconName::Camera,
-                "capture region window monitor camera button default delay timer warn bypass size chip jpeg quality compression attachments width manual resolution",
+                "screenshots capture region window monitor camera button default delay timer warn bypass size chip jpeg quality compression attachments width manual resolution",
             ),
             Prompts => (
                 "Prompts",
                 IconName::MessageSquare,
-                "quick prompts saved snippet template attach none full region reusable message",
+                "prompts quick prompts saved snippet template attach none full region reusable message",
             ),
             Privacy => (
                 "Privacy",
                 IconName::Shield,
-                "safe mode auto approve permission timeout session active grants revoke cancel task running idle ignore protected windows exclusions rule test matcher",
+                "privacy safe mode auto approve permission timeout session active grants revoke cancel task running idle ignore protected windows exclusions rule test matcher",
             ),
             Notifications => (
                 "Notifications",
                 IconName::Bell,
-                "background tasks finish permission alerts notify",
+                "notifications background tasks finish permission alerts notify",
             ),
             Keys => (
                 "Shortcuts",
                 IconName::Keyboard,
-                "keyboard keys paste copy chat model region search save undo",
+                "shortcuts keyboard keys paste copy chat model region search save undo",
             ),
             Diagnostics => (
                 "Diagnostics",
                 IconName::Activity,
-                "health dependencies agy hyprctl grim slurp wl-copy wl-paste notify-send xdg-open hyprland blur layer rule user.lua copy config folder toml clear logs droppy.log saved model.json restore defaults reset tail",
+                "diagnostics health dependencies agy hyprctl grim slurp wl-copy wl-paste notify-send xdg-open hyprland blur layer rule user.lua copy config folder toml clear logs droppy.log saved model.json restore defaults reset tail",
             ),
         }
     }
 }
 
-struct Settings {
-    page: Page,
-    draft: Config,
-    saved: Config,
-    history: Vec<Config>,
-    last_slider_undo: Option<SliderId>,
-    syncing: bool,
-    load_error: Option<&'static str>,
-    message: String,
-    search: Entity<InputState>,
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    n.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(n.len())
+            .any(|w| w.eq_ignore_ascii_case(n))
+}
+
+struct DraftInputs {
     preset_name: Entity<InputState>,
     prompt_name: Entity<InputState>,
     prompt_body: Entity<InputState>,
@@ -284,17 +306,46 @@ struct Settings {
     rule: Entity<InputState>,
     rule_test: Entity<InputState>,
     sliders: [Entity<SliderState>; SLIDER_COUNT],
+}
+
+struct PreviewState {
     pip: Arc<RenderImage>,
     expanded: bool,
     wallpaper: usize,
+    cards: Vec<Arc<RenderImage>>,
     preview: Option<Arc<RenderImage>>,
     preview_error: Option<String>,
-    overlay_status: Option<OverlayStatus>,
-    checking_overlay: bool,
+    pending: Option<Task<()>>,
+    owner: Arc<()>,
+}
+
+struct OverlayState {
+    status: Option<OverlayStatus>,
+    checking: bool,
+}
+
+struct Settings {
+    page: Page,
+    draft: Config,
+    saved: Config,
+    history: Vec<Config>,
+    redo_history: Vec<Config>,
+    last_slider_undo: Option<SliderId>,
+    syncing: bool,
+    load_error: Option<&'static str>,
+    message: String,
+    search: Entity<InputState>,
+    inputs: DraftInputs,
+    preview: PreviewState,
+    overlay: OverlayState,
     providers: providers::ProvidersState,
     diag: diagnostics::DiagnosticsState,
     reset_confirm: bool,
-    pending: Option<Task<()>>,
+    clear_logs_confirm: bool,
+    clear_model_confirm: bool,
+    clear_key_confirm: bool,
+    editing_preset: Option<usize>,
+    editing_prompt: Option<usize>,
     saving: bool,
     root_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -303,7 +354,17 @@ struct Settings {
 impl Settings {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (loaded, load_error) = Config::load_with_reason();
-        let saved = loaded.unwrap_or_default();
+        let mut this = Self::from_config(loaded.unwrap_or_default(), load_error, window, cx);
+        this.start_background_work(cx);
+        this
+    }
+
+    fn from_config(
+        saved: Config,
+        load_error: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
         let preset_name = cx.new(|cx| InputState::new(window, cx).placeholder("Preset name"));
         let prompt_name =
@@ -316,10 +377,54 @@ impl Settings {
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. KeePassXC — vault.kdbx"));
         let mut subscriptions = vec![
             cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()),
-            cx.subscribe(&preset_name, |_, _, _: &InputEvent, cx| cx.notify()),
-            cx.subscribe(&prompt_name, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe_in(
+                &preset_name,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(
+                        event,
+                        InputEvent::PressEnter {
+                            secondary: false,
+                            shift: false
+                        }
+                    ) {
+                        this.save_preset(window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &prompt_name,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(
+                        event,
+                        InputEvent::PressEnter {
+                            secondary: false,
+                            shift: false
+                        }
+                    ) {
+                        this.add_quick_prompt(window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe(&prompt_body, |_, _, _: &InputEvent, cx| cx.notify()),
-            cx.subscribe(&rule, |_, _, _: &InputEvent, cx| cx.notify()),
+            cx.subscribe_in(&rule, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) {
+                    this.add_ignore_rule(window, cx);
+                } else {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&rule_test, |_, _, _: &InputEvent, cx| cx.notify()),
         ];
         let sliders = ALL_SLIDERS.map(|id| {
@@ -365,43 +470,85 @@ impl Settings {
                 .into_rgba8(),
         );
         let root_focus = cx.focus_handle();
+        root_focus.focus(window, cx);
+        subscriptions.push(cx.on_release(|s, cx| {
+            for image in s.preview.cards.drain(..).chain(s.preview.preview.take()) {
+                cx.drop_image(image, None);
+            }
+        }));
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |s, cx| s.can_close(window, cx))
+                .unwrap_or(true)
+        });
         let providers =
             providers::ProvidersState::new(&saved.provider, window, cx, &mut subscriptions);
-        let mut this = Self {
+        Self {
             page: Page::Appearance,
             draft: saved.clone(),
             saved,
             history: Vec::new(),
+            redo_history: Vec::new(),
             last_slider_undo: None,
             syncing: false,
             load_error,
             message: String::new(),
             search,
-            preset_name,
-            prompt_name,
-            prompt_body,
-            prompt_attach: PromptAttach::None,
-            rule,
-            rule_test,
-            sliders,
-            pip,
-            expanded: true,
-            wallpaper: 0,
-            preview: None,
-            preview_error: None,
-            overlay_status: None,
-            checking_overlay: false,
+            inputs: DraftInputs {
+                preset_name,
+                prompt_name,
+                prompt_body,
+                prompt_attach: PromptAttach::None,
+                rule,
+                rule_test,
+                sliders,
+            },
+            preview: PreviewState {
+                pip,
+                expanded: true,
+                wallpaper: 0,
+                cards: Vec::new(),
+                preview: None,
+                preview_error: None,
+                pending: None,
+                owner: Arc::new(()),
+            },
+            overlay: OverlayState {
+                status: None,
+                checking: false,
+            },
             providers,
             diag: diagnostics::DiagnosticsState::default(),
             reset_confirm: false,
-            pending: None,
+            clear_logs_confirm: false,
+            clear_model_confirm: false,
+            clear_key_confirm: false,
+            editing_preset: None,
+            editing_prompt: None,
             saving: false,
             root_focus,
             _subscriptions: subscriptions,
-        };
-        this.refresh(cx);
-        this.check_overlay(cx);
-        this
+        }
+    }
+
+    fn start_background_work(&mut self, cx: &mut Context<Self>) {
+        let wallpaper = self.preview.wallpaper;
+        cx.spawn(async move |this, cx| {
+            let cards = cx
+                .background_executor()
+                .spawn(async move {
+                    appearance::MATERIALS
+                        .map(|(material, _)| wallpaper::material_card(wallpaper, material))
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.preview.cards = cards.into();
+                cx.notify();
+            });
+        })
+        .detach();
+        self.refresh(cx);
+        self.check_overlay(cx);
     }
 
     pub(crate) fn appearance_ref(&self) -> Appearance {
@@ -423,6 +570,7 @@ impl Settings {
         if self.history.len() >= MAX_UNDO {
             self.history.remove(0);
         }
+        self.redo_history.clear();
         self.history.push(self.draft.clone());
     }
 
@@ -450,10 +598,29 @@ impl Settings {
         let Some(prev) = self.history.pop() else {
             return;
         };
+        if self.redo_history.len() >= MAX_UNDO {
+            self.redo_history.remove(0);
+        }
+        self.redo_history.push(self.draft.clone());
         self.last_slider_undo = None;
         self.providers.last_field_undo = None;
         self.message.clear();
         self.replace_draft(prev, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = self.redo_history.pop() else {
+            return;
+        };
+        if self.history.len() >= MAX_UNDO {
+            self.history.remove(0);
+        }
+        self.history.push(self.draft.clone());
+        self.last_slider_undo = None;
+        self.providers.last_field_undo = None;
+        self.message.clear();
+        self.replace_draft(next, window, cx);
         cx.notify();
     }
 
@@ -469,7 +636,7 @@ impl Settings {
         }
         self.push_undo();
         id.write_to(self, default);
-        self.sliders[id as usize].update(cx, |s, cx| s.set_value(default, window, cx));
+        self.inputs.sliders[id as usize].update(cx, |s, cx| s.set_value(default, window, cx));
         if id.affects_preview() {
             self.refresh(cx);
         }
@@ -480,7 +647,7 @@ impl Settings {
         self.syncing = true;
         for id in ALL_SLIDERS {
             let value = id.read_from(&self.draft);
-            self.sliders[id as usize].update(cx, |s, cx| s.set_value(value, window, cx));
+            self.inputs.sliders[id as usize].update(cx, |s, cx| s.set_value(value, window, cx));
         }
         self.sync_provider_inputs(window, cx);
         self.syncing = false;
@@ -488,18 +655,18 @@ impl Settings {
     }
 
     pub(crate) fn check_overlay(&mut self, cx: &mut Context<Self>) {
-        if self.checking_overlay {
+        if self.overlay.checking {
             return;
         }
-        self.checking_overlay = true;
+        self.overlay.checking = true;
         cx.spawn(async move |this, cx| {
             let status = cx
                 .background_executor()
                 .spawn(async move { preview::overlay_status() })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                s.checking_overlay = false;
-                s.overlay_status = Some(status);
+                s.overlay.checking = false;
+                s.overlay.status = Some(status);
                 cx.notify();
             });
         })
@@ -509,28 +676,30 @@ impl Settings {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let request = Request {
             appearance: self.draft.appearance.clone(),
-            expanded: self.expanded,
-            wallpaper: self.wallpaper,
+            expanded: self.preview.expanded,
+            wallpaper: self.preview.wallpaper,
         };
         // Replacing the task cancels queued slider updates. Never spawn per pixel.
-        self.pending = Some(cx.spawn(async move |this, cx| {
+        self.preview.owner = Arc::new(());
+        let owner = Arc::downgrade(&self.preview.owner);
+        self.preview.pending = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(85))
                 .await;
             let output = cx
                 .background_executor()
-                .spawn(async move { request.render() })
+                .spawn(async move { request.render(owner) })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                if let Some(old) = s.preview.take() {
+                if let Some(old) = s.preview.preview.take() {
                     cx.drop_image(old, None);
                 }
                 match output {
                     Ok(image) => {
-                        s.preview = Some(image);
-                        s.preview_error = None;
+                        s.preview.preview = Some(image);
+                        s.preview.preview_error = None;
                     }
-                    Err(e) => s.preview_error = Some(e.to_string()),
+                    Err(e) => s.preview.preview_error = Some(e.to_string()),
                 }
                 cx.notify();
             });
@@ -592,13 +761,41 @@ impl Settings {
         .detach();
     }
 
-    fn select_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    fn can_close(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.saving || window.has_active_dialog(cx) {
+            return false;
+        }
+        if self.saved == self.draft {
+            return true;
+        }
+        window.open_alert_dialog(cx, |dialog, _, _| {
+            dialog
+                .confirm()
+                .title("Discard unsaved changes?")
+                .description("Close settings without applying your changes.")
+                .cancel_text("Keep editing")
+                .ok_text("Discard changes")
+                .on_ok(|_, window, _| {
+                    window.remove_window();
+                    true
+                })
+        });
+        false
+    }
+
+    fn select_page(&mut self, page: Page, _window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         self.reset_confirm = false;
-        self.search
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.clear_logs_confirm = false;
+        self.clear_model_confirm = false;
+        self.clear_key_confirm = false;
+        self.editing_preset = None;
+        self.editing_prompt = None;
         if page == Page::Diagnostics && !self.diag.loaded {
             self.refresh_diagnostics(cx);
+        }
+        if page == Page::Providers {
+            self.refresh_binaries(cx);
         }
         if page == Page::Providers
             && self.draft.provider.active.supports_key()
@@ -616,27 +813,22 @@ impl Settings {
     fn render_sidebar(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
         let ring = theme.ring;
-        let query = self.search.read(cx).value().to_lowercase();
+        let query = self.search.read(cx).value();
         let trimmed = query.trim();
 
-        let mut nav = v_flex()
-            .id("sidebar-nav")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .gap_0p5();
+        let mut nav = v_flex().id("sidebar-nav").flex_1().min_h_0().gap_0p5();
+        let visible = |p: &Page| trimmed.is_empty() || contains_ascii_ci(p.info().2, trimmed);
+        let count = NAV_SECTIONS
+            .iter()
+            .flat_map(|pages| pages.iter().copied())
+            .filter(visible)
+            .count();
+        let mut position = 0;
         let mut any = false;
         let mut first_section = true;
 
         for pages in NAV_SECTIONS {
-            let matching: Vec<Page> = pages
-                .iter()
-                .copied()
-                .filter(|p| {
-                    let (name, _, words) = p.info();
-                    trimmed.is_empty() || format!("{name} {words}").to_lowercase().contains(trimmed)
-                })
-                .collect();
+            let matching: Vec<Page> = pages.iter().copied().filter(visible).collect();
             if matching.is_empty() {
                 continue;
             }
@@ -647,12 +839,16 @@ impl Settings {
             any = true;
 
             for page in matching {
+                let idx = position;
+                position += 1;
                 let (name, icon, _) = page.info();
                 let active = self.page == page;
                 let auto_on = page == Page::Privacy && self.draft.auto_approve_default;
                 let mut item = h_flex()
                     .id(("nav", page as usize))
                     .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label(name)
                     .gap_2p5()
                     .h_8()
                     .px_2p5()
@@ -673,7 +869,7 @@ impl Settings {
                     .child(Icon::new(icon).small())
                     .child(div().flex_1().child(name))
                     .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
-                        if is_activate_key(event) {
+                        if group_key(event, idx, count, window, cx) {
                             cx.stop_propagation();
                             s.select_page(page, window, cx);
                         }
@@ -698,21 +894,26 @@ impl Settings {
             );
         }
 
-        let overlay_state = self.overlay_status.as_ref().map(|s| s.state);
+        let overlay_state = self.overlay.status.as_ref().map(|s| s.state);
         let (status_color, status_label) = match overlay_state {
-            Some(OverlayState::Running) => (theme.success, "Running"),
-            Some(OverlayState::Stopped) => (theme.muted_foreground, "Stopped"),
-            Some(OverlayState::Unknown) => (theme.warning, "Status unavailable"),
+            Some(preview::OverlayState::Running) => (theme.success, "Running"),
+            Some(preview::OverlayState::Stopped) => (theme.muted_foreground, "Stopped"),
+            Some(preview::OverlayState::Unknown) => (theme.warning, "Status unavailable"),
             None => (theme.muted_foreground, "Checking…"),
         };
 
-        let status_action = if overlay_state == Some(OverlayState::Stopped) {
+        let status_action = if overlay_state == Some(preview::OverlayState::Stopped) {
             Button::new("open-overlay")
                 .ghost()
                 .xsmall()
                 .label("Open")
+                .accessibility_label("Open overlay")
                 .on_click(cx.listener(|s, _, _, cx| {
-                    let _ = preview::open_overlay();
+                    if let Err(error) = preview::open_overlay() {
+                        s.message = format!("Couldn’t open overlay: {error}");
+                        cx.notify();
+                        return;
+                    }
                     cx.spawn(async move |this, cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(450))
@@ -720,7 +921,7 @@ impl Settings {
                         let _ = this.update(cx, |s, cx| s.check_overlay(cx));
                     })
                     .detach();
-                    s.overlay_status = None;
+                    s.overlay.status = None;
                     cx.notify();
                 }))
         } else {
@@ -756,7 +957,7 @@ impl Settings {
                             .gap_2p5()
                             .px_1p5()
                             .pb_1()
-                            .child(img(self.pip.clone()).size_7())
+                            .child(img(self.preview.pip.clone()).size_7())
                             .child(
                                 div()
                                     .text_base()
@@ -770,7 +971,7 @@ impl Settings {
                             .prefix(Icon::new(IconName::Search).small())
                             .cleanable(true),
                     )
-                    .child(nav),
+                    .child(nav.overflow_y_scrollbar()),
             )
             .child(
                 h_flex()
@@ -796,9 +997,39 @@ impl Settings {
     }
 }
 
-pub(crate) fn is_activate_key(event: &KeyDownEvent) -> bool {
-    !event.keystroke.modifiers.modified()
-        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+// These groups contain consecutive, enabled tab stops. Keep arrow navigation
+// inside the group while leaving Tab and modified shortcuts to GPUI.
+fn group_key(
+    event: &KeyDownEvent,
+    index: usize,
+    len: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    if event.keystroke.modifiers.modified() {
+        return false;
+    }
+    let target = match event.keystroke.key.as_str() {
+        "enter" | "space" => return !event.is_held,
+        "left" | "up" => index.saturating_sub(1),
+        "right" | "down" => (index + 1).min(len - 1),
+        "home" => 0,
+        "end" => len - 1,
+        _ => return false,
+    };
+    cx.stop_propagation();
+    for _ in target..index {
+        window.focus_prev(cx);
+    }
+    for _ in index..target {
+        window.focus_next(cx);
+    }
+    false
+}
+
+// Hand-edited configurations may repeat names. Only equal names share a counter.
+fn row_id(action: &str, name: &str, occurrence: usize) -> ElementId {
+    ElementId::Name(format!("{action}:{occurrence}:{name}").into())
 }
 
 pub(crate) fn h_flex() -> Div {
@@ -809,29 +1040,11 @@ pub(crate) fn v_flex() -> Div {
     div().flex().flex_col()
 }
 
-pub(crate) fn surface_group(cx: &App) -> Div {
-    let theme = cx.theme();
-    v_flex()
-        .rounded(theme.radius)
-        .bg(theme.group_box)
-        .border_1()
-        .border_color(theme.border)
-        .overflow_hidden()
-}
-
 pub(crate) fn hint(cx: &App, label: impl Into<SharedString>) -> Div {
     div()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
         .child(label.into())
-}
-
-pub(crate) fn section_title(cx: &App, text: &'static str) -> Div {
-    div()
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
 }
 
 impl Render for Settings {
@@ -840,6 +1053,7 @@ impl Render for Settings {
         let (title, _, _) = self.page.info();
         let dirty = self.saved != self.draft;
         let can_undo = !self.history.is_empty();
+        let can_redo = !self.redo_history.is_empty();
         let provider_error = self.draft.provider.valid().err();
         let is_error = self.load_error.is_some()
             || provider_error.is_some()
@@ -851,8 +1065,10 @@ impl Render for Settings {
             err.to_string()
         } else if self.saving {
             "Saving…".into()
-        } else if dirty && !self.message.starts_with("Couldn’t") {
+        } else if dirty && self.message.is_empty() {
             "Unsaved changes".into()
+        } else if dirty {
+            format!("Unsaved changes · {}", self.message)
         } else {
             self.message.clone()
         };
@@ -865,7 +1081,12 @@ impl Render for Settings {
                     .visible(true),
             );
         }
-        body = body.child(self.page_content(cx));
+        if self.load_error.is_some() {
+            body = body.child(self.reload_button(cx));
+        }
+        if self.load_error.is_none() || self.page == Page::Diagnostics {
+            body = body.child(self.page_content(cx));
+        }
 
         let header = h_flex()
             .h(rems(3.25))
@@ -887,10 +1108,14 @@ impl Render for Settings {
                     .icon(Icon::new(IconName::X))
                     .accessibility_label("Close settings")
                     .tooltip("Close")
-                    .on_click(|_, window, _| window.remove_window()),
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        if s.can_close(window, cx) {
+                            window.remove_window();
+                        }
+                    })),
             );
 
-        let show_footer = dirty || self.saving || can_undo || !status.is_empty();
+        let show_footer = dirty || self.saving || can_undo || can_redo || !status.is_empty();
         let footer = h_flex()
             .flex_none()
             .h(rems(3.25))
@@ -901,6 +1126,8 @@ impl Render for Settings {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_xs()
                     .text_color(if is_error {
                         theme.danger
@@ -909,7 +1136,22 @@ impl Render for Settings {
                     } else {
                         theme.muted_foreground
                     })
+                    .truncate()
                     .child(status),
+            )
+            .when(
+                provider_error.is_some() && self.page != Page::Providers,
+                |d| {
+                    d.child(
+                        Button::new("fix-in-providers")
+                            .ghost()
+                            .small()
+                            .label("Fix in Providers")
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                s.select_page(Page::Providers, window, cx);
+                            })),
+                    )
+                },
             )
             .when(can_undo, |d| {
                 d.child(
@@ -920,6 +1162,17 @@ impl Render for Settings {
                         .tooltip("Undo (Ctrl+Z)")
                         .disabled(self.saving)
                         .on_click(cx.listener(|s, _, window, cx| s.undo(window, cx))),
+                )
+            })
+            .when(can_redo, |d| {
+                d.child(
+                    Button::new("redo-settings")
+                        .ghost()
+                        .small()
+                        .label("Redo")
+                        .tooltip("Redo (Ctrl+Shift+Z)")
+                        .disabled(self.saving)
+                        .on_click(cx.listener(|s, _, window, cx| s.redo(window, cx))),
                 )
             })
             .when(dirty, |d| {
@@ -942,6 +1195,7 @@ impl Render for Settings {
                     .primary()
                     .small()
                     .label("Apply")
+                    .accessibility_label("Apply settings changes")
                     .tooltip("Save and reload (Ctrl+S)")
                     .disabled(
                         !dirty
@@ -956,11 +1210,11 @@ impl Render for Settings {
             .id(("page", self.page as usize))
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
             .px_6()
             .pt_1()
             .pb_8()
-            .child(body);
+            .child(body)
+            .overflow_y_scrollbar();
 
         h_flex()
             .key_context("DroppySettings")
@@ -974,11 +1228,30 @@ impl Render for Settings {
             .on_action(cx.listener(|s, _: &UndoChange, window, cx| {
                 s.undo(window, cx);
             }))
+            .on_action(cx.listener(|s, _: &RedoChange, window, cx| {
+                s.redo(window, cx);
+            }))
             .on_action(cx.listener(|s, _: &ClearSearch, window, cx| {
-                if !s.search.read(cx).value().is_empty() {
+                if s.reset_confirm
+                    || s.clear_logs_confirm
+                    || s.clear_model_confirm
+                    || s.clear_key_confirm
+                    || s.editing_preset.is_some()
+                    || s.editing_prompt.is_some()
+                {
+                    s.reset_confirm = false;
+                    s.clear_logs_confirm = false;
+                    s.clear_model_confirm = false;
+                    s.clear_key_confirm = false;
+                    s.editing_preset = None;
+                    s.editing_prompt = None;
+                    cx.notify();
+                } else if s.search.read(cx).focus_handle(cx).is_focused(window)
+                    && !s.search.read(cx).value().is_empty()
+                {
                     s.search
                         .update(cx, |input, cx| input.set_value("", window, cx));
-                    s.root_focus.focus(window, cx);
+
                     cx.notify();
                 }
             }))
@@ -1003,11 +1276,13 @@ fn main() {
         .with_assets(assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
-            theme::apply_graphite(cx);
+
             cx.bind_keys([
                 KeyBinding::new("ctrl-k", FocusSearch, Some("DroppySettings")),
                 KeyBinding::new("ctrl-s", ApplySettings, Some("DroppySettings")),
                 KeyBinding::new("ctrl-z", UndoChange, Some("DroppySettings")),
+                KeyBinding::new("ctrl-shift-z", RedoChange, Some("DroppySettings")),
+                KeyBinding::new("ctrl-y", RedoChange, Some("DroppySettings")),
                 KeyBinding::new("escape", ClearSearch, Some("DroppySettings")),
             ]);
             let bounds = Bounds::centered(None, size(px(1000.), px(660.)), cx);
@@ -1023,8 +1298,207 @@ fn main() {
             };
             cx.on_window_closed(|cx, _| cx.quit()).detach();
             gpui_kit::open_window(options, cx, |window, cx| {
+                theme::follow_desktop(window, cx);
                 cx.new(|cx| Settings::new(window, cx))
             })
             .detach_and_log_err(cx);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NAV_SECTIONS, contains_ascii_ci};
+
+    #[test]
+    fn sidebar_keywords_are_lowercase_ascii_with_title_prefix() {
+        for pages in NAV_SECTIONS {
+            for page in pages {
+                let (name, _, words) = page.info();
+                assert!(
+                    words
+                        .bytes()
+                        .all(|b| b.is_ascii() && !b.is_ascii_uppercase()),
+                    "keywords for {name} must be lowercase ASCII"
+                );
+                let title = name.to_ascii_lowercase();
+                assert!(
+                    words.starts_with(&title),
+                    "keywords for {name} must start with {title:?}"
+                );
+            }
+        }
+        assert!(contains_ascii_ci("appearance material blur", "BLUR"));
+        assert!(contains_ascii_ci(
+            "appearance material blur",
+            "Appearance Mat"
+        ));
+        assert!(contains_ascii_ci("anything", ""));
+        assert!(!contains_ascii_ci("short", "longer than haystack"));
+        assert!(!contains_ascii_ci("appearance", "é"));
+    }
+}
+
+#[cfg(all(test, feature = "driver"))]
+mod ui_tests {
+    use super::{Config, Page, Settings};
+    use gpui_kit::Focusable;
+    use gpui_kit::{AppContext, Context, TestAppContext, component::WindowExt, px, size};
+    use gpui_kit::{base::Root, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn keyboard_navigation_and_dirty_close(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut settings = None;
+        let handle = cx.open_window(
+            size(px(760.), px(540.)),
+            |window, cx: &mut Context<Root>| {
+                let view = cx.new(|cx| Settings::from_config(Config::default(), None, window, cx));
+                settings = Some(view.clone());
+                Root::new(view, window, cx)
+            },
+        );
+        let view = settings.unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(view.read(cx).root_focus.is_focused(window));
+            assert!(view.update(cx, |s, cx| s.can_close(window, cx)));
+            // Search, then the first navigation item.
+            view.read(cx)
+                .search
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+            window.press("tab", cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+            assert!(view.read(cx).page == Page::General);
+            // Move through the remaining navigation and header controls.
+            window.press("end", cx);
+            for _ in 0..3 {
+                window.press("tab", cx);
+            }
+            window.press("right", cx);
+            window.press("space", cx);
+            assert!(
+                view.read(cx).message.contains("Minimal"),
+                "{}",
+                view.read(cx).message
+            );
+            assert!(!view.update(cx, |s, cx| s.can_close(window, cx)));
+            assert!(window.has_active_dialog(cx));
+            window.press("escape", cx);
+            assert!(!window.has_active_dialog(cx));
+            assert!(view.read(cx).draft.new_chat_on_open);
+            for page in super::NAV_SECTIONS.into_iter().flatten() {
+                view.update(cx, |s, cx| {
+                    s.page = *page;
+                    s.draft.ignore_windows = vec!["Duplicate".into(); 2];
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            }
+            view.update(cx, |s, cx| {
+                s.page = Page::Appearance;
+                s.draft = s.saved.clone();
+                s.load_error = Some("Invalid configuration");
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find("reload-config").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn undo_redo_and_new_edit_clears_redo_stack(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut settings = None;
+        let handle = cx.open_window(
+            size(px(760.), px(540.)),
+            |window, cx: &mut Context<Root>| {
+                let view = cx.new(|cx| Settings::from_config(Config::default(), None, window, cx));
+                settings = Some(view.clone());
+                Root::new(view, window, cx)
+            },
+        );
+        let view = settings.unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |s, cx| {
+                s.push_undo();
+                s.draft.new_chat_on_open = true;
+                s.push_undo();
+                let before_toggle = s.draft.confirm_quit_active;
+                s.draft.confirm_quit_active = !before_toggle;
+                assert_eq!(s.history.len(), 2);
+                s.undo(window, cx);
+                assert_eq!(s.draft.confirm_quit_active, before_toggle);
+                assert_eq!(s.redo_history.len(), 1);
+                s.redo(window, cx);
+                assert_eq!(s.draft.confirm_quit_active, !before_toggle);
+                s.undo(window, cx);
+                s.push_undo();
+                s.draft.prewarm_session = false;
+                assert!(s.redo_history.is_empty());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn search_persists_provider_drafts_stash_and_escape_cancels_confirms(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys([gpui_kit::KeyBinding::new(
+                "escape",
+                super::ClearSearch,
+                Some("DroppySettings"),
+            )]);
+        });
+        let mut settings = None;
+        let handle = cx.open_window(
+            size(px(760.), px(540.)),
+            |window, cx: &mut Context<Root>| {
+                let view = cx.new(|cx| Settings::from_config(Config::default(), None, window, cx));
+                settings = Some(view.clone());
+                Root::new(view, window, cx)
+            },
+        );
+        let view = settings.unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |s, cx| {
+                s.search
+                    .update(cx, |input, cx| input.set_value("privacy", window, cx));
+                s.select_page(Page::Privacy, window, cx);
+                assert_eq!(s.search.read(cx).value().as_ref(), "privacy");
+
+                s.reset_confirm = true;
+                s.clear_logs_confirm = true;
+                s.clear_model_confirm = true;
+                s.clear_key_confirm = true;
+                s.editing_preset = Some(0);
+                s.editing_prompt = Some(0);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.press("escape", cx);
+            let s = view.read(cx);
+            assert!(!s.reset_confirm);
+            assert!(!s.clear_logs_confirm);
+            assert!(!s.clear_model_confirm);
+            assert!(!s.clear_key_confirm);
+            assert!(s.editing_preset.is_none());
+            assert!(s.editing_prompt.is_none());
+
+            view.update(cx, |s, cx| {
+                s.draft.provider.active = crate::config::ProviderKind::OpenAiCompat;
+                s.draft.provider.model = Some("gpt-4o-mini".into());
+                s.select_provider(crate::config::ProviderKind::Ollama, window, cx);
+                assert_eq!(s.draft.provider.model, None);
+                s.select_provider(crate::config::ProviderKind::OpenAiCompat, window, cx);
+                assert_eq!(s.draft.provider.model.as_deref(), Some("gpt-4o-mini"));
+            });
+        })
+        .unwrap();
+    }
 }

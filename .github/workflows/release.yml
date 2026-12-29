@@ -1,0 +1,62 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    name: Build & Package (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev \
+            libssl-dev xkb-data fontconfig fonts-dejavu-core
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify formatting, clippy, and locked tests
+        run: |
+          cargo fmt --check
+          cargo fmt --manifest-path settings/Cargo.toml --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path settings/Cargo.toml --locked --all-targets --features driver -- -D warnings
+          XDG_CONFIG_HOME=/tmp/droppy-ci-cfg XDG_CACHE_HOME=/tmp/droppy-ci-cache XDG_STATE_HOME=/dev/null DROPPY_DIR="${{ github.workspace }}" cargo test --locked
+          cargo test --manifest-path settings/Cargo.toml --locked --features driver
+      - name: Build release binaries
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked --manifest-path settings/Cargo.toml
+      - name: Package tarball and SHA256SUMS
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="droppy-${TAG}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${PKG}/packaging" "dist/${PKG}/assets" "dist/${PKG}/scripts" "dist/${PKG}/.agents/agents"
+          install -m 755 target/release/droppy "dist/${PKG}/droppy"
+          install -m 755 settings/target/release/droppy-settings "dist/${PKG}/droppy-settings"
+          install -m 644 .agents/agents/droppy-chat.md "dist/${PKG}/.agents/agents/droppy-chat.md"
+          install -m 644 packaging/droppy.desktop "dist/${PKG}/packaging/droppy.desktop"
+          install -m 644 packaging/droppy-settings.desktop "dist/${PKG}/packaging/droppy-settings.desktop"
+          install -m 644 assets/droppy.svg "dist/${PKG}/assets/droppy.svg"
+          install -m 755 scripts/install.sh "dist/${PKG}/scripts/install.sh"
+          install -m 755 scripts/uninstall.sh "dist/${PKG}/scripts/uninstall.sh"
+          install -m 644 README.md "dist/${PKG}/README.md"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          generate_release_notes: true
+          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

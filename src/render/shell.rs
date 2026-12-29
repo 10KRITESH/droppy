@@ -10,6 +10,7 @@ struct ShellKey {
     x: u32,
     show: u32,
     expand: u32,
+    well_height: u32,
     surface: Rgb,
     ink: Rgb,
     blue: Rgb,
@@ -27,6 +28,12 @@ pub struct ShellCache {
     pixels: Vec<PremultipliedColorU8>,
 }
 
+impl ShellCache {
+    pub(super) fn includes_well(&self) -> bool {
+        self.key.well_height != 0
+    }
+}
+
 // The middle of each scanline has one colour. Compute the signed distance
 // only in the rounded ends, mirroring the result for the other side.
 pub fn draw(
@@ -39,6 +46,13 @@ pub fn draw(
 ) {
     let rect = Damage::from_bounds(b);
     let key = ShellKey {
+        // At rest the composer background never overlaps the header or
+        // transcript. Cache it with the shell, leaving controls and text live.
+        well_height: if show == 1. && expand == 1. && !b.menu && !b.quick_menu {
+            b.field_h as u32
+        } else {
+            0
+        },
         w: b.w as u32,
         h: b.h as u32,
         x: b.x as u32,
@@ -71,6 +85,10 @@ pub fn draw(
         return;
     }
 
+    // A miss also has to overwrite the transparent padding around the shadow.
+    for row in &mut rows[rect.y as usize..(rect.y + rect.h) as usize] {
+        row[rect.x as usize..(rect.x + rect.w) as usize].fill(PremultipliedColorU8::TRANSPARENT);
+    }
     let r = (b.h / 2.).min(s.corner_radius - expand * 4.).max(10.);
     let a = (show * 2.4).min(1.);
     let alpha_scale = key.opacity as f32 / 100.;
@@ -137,10 +155,16 @@ pub fn draw(
         }
     }
 
+    if key.well_height != 0 {
+        super::draft::draw_well(p, b, s, 1.);
+    }
+    let rows = p.pixels().as_chunks::<{ WIDTH as usize }>().0;
     let rw = rect.w as usize;
     let rh = rect.h as usize;
     let rx = rect.x as usize;
-    let mut pixels = Vec::with_capacity(rw * rh);
+    let mut pixels = cache.take().map_or_else(Vec::new, |c| c.pixels);
+    pixels.clear();
+    pixels.reserve(rw * rh);
     for dy in 0..rh {
         pixels.extend_from_slice(&rows[rect.y as usize + dy][rx..rx + rw]);
     }

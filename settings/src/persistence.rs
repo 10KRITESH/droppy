@@ -40,6 +40,15 @@ impl Config {
         );
         dir.try_lock()
             .context("Another settings window is saving")?;
+        // Release flock explicitly on return so a concurrent fork/exec child
+        // briefly holding a duplicated fd cannot pin the lock after close(dir).
+        struct DirUnlock<'a>(&'a File);
+        impl Drop for DirUnlock<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.unlock();
+            }
+        }
+        let _unlock = DirUnlock(&dir);
 
         let original = Self::read_text(path).map_err(anyhow::Error::msg)?;
         let current = Self::parse(&original).map_err(anyhow::Error::msg)?;
@@ -67,6 +76,13 @@ impl Config {
             Self::read_text(path).map_err(anyhow::Error::msg)? == original,
             "Settings changed during save. Reload before saving."
         );
+        // Best-effort 0o600 backup of the previous config before replacing it.
+        if let Ok(mut bak_tmp) = NamedTempFile::new_in(parent)
+            && bak_tmp.write_all(original.as_bytes()).is_ok()
+            && bak_tmp.as_file().sync_all().is_ok()
+        {
+            let _ = bak_tmp.persist(path.with_extension("toml.bak"));
+        }
         tmp.persist(path)?;
         dir.sync_all()?;
         Ok(())

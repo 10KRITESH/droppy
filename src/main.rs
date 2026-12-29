@@ -56,24 +56,20 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("--ollama-models") => {
-            let raw = read_stdin_bounded(1024)?;
-            let endpoint: Option<String> = {
-                let s = String::from_utf8_lossy(&raw);
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    match serde_json::from_str::<Option<String>>(trimmed) {
-                        Ok(ep) => ep,
-                        Err(_) => {
-                            print_json(&serde_json::json!({
-                                "ok": false,
-                                "models": [],
-                                "message": "Invalid endpoint JSON"
-                            }))?;
-                            return Ok(());
-                        }
+            let endpoint = match read_stdin_bounded(1024) {
+                Ok(raw) if raw.iter().all(u8::is_ascii_whitespace) => None,
+                Ok(raw) => match serde_json::from_slice::<Option<String>>(&raw) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        return print_json(
+                            &serde_json::json!({"ok":false,"models":[],"message":"Invalid endpoint JSON"}),
+                        );
                     }
+                },
+                Err(_) => {
+                    return print_json(
+                        &serde_json::json!({"ok":false,"models":[],"message":"Request too large or unreadable"}),
+                    );
                 }
             };
             match backend::http::list_ollama_models(endpoint.as_deref()) {
@@ -89,7 +85,11 @@ fn main() -> Result<()> {
             }
         }
         Some("--test-provider") => {
-            let raw = read_stdin_bounded(4096)?;
+            let Ok(raw) = read_stdin_bounded(4096) else {
+                return print_json(
+                    &serde_json::json!({"ok":false,"message":"Request too large or unreadable"}),
+                );
+            };
             let provider: config::ProviderConfig = match serde_json::from_slice(&raw) {
                 Ok(p) => p,
                 Err(_) => {
@@ -116,27 +116,44 @@ fn main() -> Result<()> {
             struct KeyReq {
                 key_name: String,
             }
-            let raw = read_stdin_bounded(1024)?;
-            let req: KeyReq = serde_json::from_slice(&raw)?;
-            config::validate_key_name(&req.key_name).map_err(|e| anyhow::anyhow!(e))?;
+            let fail = |message: &str| {
+                print_json(&serde_json::json!({
+                    "ok": false,
+                    "configured": false,
+                    "status": "unavailable",
+                    "message": message
+                }))
+            };
+            let raw = match read_stdin_bounded(1024) {
+                Ok(buf) => buf,
+                Err(_) => return fail("Request too large or unreadable"),
+            };
+            let req: KeyReq = match serde_json::from_slice(&raw) {
+                Ok(req) => req,
+                Err(_) => return fail("Invalid key status payload"),
+            };
+            if let Err(e) = config::validate_key_name(&req.key_name) {
+                return fail(e);
+            }
             let status = keys::status(&req.key_name);
             print_json(&serde_json::json!({
+                "ok": true,
                 "configured": status.is_configured(),
                 "status": status.as_str()
             }))
         }
         Some("--key-store") => {
-            use zeroize::Zeroize;
+            fn read_secret<'de, D: serde::Deserializer<'de>>(
+                d: D,
+            ) -> Result<zeroize::Zeroizing<String>, D::Error> {
+                serde::Deserialize::deserialize(d).map(zeroize::Zeroizing::new)
+            }
             #[derive(serde::Deserialize)]
             #[serde(deny_unknown_fields)]
             struct KeyStoreReq {
                 key_name: String,
-                secret: String,
-            }
-            impl Drop for KeyStoreReq {
-                fn drop(&mut self) {
-                    self.secret.zeroize();
-                }
+                #[serde(deserialize_with = "read_secret")]
+                secret: zeroize::Zeroizing<String>,
             }
             let raw = match read_stdin_bounded_zeroized(8192) {
                 Ok(buf) => buf,
@@ -204,11 +221,48 @@ fn main() -> Result<()> {
         }
         Some("--quit") => wayland::run(ipc::Command::Quit),
         Some("--status") => wayland::run(ipc::Command::Status),
+        #[cfg(any(feature = "devtools", debug_assertions))]
         Some("--preview") => devtools::preview(args.get(2).map(std::path::Path::new)),
+        #[cfg(any(feature = "devtools", debug_assertions))]
         Some("--bench") => devtools::benchmark(),
-        _ => anyhow::bail!(
-            "Usage: droppy [--toggle | --with-screen | --region | --status | --settings | --reload | --revoke-grants | --cancel-task | --ollama-models | --test-provider | --key-status | --key-store | --key-clear | --quit | --preview frames-directory | --bench]"
-        ),
+        _ => {
+            let bin = args
+                .first()
+                .and_then(|s| std::path::Path::new(s).file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("droppy");
+            #[cfg(any(feature = "devtools", debug_assertions))]
+            anyhow::bail!(
+                "Usage: {bin} [--toggle | --with-screen | --region | --status | --settings | --reload | --revoke-grants | --cancel-task | --ollama-models | --test-provider | --key-status | --key-store | --key-clear | --quit | --preview frames-directory | --bench]"
+            );
+            #[cfg(not(any(feature = "devtools", debug_assertions)))]
+            anyhow::bail!(
+                "Usage: {bin} [--toggle | --with-screen | --region | --status | --settings | --reload | --revoke-grants | --cancel-task | --ollama-models | --test-provider | --key-status | --key-store | --key-clear | --quit]"
+            );
+        }
+    }
+}
+
+fn desktop_filter_env(cmd: &mut std::process::Command) {
+    agy::filter_env(cmd);
+    for name in [
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XAUTHORITY",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "XDG_DATA_DIRS",
+        "XDG_CONFIG_DIRS",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+        "BROWSER",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
     }
 }
 
@@ -223,13 +277,15 @@ fn read_stdin_bounded(limit: usize) -> Result<Vec<u8>> {
 }
 
 fn read_stdin_bounded_zeroized(limit: usize) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    use std::io::Read;
     let mut buf = zeroize::Zeroizing::new(Vec::new());
     let mut chunk = zeroize::Zeroizing::new([0u8; 1024]);
     let stdin = std::io::stdin();
-    let mut handle = stdin.lock();
+    // Avoid retaining a second copy of the key in Rust's shared stdin buffer.
     loop {
-        let n = handle.read(chunk.as_mut_slice())?;
+        let n = match rustix::io::read(&stdin, chunk.as_mut_slice()) {
+            Err(rustix::io::Errno::INTR) => continue,
+            result => result?,
+        };
         if n == 0 {
             break;
         }

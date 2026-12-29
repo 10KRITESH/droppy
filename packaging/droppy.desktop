@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Droppy
+Comment=Lightweight Wayland desktop AI overlay
+Exec=droppy --toggle
+Icon=droppy
+Terminal=false
+Categories=Utility;
+StartupNotify=false

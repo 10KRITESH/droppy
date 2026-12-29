@@ -11,6 +11,14 @@ pub(super) fn saved() -> Option<Choice> {
 
 fn read_choice(path: &std::path::Path) -> Option<Choice> {
     use std::io::Read;
+    match crate::config::parent_dir_is_private(path) {
+        Some(true) => {}
+        Some(false) => {
+            crate::log::line("models: unsafe state directory permissions; using default");
+            return None;
+        }
+        None => return None,
+    }
     let file = fs::File::options()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
@@ -60,7 +68,9 @@ pub(super) fn save(path: &std::path::Path, choice: &Choice) -> Result<()> {
     let result = (|| -> Result<()> {
         file.write_all(&serde_json::to_vec(choice)?)?;
         file.sync_all()?;
+        let dir = fs::File::open(parent)?;
         fs::rename(&tmp, path)?;
+        dir.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
@@ -96,5 +106,26 @@ mod tests {
             ..Choice::default()
         };
         assert!(save(&path, &bad_ctrl).is_err());
+    }
+
+    #[test]
+    fn saved_choice_rejects_unknown_fields_and_unsafe_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_owned();
+        let path = dir.join("model.json");
+        fs::write(
+            &path,
+            r#"{"id":"a","family":"b","effort":"c","extra":true}"#,
+        )
+        .unwrap();
+        assert!(read_choice(&path).is_none());
+        fs::write(&path, serde_json::to_vec(&Choice::default()).unwrap()).unwrap();
+        assert!(read_choice(&path).is_some());
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(read_choice(&path).is_none());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(read_choice(&path).is_some());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

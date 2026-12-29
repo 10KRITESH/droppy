@@ -1,15 +1,15 @@
 use super::*;
 use crate::pages::{divider, row_item};
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use rustix::fs::OFlags;
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const MAX_USER_LUA_BYTES: usize = 256 * 1024;
@@ -51,6 +51,7 @@ pub(crate) struct DepStatus {
 pub(crate) struct DiagnosticsState {
     pub loaded: bool,
     pub checking: bool,
+    pub refresh_pending: bool,
     pub deps: Vec<DepStatus>,
     pub blur: BlurStatus,
     pub log_tail: Option<String>,
@@ -70,21 +71,30 @@ pub(crate) fn resolve_executable(name: &str) -> Option<PathBuf> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return None;
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = Path::new(&home);
-        for rel in [".local/bin", ".npm-global/bin"] {
-            let candidate = home.join(rel).join(name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         if !dir.is_absolute() {
             continue;
         }
         let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_user_cli(name: &str) -> Option<PathBuf> {
+    if let Some(found) = resolve_executable(name) {
+        return Some(found);
+    }
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return None;
+    }
+    let home = std::env::var_os("HOME")?;
+    let home = Path::new(&home);
+    for rel in [".local/bin", ".npm-global/bin"] {
+        let candidate = home.join(rel).join(name);
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
@@ -144,7 +154,13 @@ fn read_log_tail(path: &Path) -> Result<(Option<String>, Option<u64>)> {
     }
     let mut buf = Vec::with_capacity((len - start) as usize);
     file.take(MAX_LOG_TAIL_BYTES as u64).read_to_end(&mut buf)?;
-    let text = strip_control_chars(&String::from_utf8_lossy(&buf));
+    let slice = if start > 0 {
+        let skip = buf.iter().take_while(|b| (**b & 0xC0) == 0x80).count();
+        &buf[skip..]
+    } else {
+        buf.as_slice()
+    };
+    let text = strip_control_chars(&String::from_utf8_lossy(slice));
     let trimmed = text.trim_matches('\n');
     let tail = if trimmed.is_empty() {
         None
@@ -161,6 +177,18 @@ fn read_log_tail(path: &Path) -> Result<(Option<String>, Option<u64>)> {
     Ok((tail, Some(len)))
 }
 
+fn display_path(path: Option<PathBuf>, fallback: &str) -> String {
+    let Some(path) = path else {
+        return fallback.to_owned();
+    };
+    if let Some(home) = std::env::var_os("HOME").filter(|v| Path::new(v).is_absolute())
+        && let Ok(rel) = path.strip_prefix(Path::new(&home))
+    {
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
+}
+
 fn hypr_user_lua_path() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute()) {
         return Some(PathBuf::from(xdg).join("hypr/user.lua"));
@@ -169,7 +197,10 @@ fn hypr_user_lua_path() -> Option<PathBuf> {
 }
 
 fn detect_hypr_blur(content: &str) -> bool {
-    let mut in_droppy_rule = false;
+    let mut brace_depth: i32 = 0;
+    let mut in_rule = false;
+    let mut rule_matches_droppy = false;
+    let mut rule_enables_blur = false;
     for raw in content.lines() {
         let line = raw
             .split("--")
@@ -180,17 +211,49 @@ fn detect_hypr_blur(content: &str) -> bool {
         if line.is_empty() {
             continue;
         }
-        if line.contains("droppy") && line.contains("blur") {
-            return true;
-        }
-        if line.contains("layer_rule") || line.contains("layerrule") {
-            in_droppy_rule = line.contains("droppy");
-        } else if in_droppy_rule {
-            if line.contains("blur") {
+        // Classic Hyprland syntax: `layerrule = blur, droppy` (must not be `blur = false`).
+        if line.starts_with("layerrule") && line.contains('=') {
+            let rhs = line.split_once('=').map_or("", |(_, r)| r);
+            if rhs.contains("droppy")
+                && (rhs.split(',').any(|p| p.trim() == "blur") || rhs.contains("blur = true"))
+                && !rhs.contains("blur = false")
+                && !rhs.contains("no_blur")
+            {
                 return true;
             }
-            if line.contains('}') {
-                in_droppy_rule = false;
+            continue;
+        }
+        // Lua `hl.layer_rule({ ... })` single-line or multi-line block with nested braces.
+        if line.contains("layer_rule") {
+            in_rule = true;
+            brace_depth = 0;
+            rule_matches_droppy = false;
+            rule_enables_blur = false;
+        }
+        if in_rule {
+            if line.contains("droppy") {
+                rule_matches_droppy = true;
+            }
+            if line.contains("blur=true") || line.contains("blur = true") {
+                rule_enables_blur = true;
+            } else if line.contains("blur=false") || line.contains("blur = false") {
+                rule_enables_blur = false;
+            }
+            for ch in line.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                }
+            }
+            if brace_depth <= 0 {
+                if rule_matches_droppy && rule_enables_blur {
+                    return true;
+                }
+                in_rule = false;
+                brace_depth = 0;
+                rule_matches_droppy = false;
+                rule_enables_blur = false;
             }
         }
     }
@@ -232,9 +295,16 @@ fn model_path() -> Option<PathBuf> {
 pub(crate) fn probe_diagnostics() -> DiagnosticsState {
     let deps = DEPS
         .into_iter()
-        .map(|name| DepStatus {
-            name,
-            path: resolve_executable(name).map(|p| p.display().to_string()),
+        .map(|name| {
+            let found = if name == "agy" {
+                resolve_user_cli(name)
+            } else {
+                resolve_executable(name)
+            };
+            DepStatus {
+                name,
+                path: found.map(|p| p.display().to_string()),
+            }
         })
         .collect();
     let blur = check_hypr_blur();
@@ -252,6 +322,7 @@ pub(crate) fn probe_diagnostics() -> DiagnosticsState {
     DiagnosticsState {
         loaded: true,
         checking: false,
+        refresh_pending: false,
         deps,
         blur,
         log_tail,
@@ -263,42 +334,24 @@ pub(crate) fn probe_diagnostics() -> DiagnosticsState {
 
 fn copy_to_clipboard(text: &str) -> Result<()> {
     let wl_copy = resolve_executable("wl-copy").context("wl-copy not found in PATH")?;
-    let mut child = Command::new(wl_copy)
-        .stdin(Stdio::piped())
+    let mut cmd = Command::new(wl_copy);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Failed to launch wl-copy")?;
-    if let Err(err) = child
-        .stdin
-        .take()
-        .context("wl-copy stdin unavailable")?
-        .write_all(text.as_bytes())
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(err.into());
+        .stderr(Stdio::null());
+    let (status, _) = crate::subproc::run_bounded(
+        cmd,
+        Some(text.as_bytes()),
+        None,
+        CLIPBOARD_TIMEOUT,
+        "wl-copy timed out",
+        true,
+        None,
+    )
+    .context("Failed to launch wl-copy")?;
+    if let Some(status) = status {
+        ensure!(status.success(), "wl-copy exited with {status}");
     }
-    let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                ensure!(status.success(), "wl-copy exited with {status}");
-                return Ok(());
-            }
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("wl-copy timed out");
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err.into());
-            }
-        }
-    }
+    Ok(())
 }
 
 fn open_config_folder() -> Result<()> {
@@ -362,9 +415,11 @@ fn clear_saved_model() -> Result<()> {
 impl Settings {
     pub(crate) fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
         if self.diag.checking {
+            self.diag.refresh_pending = true;
             return;
         }
         self.diag.checking = true;
+        self.diag.refresh_pending = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let state = cx
@@ -372,8 +427,13 @@ impl Settings {
                 .spawn(async move { probe_diagnostics() })
                 .await;
             let _ = this.update(cx, |s, cx| {
+                let pending = s.diag.refresh_pending;
                 s.diag = state;
-                cx.notify();
+                if pending {
+                    s.refresh_diagnostics(cx);
+                } else {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -400,7 +460,7 @@ impl Settings {
     pub(super) fn diagnostics_page(&self, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
 
-        let mut deps_group = surface_group(cx);
+        let mut deps_group = SurfaceGroup::new();
         if !self.diag.loaded {
             deps_group = deps_group.child(row_item(
                 cx,
@@ -460,9 +520,25 @@ impl Settings {
             }
         }
 
+        let lua_label = display_path(hypr_user_lua_path(), "~/.config/hypr/user.lua");
+        let config_dir_desc = format!(
+            "Open {} in your file manager.",
+            display_path(
+                config::config_path().and_then(|p| p.parent().map(Path::to_path_buf)),
+                "~/.config/droppy",
+            )
+        );
+        let log_file_desc = format!(
+            "Truncate {} safely.",
+            display_path(log_path(), "~/.local/state/droppy/droppy.log")
+        );
+        let model_file_desc = format!(
+            "Remove {} (AGY’s saved model picker state) so AGY uses its default model.",
+            display_path(model_path(), "~/.local/state/droppy/model.json")
+        );
         let (blur_desc, blur_tag) = match &self.diag.blur {
             BlurStatus::Unknown => (
-                "Checking ~/.config/hypr/user.lua…".to_owned(),
+                format!("Checking {lua_label}…"),
                 Tag::secondary().outline().small().child("Checking"),
             ),
             BlurStatus::Active => (
@@ -470,11 +546,11 @@ impl Settings {
                 Tag::success().outline().small().child("Active"),
             ),
             BlurStatus::NotConfigured => (
-                "No droppy blur layer rule found in ~/.config/hypr/user.lua.".to_owned(),
+                format!("No droppy blur layer rule found in {lua_label}."),
                 Tag::warning().outline().small().child("Not configured"),
             ),
             BlurStatus::MissingFile => (
-                "~/.config/hypr/user.lua was not found.".to_owned(),
+                format!("{lua_label} was not found."),
                 Tag::warning().outline().small().child("Not configured"),
             ),
             BlurStatus::Unreadable(reason) => (
@@ -483,7 +559,7 @@ impl Settings {
             ),
         };
 
-        let blur_group = surface_group(cx)
+        let blur_group = SurfaceGroup::new()
             .child(
                 h_flex()
                     .justify_between()
@@ -587,17 +663,17 @@ impl Settings {
             )
         };
 
-        let draft_toml = toml::to_string_pretty(&self.draft.editable()).ok();
-        let maintenance = surface_group(cx)
+        let maintenance = SurfaceGroup::new()
             .child(row_item(
                 cx,
                 "Config folder",
-                Some("Open ~/.config/droppy in your file manager."),
+                Some(config_dir_desc.as_str()),
                 Button::new("open-config-dir")
                     .outline()
                     .small()
                     .icon(Icon::new(IconName::FolderOpen).small())
                     .label("Open")
+                    .accessibility_label("Open config folder")
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.run_diag_action(cx, || {
                             open_config_folder()?;
@@ -615,13 +691,16 @@ impl Settings {
                     .small()
                     .icon(Icon::new(IconName::Copy).small())
                     .label("Copy")
-                    .disabled(draft_toml.is_none())
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if let Ok(text) = toml::to_string_pretty(&s.draft.editable()) {
-                            s.run_diag_action(cx, move || {
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        match toml::to_string_pretty(&s.draft.editable()) {
+                            Ok(text) => s.run_diag_action(cx, move || {
                                 copy_to_clipboard(&text)?;
                                 Ok("Copied config TOML".into())
-                            });
+                            }),
+                            Err(err) => {
+                                s.message = format!("Couldn’t serialize config: {err}");
+                                cx.notify();
+                            }
                         }
                     })),
             ))
@@ -629,38 +708,98 @@ impl Settings {
             .child(row_item(
                 cx,
                 "Clear logs",
-                Some("Truncate ~/.local/state/droppy/droppy.log safely."),
-                h_flex().gap_2().child(hint(cx, log_size_desc)).child(
-                    Button::new("clear-logs")
-                        .outline()
-                        .small()
-                        .icon(Icon::new(IconName::Trash).small())
-                        .label("Clear")
-                        .disabled(self.diag.log_bytes.is_none_or(|b| b == 0))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.run_diag_action(cx, || {
-                                clear_log_file()?;
-                                Ok("Cleared droppy.log".into())
-                            });
-                        })),
-                ),
+                Some(log_file_desc.as_str()),
+                if self.clear_logs_confirm {
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-clear-logs")
+                                .ghost()
+                                .small()
+                                .label("Cancel")
+                                .accessibility_label("Cancel clearing logs")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.clear_logs_confirm = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm-clear-logs")
+                                .danger()
+                                .small()
+                                .label("Confirm clear")
+                                .accessibility_label("Confirm clearing log file")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.clear_logs_confirm = false;
+                                    s.run_diag_action(cx, || {
+                                        clear_log_file()?;
+                                        Ok("Cleared droppy.log".into())
+                                    });
+                                })),
+                        )
+                } else {
+                    h_flex().gap_2().child(hint(cx, log_size_desc)).child(
+                        Button::new("clear-logs")
+                            .outline()
+                            .small()
+                            .icon(Icon::new(IconName::Trash).small())
+                            .label("Clear")
+                            .accessibility_label("Clear log file")
+                            .disabled(self.diag.log_bytes.is_none_or(|b| b == 0))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.clear_logs_confirm = true;
+                                cx.notify();
+                            })),
+                    )
+                },
             ))
             .child(divider(cx))
             .child(row_item(
                 cx,
                 "Clear saved model",
-                Some("Remove ~/.local/state/droppy/model.json (AGY’s saved model picker state) so AGY uses its default model."),
-                Button::new("clear-model")
-                    .outline()
-                    .small()
-                    .label("Clear")
-                    .disabled(!self.diag.model_present)
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.run_diag_action(cx, || {
-                            clear_saved_model()?;
-                            Ok("Cleared saved model".into())
-                        });
-                    })),
+                Some(model_file_desc.as_str()),
+                if self.clear_model_confirm {
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-clear-model")
+                                .ghost()
+                                .small()
+                                .label("Cancel")
+                                .accessibility_label("Cancel clearing saved model")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.clear_model_confirm = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm-clear-model")
+                                .danger()
+                                .small()
+                                .label("Confirm clear")
+                                .accessibility_label("Confirm clearing saved model")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.clear_model_confirm = false;
+                                    s.run_diag_action(cx, || {
+                                        clear_saved_model()?;
+                                        Ok("Cleared saved model".into())
+                                    });
+                                })),
+                        )
+                } else {
+                    h_flex().child(
+                        Button::new("clear-model")
+                            .outline()
+                            .small()
+                            .label("Clear")
+                            .accessibility_label("Clear saved model")
+                            .disabled(!self.diag.model_present)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.clear_model_confirm = true;
+                                cx.notify();
+                            })),
+                    )
+                },
             ))
             .child(divider(cx))
             .child(row_item(
@@ -682,15 +821,12 @@ impl Settings {
             "No log entries yet.".to_owned()
         };
 
-        let log_box = surface_group(cx).child(
+        let log_box = SurfaceGroup::new().child(
             div()
                 .w_full()
                 .px_4()
                 .py_3()
                 .bg(theme.muted)
-                .max_h(px(220.))
-                .id("log-tail-scroll")
-                .overflow_y_scroll()
                 .text_xs()
                 .font_family(theme.mono_font_family.clone())
                 .text_color(if self.diag.log_tail.is_some() {
@@ -709,7 +845,7 @@ impl Settings {
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(section_title(cx, "Dependencies"))
+                            .child(SectionHeader::new("Dependencies"))
                             .child(
                                 Button::new("refresh-diagnostics")
                                     .ghost()
@@ -731,13 +867,13 @@ impl Settings {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(section_title(cx, "Hyprland blur"))
+                    .child(SectionHeader::new("Hyprland blur"))
                     .child(blur_group),
             )
             .child(
                 v_flex()
                     .gap_2()
-                    .child(section_title(cx, "Maintenance"))
+                    .child(SectionHeader::new("Maintenance"))
                     .child(maintenance),
             )
             .child(
@@ -746,10 +882,28 @@ impl Settings {
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(section_title(cx, "Recent log tail"))
+                            .child(SectionHeader::new("Recent log tail"))
                             .child(hint(cx, "Last 4 KiB · control chars stripped")),
                     )
                     .child(log_box),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HYPR_BLUR_RULE, detect_hypr_blur};
+
+    #[test]
+    fn detect_hypr_blur_avoids_false_positives() {
+        assert!(!detect_hypr_blur("local note = 'droppy blur'"));
+        assert!(!detect_hypr_blur(
+            "hl.layer_rule({ name = 'droppy-blur', match = { namespace = '^droppy$' }, blur = false })"
+        ));
+        assert!(detect_hypr_blur(HYPR_BLUR_RULE));
+        assert!(detect_hypr_blur("layerrule = blur, droppy"));
+        assert!(detect_hypr_blur(
+            "hl.layer_rule({\n  match = { namespace = '^droppy$' },\n  blur = true,\n})"
+        ));
     }
 }

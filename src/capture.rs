@@ -152,7 +152,7 @@ pub fn capture_sync(
         })
     } else {
         let screencopy = match (region_geom, monitor.as_ref()) {
-            (Some(g), Some(m)) => match monitor_local_region(g, (m.x, m.y)) {
+            (Some(g), Some(m)) => match monitor_local_region(g, (m.x, m.y), m.logical_size()) {
                 Some(local) => capture_screencopy(
                     Some(m.name.as_str()),
                     Some(local),
@@ -224,6 +224,7 @@ pub fn capture_sync(
 fn monitor_local_region(
     (x, y, w, h): (i32, i32, i32, i32),
     monitor_origin: (i32, i32),
+    monitor_size: Option<(i32, i32)>,
 ) -> Option<(i32, i32, i32, i32)> {
     let x0 = i64::from(x).checked_sub(i64::from(monitor_origin.0))?;
     let y0 = i64::from(y).checked_sub(i64::from(monitor_origin.1))?;
@@ -231,8 +232,17 @@ fn monitor_local_region(
     let y1 = y0.checked_add(i64::from(h))?;
     let rx0 = x0.max(0);
     let ry0 = y0.max(0);
-    let rw = x1.checked_sub(rx0)?;
-    let rh = y1.checked_sub(ry0)?;
+    let (rx1, ry1) = match monitor_size {
+        Some((mw, mh)) => {
+            if mw <= 0 || mh <= 0 {
+                return None;
+            }
+            (x1.min(i64::from(mw)), y1.min(i64::from(mh)))
+        }
+        None => (x1, y1),
+    };
+    let rw = rx1.checked_sub(rx0)?;
+    let rh = ry1.checked_sub(ry0)?;
     if rw <= 0 || rh <= 0 {
         return None;
     }
@@ -246,6 +256,7 @@ fn monitor_local_region(
 
 fn select_region(cancel: &AtomicBool) -> Result<Option<(i32, i32, i32, i32)>> {
     let mut cmd = Command::new("slurp");
+    crate::desktop_filter_env(&mut cmd);
     cmd.args(["-f", "%x,%y %wx%h"]);
     let (out, status) =
         crate::agy::collect_stdout(cmd, 1024, Duration::from_secs(60), Some(cancel))?;
@@ -275,12 +286,24 @@ fn select_region(cancel: &AtomicBool) -> Result<Option<(i32, i32, i32, i32)>> {
     Ok((parsed.2 > 0 && parsed.3 > 0).then_some(parsed))
 }
 
+// Each destination pixel ends before the following source pixel. Retain
+// the decoded allocation rather than holding a second full-frame RGB buffer.
+fn compact_rgba(buf: &mut Vec<u8>, frame_bytes: usize) {
+    let count = frame_bytes / 4;
+    for i in 0..count {
+        buf.copy_within(4 * i..4 * i + 3, 3 * i);
+    }
+    buf[3 * count..].zeroize();
+    buf.truncate(3 * count);
+}
+
 fn capture_grim(
     geometry: Option<&str>,
     output: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<(Zeroizing<Vec<u8>>, u32, u32)> {
     let mut cmd = Command::new("grim");
+    crate::desktop_filter_env(&mut cmd);
     if let Some(g) = geometry {
         cmd.args(["-g", g]);
     } else if let Some(o) = output {
@@ -321,10 +344,8 @@ fn capture_grim(
             return Ok((buf, info.width, info.height));
         }
         png::ColorType::Rgba => {
-            rgb.reserve_exact((pixels.len() / 4) * 3);
-            for p in pixels.as_chunks::<4>().0 {
-                rgb.extend_from_slice(&[p[0], p[1], p[2]]);
-            }
+            compact_rgba(&mut buf, info.buffer_size());
+            return Ok((buf, info.width, info.height));
         }
         png::ColorType::Grayscale => {
             rgb.reserve_exact(pixels.len() * 3);
@@ -580,19 +601,28 @@ fn capture_screencopy(
                 .map(|shot| (shot, st.width, st.height))
         }
     };
-    drop(map);
     buffer.destroy();
     frame.destroy();
     for (out, _) in st.outputs {
         out.release();
     }
     let _ = queue.flush();
+    drop(map);
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgba_compaction_reuses_allocation_and_ignores_frame_padding() {
+        let mut pixels = vec![1, 2, 3, 0, 4, 5, 6, 255, 7, 8, 9, 72, 42, 42];
+        let allocation = pixels.as_ptr();
+        compact_rgba(&mut pixels, 12);
+        assert_eq!(pixels.as_ptr(), allocation);
+        assert_eq!(pixels, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
 
     #[test]
     fn stalled_wayland_connection_is_interrupted() {
@@ -622,5 +652,101 @@ mod tests {
         let _guard = interrupt_after(&conn, Duration::from_secs(10), cancel.clone()).unwrap();
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(server.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn monitor_local_region_clamps_to_monitor_bounds() {
+        // Normal window inside monitor.
+        assert_eq!(
+            monitor_local_region((100, 50, 800, 600), (0, 0), Some((1920, 1080))),
+            Some((100, 50, 800, 600))
+        );
+        // Window spanning right and bottom edges gets clamped.
+        assert_eq!(
+            monitor_local_region((1500, 800, 800, 500), (0, 0), Some((1920, 1080))),
+            Some((1500, 800, 420, 280))
+        );
+        // Window spanning all four edges clamps to the full monitor.
+        assert_eq!(
+            monitor_local_region((-100, -50, 2200, 1300), (0, 0), Some((1920, 1080))),
+            Some((0, 0, 1920, 1080))
+        );
+        // Window completely past right or bottom edge returns None.
+        assert_eq!(
+            monitor_local_region((1920, 0, 200, 200), (0, 0), Some((1920, 1080))),
+            None
+        );
+        assert_eq!(
+            monitor_local_region((0, 1200, 200, 200), (0, 0), Some((1920, 1080))),
+            None
+        );
+        // Negative monitor origin.
+        assert_eq!(
+            monitor_local_region((-2000, -150, 2100, 1200), (-1920, -100), Some((1920, 1080))),
+            Some((0, 0, 1920, 1080))
+        );
+        assert_eq!(
+            monitor_local_region((-500, 0, 800, 400), (-1920, 0), Some((1920, 1080))),
+            Some((1420, 0, 500, 400))
+        );
+        // Fractional scale (1.25): 2560x1440 -> 2048x1152 logical.
+        let scaled: privacy::HyprMonitor = serde_json::from_str(
+            r#"{"name":"DP-1","x":0,"y":0,"width":2560,"height":1440,"scale":1.25,"transform":0,"focused":true}"#,
+        )
+        .unwrap();
+        assert_eq!(scaled.logical_size(), Some((2048, 1152)));
+        assert_eq!(
+            monitor_local_region(
+                (1800, 1000, 500, 400),
+                (scaled.x, scaled.y),
+                scaled.logical_size(),
+            ),
+            Some((1800, 1000, 248, 152))
+        );
+        // Rotated monitor (transform = 1): 1920x1080 -> 1080x1920 logical.
+        let rotated: privacy::HyprMonitor = serde_json::from_str(
+            r#"{"name":"DP-2","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":1,"focused":true}"#,
+        )
+        .unwrap();
+        assert_eq!(rotated.logical_size(), Some((1080, 1920)));
+        assert_eq!(
+            monitor_local_region(
+                (900, 1500, 400, 600),
+                (rotated.x, rotated.y),
+                rotated.logical_size(),
+            ),
+            Some((900, 1500, 180, 420))
+        );
+        // Odd negative transform also swaps; even transform does not.
+        let rotated_neg: privacy::HyprMonitor = serde_json::from_str(
+            r#"{"name":"DP-3","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":-1,"focused":true}"#,
+        )
+        .unwrap();
+        assert_eq!(rotated_neg.logical_size(), Some((1080, 1920)));
+        let flipped: privacy::HyprMonitor = serde_json::from_str(
+            r#"{"name":"DP-4","x":0,"y":0,"width":1920,"height":1080,"scale":1.0,"transform":2,"focused":true}"#,
+        )
+        .unwrap();
+        assert_eq!(flipped.logical_size(), Some((1920, 1080)));
+        // monitor_size = None preserves unclamped right/bottom behavior.
+        assert_eq!(
+            monitor_local_region((1500, 800, 800, 500), (0, 0), None),
+            Some((1500, 800, 800, 500))
+        );
+        // Partial monitor JSON without size defaults cleanly to None.
+        let partial: privacy::HyprMonitor =
+            serde_json::from_str(r#"{"name":"DP-5","x":0,"y":0,"focused":true}"#).unwrap();
+        assert_eq!(partial.logical_size(), None);
+        // Non-positive or non-finite scale falls back to 1.0.
+        let zero_scale: privacy::HyprMonitor = serde_json::from_str(
+            r#"{"name":"DP-6","x":0,"y":0,"width":1920,"height":1080,"scale":0.0,"focused":true}"#,
+        )
+        .unwrap();
+        assert_eq!(zero_scale.logical_size(), Some((1920, 1080)));
+        // Non-positive monitor_size passed directly returns None.
+        assert_eq!(
+            monitor_local_region((0, 0, 100, 100), (0, 0), Some((0, 1080))),
+            None
+        );
     }
 }

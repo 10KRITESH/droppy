@@ -9,7 +9,8 @@ use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{OFlags, fcntl_setfl},
 };
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::{
     io::{self, Read, Write},
     os::unix::process::CommandExt,
@@ -24,7 +25,36 @@ const MAX_REPLY_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 4096;
 const MAX_ERROR_BODY_BYTES: usize = 8192;
 const MAX_META_BYTES: usize = 256 * 1024;
-const STATUS_MARKER: &str = "__DROPPY_HTTP_STATUS__:";
+
+fn make_status_marker() -> String {
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut bytes).is_ok()
+    {
+        let mut hex = String::with_capacity(48);
+        hex.push_str("__DROPPY_HTTP_");
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex.push_str("__:");
+        return hex;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("__DROPPY_HTTP_{:x}_{}_{seq}__:", nanos, std::process::id())
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret.filter(|s| !s.is_empty()) {
+        Some(key) if text.contains(key) => text.replace(key, "[redacted]"),
+        _ => text.to_owned(),
+    }
+}
 
 /// Quote a value safely for `curl -K -` config syntax.
 /// Rejects NUL, CR, and LF so config directives and headers cannot be injected.
@@ -69,11 +99,16 @@ fn build_curl_command(
     connect_timeout: u32,
     max_time: u32,
     streaming: bool,
+    status_marker: &str,
 ) -> Command {
     let proto = proto_for_endpoint(endpoint);
     let mut cmd = Command::new("curl");
     crate::agy::filter_env(&mut cmd);
-    cmd.args(["-K", "-", "-sS"]);
+    // `-q` must be the first argument to disable ~/.curlrc.
+    cmd.args(["-q", "-g", "-K", "-", "-sS"]);
+    if proto == "=http" {
+        cmd.args(["--noproxy", "*"]);
+    }
     if streaming {
         cmd.args(["-N", "--no-buffer"]);
     }
@@ -90,19 +125,18 @@ fn build_curl_command(
         "0",
         "-w",
     ])
-    .arg(format!("\n{STATUS_MARKER}%{{http_code}}\n"));
+    .arg(format!("\n{status_marker}%{{http_code}}\n"));
     cmd
 }
 
 fn write_config_stdin(
     child: &mut Child,
-    config: &str,
+    bytes: &[u8],
     cancel: Option<&AtomicBool>,
     deadline: Instant,
 ) -> Result<()> {
     let mut stdin = child.stdin.take().context("Missing curl stdin")?;
     fcntl_setfl(&stdin, OFlags::NONBLOCK)?;
-    let bytes = config.as_bytes();
     let mut offset = 0;
     while offset < bytes.len() {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -124,32 +158,36 @@ fn write_config_stdin(
     Ok(())
 }
 
-fn split_status_footer(body: &str) -> (&str, Option<u16>) {
-    if let Some(idx) = body.rfind(STATUS_MARKER) {
-        let code_str = body[idx + STATUS_MARKER.len()..].trim();
+fn split_status_footer<'a>(body: &'a str, status_marker: &str) -> (&'a str, Option<u16>) {
+    if let Some(idx) = body.rfind(status_marker) {
+        let code_str = body[idx + status_marker.len()..].trim();
         let code = code_str.parse::<u16>().ok();
         return (body[..idx].trim_end_matches('\n'), code);
     }
     (body, None)
 }
 
-fn extract_error_message(body: &str) -> Option<String> {
+fn extract_error_message_redacted(body: &str, secret: Option<&str>) -> Option<String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
-            return Some(sanitize_error_text(msg));
+            return Some(redact_secret(&sanitize_error_text(msg), secret));
         }
         if let Some(msg) = val.get("error").and_then(Value::as_str) {
-            return Some(sanitize_error_text(msg));
+            return Some(redact_secret(&sanitize_error_text(msg), secret));
         }
         if let Some(msg) = val.get("message").and_then(Value::as_str) {
-            return Some(sanitize_error_text(msg));
+            return Some(redact_secret(&sanitize_error_text(msg), secret));
         }
     }
     None
+}
+
+fn extract_error_message(body: &str) -> Option<String> {
+    extract_error_message_redacted(body, None)
 }
 
 fn sanitize_error_text(s: &str) -> String {
@@ -174,14 +212,21 @@ fn run_curl_get(
         cfg.push_str(&format!("header = {}\n", curl_quote(h)?));
     }
 
-    let mut cmd = build_curl_command(&validated, timeout_secs, timeout_secs, false);
+    let status_marker = make_status_marker();
+    let mut cmd = build_curl_command(
+        &validated,
+        timeout_secs,
+        timeout_secs,
+        false,
+        &status_marker,
+    );
     cmd.process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().context("Failed to launch curl")?;
     let deadline = Instant::now() + Duration::from_secs(u64::from(timeout_secs) + 1);
-    if let Err(e) = write_config_stdin(&mut child, &cfg, None, deadline) {
+    if let Err(e) = write_config_stdin(&mut child, cfg.as_bytes(), None, deadline) {
         crate::agy::terminate_group(child, true);
         return Err(e);
     }
@@ -242,7 +287,7 @@ fn run_curl_get(
                         }
                     };
                     let text = String::from_utf8_lossy(&out);
-                    let (body, code) = split_status_footer(&text);
+                    let (body, code) = split_status_footer(&text, &status_marker);
                     if !status.success() {
                         let msg = sanitize_error_text(&String::from_utf8_lossy(&err_buf));
                         bail!(
@@ -273,78 +318,130 @@ fn run_curl_get(
     }
 }
 
-fn build_openai_body(
-    model: &str,
-    history: &[ChatTurn],
-    prompt: &str,
-    image_b64: Option<&str>,
-) -> Result<Zeroizing<String>> {
-    let mut messages = Vec::with_capacity(history.len() + 1);
-    for turn in history {
-        let role = match turn.role {
-            ChatRole::User => "user",
-            ChatRole::Assistant => "assistant",
-        };
-        messages.push(json!({ "role": role, "content": turn.text }));
+// serde_json emits compact JSON with no literal NUL, CR or LF. Escape
+// its quotes and backslashes directly into the final curl config. This avoids
+// materializing image-sized JSON values, data URLs and intermediate strings.
+struct CurlJson<'a>(&'a mut Vec<u8>);
+
+impl Write for CurlJson<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let extra = bytes.iter().filter(|&&b| matches!(b, b'"' | b'\\')).count();
+        let needed = self.0.len() + bytes.len() + extra + 2; // closing quote and LF
+        crate::agy::grow_zeroized(self.0, needed, usize::MAX);
+        if extra == 0 {
+            self.0.extend_from_slice(bytes);
+        } else {
+            for &b in bytes {
+                if matches!(b, b'"' | b'\\') {
+                    self.0.push(b'\\');
+                }
+                self.0.push(b);
+            }
+        }
+        Ok(bytes.len())
     }
-    let user_content = if let Some(img) = image_b64 {
-        json!([
-            { "type": "text", "text": prompt },
-            { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{img}") } }
-        ])
-    } else {
-        json!(prompt)
-    };
-    messages.push(json!({ "role": "user", "content": user_content }));
-    let mut body = json!({
-        "stream": true,
-        "messages": messages,
-    });
-    if !model.is_empty() {
-        body["model"] = json!(model);
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
-    Ok(Zeroizing::new(serde_json::to_string(&body)?))
 }
 
-fn build_anthropic_body(
+#[derive(Serialize)]
+struct Request<'a> {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    stream: bool,
+    messages: Vec<Message<'a>>,
+}
+
+#[derive(Serialize)]
+struct Message<'a> {
+    role: &'static str,
+    content: Content<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Content<'a> {
+    Plain(&'a str),
+    Blocks([Block<'a>; 2]),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Block<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: ImageUrl<'a> },
+    Image { source: ImageSource<'a> },
+}
+
+#[derive(Serialize)]
+struct ImageUrl<'a> {
+    url: std::fmt::Arguments<'a>,
+}
+
+#[derive(Serialize)]
+struct ImageSource<'a> {
+    r#type: &'static str,
+    media_type: &'static str,
+    data: &'a str,
+}
+
+fn append_request(
+    cfg: &mut Vec<u8>,
+    anthropic: bool,
     model: &str,
     history: &[ChatTurn],
     prompt: &str,
-    image_b64: Option<&str>,
-) -> Result<Zeroizing<String>> {
+    image: Option<&str>,
+) -> Result<()> {
     let mut messages = Vec::with_capacity(history.len() + 1);
     for turn in history {
         let role = match turn.role {
             ChatRole::User => "user",
             ChatRole::Assistant => "assistant",
         };
-        messages.push(json!({ "role": role, "content": turn.text }));
+        messages.push(Message {
+            role,
+            content: Content::Plain(&turn.text),
+        });
     }
-    let user_content = if let Some(img) = image_b64 {
-        json!([
-            {
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": "image/jpeg",
-                    "data": img
-                }
+    let text = Block::Text { text: prompt };
+    let data = image.unwrap_or_default();
+    let url = format_args!("data:image/jpeg;base64,{data}");
+    let content = match image {
+        None => Content::Plain(prompt),
+        Some(data) if anthropic => {
+            let source = ImageSource {
+                r#type: "base64",
+                media_type: "image/jpeg",
+                data,
+            };
+            Content::Blocks([Block::Image { source }, text])
+        }
+        Some(_) => Content::Blocks([
+            text,
+            Block::ImageUrl {
+                image_url: ImageUrl { url },
             },
-            { "type": "text", "text": prompt }
-        ])
-    } else {
-        json!(prompt)
+        ]),
     };
-    messages.push(json!({ "role": "user", "content": user_content }));
-    let mut body = json!({
-        "max_tokens": 4096,
-        "stream": true,
-        "messages": messages,
+    messages.push(Message {
+        role: "user",
+        content,
     });
-    if !model.is_empty() {
-        body["model"] = json!(model);
-    }
-    Ok(Zeroizing::new(serde_json::to_string(&body)?))
+    let request = Request {
+        model,
+        max_tokens: anthropic.then_some(4096),
+        stream: true,
+        messages,
+    };
+    cfg.extend_from_slice(b"data-raw = \"");
+    serde_json::to_writer(CurlJson(cfg), &request)?;
+    cfg.extend_from_slice(b"\"\n");
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -439,12 +536,16 @@ impl SseEvent {
         };
         self.name.clear();
         self.data.clear();
+        if self.data.capacity() > 64 * 1024 {
+            self.data.shrink_to(4096);
+        }
         outcome
     }
 }
 
 struct SseState {
     is_anthropic: bool,
+    status_marker: String,
     event: SseEvent,
     non_sse_buf: String,
     http_code: Option<u16>,
@@ -454,9 +555,10 @@ struct SseState {
 }
 
 impl SseState {
-    fn new(is_anthropic: bool) -> Self {
+    fn new(is_anthropic: bool, status_marker: String) -> Self {
         Self {
             is_anthropic,
+            status_marker,
             event: SseEvent::default(),
             non_sse_buf: String::new(),
             http_code: None,
@@ -500,7 +602,7 @@ impl SseState {
 
     fn feed_line(&mut self, raw_line: &str, emit: &mut impl FnMut(Event) -> bool) -> bool {
         let line = raw_line.trim_end_matches(['\r', '\n']);
-        if let Some(rest) = line.strip_prefix(STATUS_MARKER) {
+        if let Some(rest) = line.strip_prefix(self.status_marker.as_str()) {
             if !self.flush_pending(emit) {
                 return false;
             }
@@ -534,19 +636,24 @@ impl SseState {
         }
     }
 
-    fn finalize_event(&self, curl_status_ok: bool, stderr: &str) -> Option<Event> {
+    fn finalize_event(
+        &self,
+        curl_status_ok: bool,
+        stderr: &str,
+        secret: Option<&str>,
+    ) -> Option<Event> {
         if self.saw_error {
             return None;
         }
         if let Some(code) = self.http_code
             && !(200..300).contains(&code)
         {
-            let detail =
-                extract_error_message(&self.non_sse_buf).unwrap_or_else(|| format!("HTTP {code}"));
+            let detail = extract_error_message_redacted(&self.non_sse_buf, secret)
+                .unwrap_or_else(|| format!("HTTP {code}"));
             return Some(Event::Failed(format!("HTTP {code}: {detail}")));
         }
         if !curl_status_ok {
-            let err = sanitize_error_text(stderr);
+            let err = redact_secret(&sanitize_error_text(stderr), secret);
             return Some(Event::Failed(if err.is_empty() {
                 "HTTP request failed".into()
             } else {
@@ -559,7 +666,7 @@ impl SseState {
                 .is_some_and(|code| (200..300).contains(&code))
         {
             Some(Event::Done)
-        } else if let Some(msg) = extract_error_message(&self.non_sse_buf) {
+        } else if let Some(msg) = extract_error_message_redacted(&self.non_sse_buf, secret) {
             Some(Event::Failed(msg))
         } else {
             Some(Event::Failed(
@@ -606,14 +713,11 @@ pub(crate) fn stream_turn(
         join_endpoint(&base, "/v1/chat/completions")
     };
     let img_ref = image_b64.as_deref().map(String::as_str);
-    let body = if is_anthropic {
-        build_anthropic_body(model, history, prompt, img_ref)?
-    } else {
-        build_openai_body(model, history, prompt, img_ref)?
-    };
-    drop(image_b64);
-
-    let mut cfg = Zeroizing::new(String::new());
+    let capacity = img_ref.map_or(0, str::len)
+        + prompt.len()
+        + history.iter().map(|t| t.text.len() + 64).sum::<usize>()
+        + 4096;
+    let mut cfg = Zeroizing::new(String::with_capacity(capacity));
     cfg.push_str(&format!("url = {}\n", curl_quote(&url)?));
     cfg.push_str("header = \"content-type: application/json\"\n");
     if is_anthropic {
@@ -632,15 +736,18 @@ pub(crate) fn stream_turn(
         cfg.push_str(&quoted);
         cfg.push('\n');
     }
-    drop(api_key);
-    let quoted_body = Zeroizing::new(curl_quote(&body)?);
-    cfg.push_str("data-raw = ");
-    cfg.push_str(&quoted_body);
-    cfg.push('\n');
-    drop(quoted_body);
-    drop(body);
+    let mut cfg = Zeroizing::new(std::mem::take(&mut *cfg).into_bytes());
+    append_request(&mut cfg, is_anthropic, model, history, prompt, img_ref)?;
+    drop(image_b64);
 
-    let mut cmd = build_curl_command(&base, 10, TURN_TIMEOUT.as_secs() as u32, true);
+    let status_marker = make_status_marker();
+    let mut cmd = build_curl_command(
+        &base,
+        10,
+        TURN_TIMEOUT.as_secs() as u32,
+        true,
+        &status_marker,
+    );
     cmd.process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -674,7 +781,7 @@ pub(crate) fn stream_turn(
 
     let mut line_buf = Vec::new();
     let mut err_buf = Vec::new();
-    let mut sse = SseState::new(is_anthropic);
+    let mut sse = SseState::new(is_anthropic, status_marker);
     let mut chunk = [0u8; 8192];
 
     let mut handle_line =
@@ -742,9 +849,11 @@ pub(crate) fn stream_turn(
                         tx.send(Event::Cancelled);
                         return Ok(());
                     }
-                    if let Some(ev) =
-                        sse.finalize_event(status.success(), &String::from_utf8_lossy(&err_buf))
-                    {
+                    if let Some(ev) = sse.finalize_event(
+                        status.success(),
+                        &String::from_utf8_lossy(&err_buf),
+                        api_key.as_deref().map(String::as_str),
+                    ) {
                         tx.send(ev);
                     }
                     return Ok(());
@@ -878,7 +987,9 @@ pub fn test_connection(provider: &ProviderConfig) -> Result<String> {
             }
             let (code, body) = run_curl_get(&url, &headers, 5, MAX_META_BYTES)?;
             if !(200..300).contains(&code) {
-                let detail = extract_error_message(&body).unwrap_or_else(|| format!("HTTP {code}"));
+                let detail =
+                    extract_error_message_redacted(&body, key.as_deref().map(String::as_str))
+                        .unwrap_or_else(|| format!("HTTP {code}"));
                 bail!("HTTP {code}: {detail}");
             }
             let count = model_count(&body)?;
@@ -926,6 +1037,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn request_serialization_preserves_both_wire_formats_and_curl_quoting() {
+        let history = [
+            ChatTurn {
+                role: ChatRole::User,
+                text: "first".into(),
+            },
+            ChatTurn {
+                role: ChatRole::Assistant,
+                text: "reply".into(),
+            },
+        ];
+        let prompt = "雪 \"quoted\" \\\nheader = evil\r\0";
+        let large = "abcd".repeat(256 * 1024);
+        for anthropic in [false, true] {
+            for image in [None, Some(large.as_str())] {
+                let model = if image.is_some() { "demo" } else { "" };
+                let mut cfg = Vec::with_capacity(large.len() + 4096);
+                let allocation = cfg.as_ptr();
+                append_request(&mut cfg, anthropic, model, &history, prompt, image).unwrap();
+                assert_eq!(allocation, cfg.as_ptr());
+                let config = std::str::from_utf8(&cfg).unwrap();
+                let quoted = config
+                    .strip_prefix("data-raw = ")
+                    .unwrap()
+                    .strip_suffix('\n')
+                    .unwrap();
+                let json: String = serde_json::from_str(quoted).unwrap();
+                assert_eq!(quoted, curl_quote(&json).unwrap());
+                let body: Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(body["stream"], true);
+                assert_eq!(
+                    body.get("max_tokens").and_then(Value::as_u64),
+                    anthropic.then_some(4096)
+                );
+                assert_eq!(
+                    body.get("model").and_then(Value::as_str),
+                    image.map(|_| "demo")
+                );
+                assert_eq!(body["messages"][0]["role"], "user");
+                assert_eq!(body["messages"][1]["role"], "assistant");
+                assert_eq!(body["messages"][1]["content"], "reply");
+                assert_eq!(body["messages"][2]["role"], "user");
+                let content = &body["messages"][2]["content"];
+                match image {
+                    None => assert_eq!(content, prompt),
+                    Some(data) if anthropic => {
+                        assert_eq!(content[0]["type"], "image");
+                        assert_eq!(content[0]["source"]["data"], data);
+                        assert_eq!(content[0]["source"]["media_type"], "image/jpeg");
+                        assert_eq!(content[0]["source"]["type"], "base64");
+                        assert_eq!(content[1]["text"], prompt);
+                    }
+                    Some(data) => {
+                        assert_eq!(content[0]["text"], prompt);
+                        assert_eq!(content[1]["type"], "image_url");
+                        assert_eq!(
+                            content[1]["image_url"]["url"],
+                            format!("data:image/jpeg;base64,{data}")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn curl_quote_escapes_and_rejects_control_chars() {
         assert_eq!(curl_quote("hello").unwrap(), r#""hello""#);
         assert_eq!(curl_quote(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
@@ -964,6 +1141,24 @@ mod tests {
         assert_eq!(proto_for_endpoint("http://localhost:11434"), "=http");
         assert_eq!(proto_for_endpoint("https://127.0.0.1:8443"), "=https");
         assert_eq!(proto_for_endpoint("https://api.openai.com"), "=https");
+
+        let local_cmd = build_curl_command("http://127.0.0.1:11434", 5, 10, false, "__M__:");
+        let local_args: Vec<_> = local_cmd.get_args().collect();
+        assert_eq!(
+            local_args.first().copied(),
+            Some(std::ffi::OsStr::new("-q"))
+        );
+        assert!(local_args.contains(&std::ffi::OsStr::new("-g")));
+        assert!(local_args.windows(2).any(|w| w == ["--noproxy", "*"]));
+
+        let remote_cmd = build_curl_command("https://api.openai.com", 5, 10, false, "__M__:");
+        let remote_args: Vec<_> = remote_cmd.get_args().collect();
+        assert_eq!(
+            remote_args.first().copied(),
+            Some(std::ffi::OsStr::new("-q"))
+        );
+        assert!(remote_args.contains(&std::ffi::OsStr::new("-g")));
+        assert!(!remote_args.windows(2).any(|w| w == ["--noproxy", "*"]));
     }
 
     #[test]
@@ -1015,8 +1210,9 @@ mod tests {
 
     #[test]
     fn sse_state_handles_multiline_eof_and_completion_gates() {
-        // Multi-line data joined with blank line + STATUS_MARKER.
-        let mut s = SseState::new(false);
+        let marker = "__DROPPY_TEST_MARKER__:";
+        // Multi-line data joined with blank line + marker.
+        let mut s = SseState::new(false, marker.into());
         let mut events = Vec::new();
         assert!(s.feed_line("data: {\"choices\":[", &mut |e| {
             events.push(e);
@@ -1037,21 +1233,21 @@ mod tests {
             events.push(e);
             true
         }));
-        assert!(s.feed_line(&format!("{STATUS_MARKER}200"), &mut |e| {
+        assert!(s.feed_line(&format!("{marker}200"), &mut |e| {
             events.push(e);
             true
         }));
         assert_eq!(events, vec![Event::Delta("hi".into())]);
-        assert_eq!(s.finalize_event(true, ""), Some(Event::Done));
+        assert_eq!(s.finalize_event(true, "", None), Some(Event::Done));
 
         // Curl non-zero exit after saw_done must fail.
         assert!(matches!(
-            s.finalize_event(false, "transfer closed"),
+            s.finalize_event(false, "transfer closed", None),
             Some(Event::Failed(msg)) if msg.contains("transfer closed")
         ));
 
         // Clean HTTP 200 EOF without completion marker fails.
-        let mut incomplete = SseState::new(false);
+        let mut incomplete = SseState::new(false, marker.into());
         let mut events = Vec::new();
         assert!(incomplete.feed_line(
             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}",
@@ -1060,19 +1256,17 @@ mod tests {
                 true
             }
         ));
-        assert!(
-            incomplete.feed_line(&format!("{STATUS_MARKER}200"), &mut |e| {
-                events.push(e);
-                true
-            })
-        );
+        assert!(incomplete.feed_line(&format!("{marker}200"), &mut |e| {
+            events.push(e);
+            true
+        }));
         assert!(matches!(
-            incomplete.finalize_event(true, ""),
+            incomplete.finalize_event(true, "", None),
             Some(Event::Failed(msg)) if msg.contains("without confirmed completion")
         ));
 
         // Anthropic event name resets on blank line and bare event; final event flushes on EOF.
-        let mut anth = SseState::new(true);
+        let mut anth = SseState::new(true, marker.into());
         let mut events = Vec::new();
         assert!(anth.feed_line("event: content_block_delta", &mut |e| {
             events.push(e);
@@ -1100,15 +1294,15 @@ mod tests {
             events.push(e);
             true
         }));
-        assert!(anth.feed_line(&format!("{STATUS_MARKER}200"), &mut |e| {
+        assert!(anth.feed_line(&format!("{marker}200"), &mut |e| {
             events.push(e);
             true
         }));
         assert_eq!(events, vec![Event::Delta("ok".into())]);
-        assert_eq!(anth.finalize_event(true, ""), Some(Event::Done));
+        assert_eq!(anth.finalize_event(true, "", None), Some(Event::Done));
 
         // Malformed JSON stops stream immediately.
-        let mut bad = SseState::new(false);
+        let mut bad = SseState::new(false, marker.into());
         let mut events = Vec::new();
         assert!(bad.feed_line("data: {broken", &mut |e| {
             events.push(e);
@@ -1123,16 +1317,48 @@ mod tests {
             events,
             vec![Event::Failed("Malformed provider event".into())]
         );
-        assert_eq!(bad.finalize_event(true, ""), None);
+        assert_eq!(bad.finalize_event(true, "", None), None);
 
         // Non-JSON 200 HTML response fails.
-        let mut html = SseState::new(false);
+        let mut html = SseState::new(false, marker.into());
         assert!(html.feed_line("<html><body>Welcome</body></html>", &mut |_| true));
-        assert!(html.feed_line(&format!("{STATUS_MARKER}200"), &mut |_| true));
+        assert!(html.feed_line(&format!("{marker}200"), &mut |_| true));
         assert!(matches!(
-            html.finalize_event(true, ""),
+            html.finalize_event(true, "", None),
             Some(Event::Failed(_))
         ));
+
+        // Redaction and random status markers.
+        let m1 = make_status_marker();
+        let m2 = make_status_marker();
+        assert_ne!(m1, m2);
+        assert!(m1.starts_with("__DROPPY_HTTP_") && m1.ends_with("__:"));
+        let echoed = r#"{"error":{"message":"invalid key sk-secret-123"}}"#;
+        assert_eq!(
+            extract_error_message_redacted(echoed, Some("sk-secret-123")).as_deref(),
+            Some("invalid key [redacted]")
+        );
+    }
+
+    #[test]
+    fn sse_event_dispatch_shrinks_large_data_buffer() {
+        let mut event = SseEvent {
+            name: "content_block_delta".into(),
+            data: String::new(),
+        };
+        let large = "x".repeat(128 * 1024);
+        assert_eq!(
+            event.push(&format!(
+                r#"{{"choices":[{{"delta":{{"content":"hi"}}}}],"pad":"{large}"}}"#
+            )),
+            SseOutcome::Ignore
+        );
+        assert!(event.data.capacity() > 64 * 1024);
+        assert_eq!(event.dispatch(false), SseOutcome::Delta("hi".into()));
+        assert!(event.name.is_empty());
+        assert!(event.data.is_empty());
+        assert!(event.data.capacity() < 64 * 1024);
+        assert!(event.data.capacity() <= 4096);
     }
 
     #[test]

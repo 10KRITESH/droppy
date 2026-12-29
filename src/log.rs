@@ -5,22 +5,65 @@ use std::{
     fs,
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::Path,
-    sync::Mutex,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        mpsc::{self, SyncSender},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_LOG_BYTES: u64 = 64 * 1024;
 static LOCK: Mutex<()> = Mutex::new(());
+static SENDER: OnceLock<Option<SyncSender<Entry>>> = OnceLock::new();
 
-pub fn line(message: &str) {
-    let Some(dir) = crate::config::state_dir() else {
-        return;
-    };
-    write_line(&dir.join("droppy.log"), message);
+struct Entry {
+    path: PathBuf,
+    record: String,
 }
 
-fn write_line(path: &Path, message: &str) {
+fn sender() -> Option<&'static SyncSender<Entry>> {
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Entry>(256);
+            std::thread::Builder::new()
+                .name("droppy-log".into())
+                .spawn(move || {
+                    while let Ok(entry) = rx.recv() {
+                        write_record(&entry.path, &entry.record);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn format_record(message: &str) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let sanitized: String = crate::config::sanitize_label(message)
+        .chars()
+        .take(512)
+        .collect();
+    format!("[{ts}] {sanitized}\n")
+}
+
+pub fn line(message: &str) {
+    // Logging is best-effort. Even if a worker cannot be started, never
+    // perform filesystem I/O on the Wayland thread.
+    if let Some(sender) = sender()
+        && let Some(dir) = crate::config::state_dir()
+    {
+        let _ = sender.try_send(Entry {
+            path: dir.join("droppy.log"),
+            record: format_record(message),
+        });
+    }
+}
+
+fn write_record(path: &Path, record: &str) {
     let Ok(_guard) = LOCK.lock() else {
         return;
     };
@@ -33,17 +76,6 @@ fn write_line(path: &Path, message: &str) {
     {
         return;
     }
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let sanitized: String = message
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-        })
-        .take(512)
-        .collect();
-    let record = format!("[{ts}] {sanitized}\n");
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.is_file() {
             return;
@@ -72,6 +104,12 @@ fn write_line(path: &Path, message: &str) {
         return;
     }
     let _ = file.write_all(record.as_bytes());
+}
+
+#[cfg(test)]
+fn write_line(path: &Path, message: &str) {
+    let record = format_record(message);
+    write_record(path, &record);
 }
 
 #[cfg(test)]

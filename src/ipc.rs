@@ -121,15 +121,34 @@ pub fn open(dir: &Path, cmd: Command) -> Result<OpenOutcome> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
-            let listener = UnixListener::bind(&sock_path).context("Bind droppy.sock")?;
-            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
-            listener.set_nonblocking(true)?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let tmp_path = dir.join(format!(
+                ".droppy-{}-{:x}.sock",
+                std::process::id(),
+                stamp & 0xffff_ffff
+            ));
+            let listener = UnixListener::bind(&tmp_path).context("Bind droppy.sock")?;
+            let prepared = (|| -> Result<(u64, u64)> {
+                // Restrict permissions on the private temp name before exposing droppy.sock.
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+                listener.set_nonblocking(true)?;
+                let meta = fs::symlink_metadata(&tmp_path)?;
+                let id = (meta.dev(), meta.ino());
+                fs::rename(&tmp_path, &sock_path)?;
+                Ok(id)
+            })();
+            let socket_id = match prepared {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+            };
             Ok(OpenOutcome::Owner(Server {
                 lock,
-                socket_id: {
-                    let meta = fs::symlink_metadata(&sock_path)?;
-                    (meta.dev(), meta.ino())
-                },
+                socket_id,
                 sock_path,
                 listener,
                 pending: Vec::new(),
@@ -220,7 +239,9 @@ impl Client {
             bytes.push(b'\n');
             self.reply = Some(bytes);
         }
-        let bytes = self.reply.as_mut().unwrap();
+        let Some(bytes) = self.reply.as_mut() else {
+            return Ok(false);
+        };
         let n = self.stream.write(bytes)?;
         bytes.drain(..n);
         Ok(n != 0 && !bytes.is_empty())
@@ -290,6 +311,18 @@ mod tests {
             fs::metadata(&server.sock_path).unwrap().mode() & 0o777,
             0o600
         );
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                std::ffi::OsString::from("droppy.lock"),
+                std::ffi::OsString::from("droppy.sock")
+            ]
+        );
         let mut slow = UnixStream::connect(&server.sock_path).unwrap();
         slow.write_all(b"\"sta").unwrap();
         let start = Instant::now();
@@ -342,5 +375,36 @@ mod tests {
             open(&dir, Command::Quit).unwrap(),
             OpenOutcome::NotRunning
         ));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn invalid_or_oversize_ipc_frames_never_invoke_respond(
+            payload in proptest::collection::vec(proptest::num::u8::ANY, 0..4300),
+            missing_newline in proptest::bool::ANY,
+        ) {
+            let mut data = payload;
+            if missing_newline {
+                data.retain(|&b| b != b'\n');
+            }
+            let (server_end, mut client_end) = std::os::unix::net::UnixStream::pair().unwrap();
+            server_end.set_nonblocking(true).unwrap();
+            client_end.set_nonblocking(true).unwrap();
+            let _ = client_end.write_all(&data);
+            let mut client = Client {
+                stream: server_end,
+                deadline: Instant::now() + CLIENT_TIMEOUT,
+                request: Vec::new(),
+                reply: None,
+            };
+            let mut called = false;
+            let _ = client.advance(&mut |_| {
+                called = true;
+                Reply::Ok
+            });
+            if missing_newline || data.len() > 4096 {
+                proptest::prop_assert!(!called);
+            }
+        }
     }
 }

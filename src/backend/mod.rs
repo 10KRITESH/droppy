@@ -225,10 +225,7 @@ impl StreamJob {
                             &event_tx,
                         )
                     }
-                    ProviderKind::OpenCode
-                    | ProviderKind::Codex
-                    | ProviderKind::Claude
-                    | ProviderKind::Pi => {
+                    ProviderKind::OpenCode | ProviderKind::Codex | ProviderKind::Claude => {
                         let prompt_owned = cli_prompt(provider.active, &history, prompt_owned);
                         cli::stream_turn(
                             &provider,
@@ -239,6 +236,7 @@ impl StreamJob {
                             &event_tx,
                         )
                     }
+                    ProviderKind::Pi => Err(anyhow::anyhow!("Pi uses the RPC backend")),
                     ProviderKind::Agy => Err(anyhow::anyhow!("AGY uses the ACP backend")),
                 };
                 if let Err(err) = res {
@@ -412,12 +410,7 @@ fn serialize_bounded_history(history: &[ChatTurn], max_bytes: usize) -> Option<S
 }
 
 fn cli_prompt(kind: ProviderKind, history: &[ChatTurn], prompt: String) -> String {
-    if history.is_empty()
-        || !matches!(
-            kind,
-            ProviderKind::Codex | ProviderKind::Claude | ProviderKind::Pi
-        )
-    {
+    if history.is_empty() || !matches!(kind, ProviderKind::Codex | ProviderKind::Claude) {
         return prompt;
     }
     let Some(json) = serialize_bounded_history(history, MAX_HISTORY_BYTES) else {
@@ -535,7 +528,13 @@ impl Session {
                 job.err.as_ref().map(|e| (e.as_fd(), PollFlags::IN)),
                 job.pending().then_some((job.input.as_fd(), PollFlags::OUT)),
             ],
-            Self::Pi(pi) => [Some((pi.poll_fd(), PollFlags::IN)), None, None],
+            Self::Pi(pi) => [
+                Some((pi.poll_fd(), PollFlags::IN)),
+                None,
+                pi.pending_send()
+                    .then(|| pi.input_fd().map(|fd| (fd, PollFlags::OUT)))
+                    .flatten(),
+            ],
             Self::Stream(s) => [Some((s.wakeup.as_fd(), PollFlags::IN)), None, None],
         }
     }

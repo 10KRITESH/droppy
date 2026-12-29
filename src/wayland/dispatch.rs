@@ -18,6 +18,23 @@ fn read_keymap(file: File, size: u32) -> Option<xkb::State> {
     )?;
     Some(xkb::State::new(&map))
 }
+pub(super) fn scroll_lines(accum: &mut f64, value: f64) -> isize {
+    if !value.is_finite() || value == 0. {
+        return 0;
+    }
+    *accum += value;
+    if !accum.is_finite() {
+        *accum = 0.;
+        return 0;
+    }
+    // Accumulate fractional touchpad/smooth-wheel deltas (~10 units per line).
+    let lines = (*accum / 10.).trunc() as isize;
+    // Drain all whole lines and clamp the emitted step to avoid delayed ghost scrolling.
+    if lines != 0 {
+        *accum -= lines as f64 * 10.;
+    }
+    lines.clamp(-6, 6)
+}
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(
         st: &mut Self,
@@ -58,9 +75,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state: WEnum::Value(wl_keyboard::KeyState::Pressed),
                 ..
             } => {
+                let repeat = st.period.is_some() && st.can_repeat(key);
                 st.press(key);
-                st.repeat = (st.period.is_some() && st.can_repeat(key))
-                    .then(|| (key, Instant::now() + st.repeat_delay));
+                st.repeat = repeat.then(|| (key, Instant::now() + st.repeat_delay));
             }
             Key { key, .. } if st.repeat.is_some_and(|v| v.0 == key) => st.repeat = None,
             Leave { .. } => st.repeat = None,
@@ -86,7 +103,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 ..
             } => {
                 st.devices.serial = Some(serial);
-                st.motion(surface_x, surface_y)
+                st.motion(surface_x, surface_y);
+                st.refresh_cursor();
             }
             Motion {
                 surface_x,
@@ -94,32 +112,50 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 ..
             } => st.motion(surface_x, surface_y),
             Leave { .. } => {
-                st.devices.serial = None;
                 st.scroll_accum = 0.;
-                st.pressed_send = None;
-                st.pressed_link = None;
-                st.pressed_approval = None;
-                st.app.ui.pressed = Hit::None;
-                st.motion(-1., -1.)
+                st.saw_value120 = false;
+                st.reset_pointer_interaction();
+            }
+            AxisValue120 {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value120,
+            } => {
+                st.saw_value120 = true;
+                // 120 units = 1 wheel detent (~30 legacy scroll units = 3 lines).
+                let lines = scroll_lines(&mut st.scroll_accum, value120 as f64 / 4.);
+                if lines != 0 {
+                    st.scroll(lines);
+                }
             }
             Axis {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
                 value,
                 ..
-            } if value != 0. => {
-                // Accumulate fractional touchpad/smooth-wheel deltas (~10 units per line).
-                st.scroll_accum += value;
-                let lines = (st.scroll_accum / 10.).trunc() as isize;
+            } if !st.saw_value120 => {
+                let lines = scroll_lines(&mut st.scroll_accum, value);
                 if lines != 0 {
-                    st.scroll_accum -= lines as f64 * 10.;
-                    st.scroll(lines.clamp(-6, 6));
+                    st.scroll(lines);
                 }
+            }
+            AxisStop {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                ..
+            } => {
+                st.scroll_accum = 0.;
+            }
+            Frame => {
+                st.saw_value120 = false;
             }
             Button {
                 button: 0x110,
                 state: WEnum::Value(state),
                 ..
             } => st.click(state == wl_pointer::ButtonState::Pressed),
+            Button {
+                button: 0x112,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => st.middle_click_paste(),
             _ => {}
         }
     }
@@ -137,34 +173,34 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             capabilities: WEnum::Value(c),
         } = ev
         {
-            let d = &mut st.devices;
-            if c.contains(wl_seat::Capability::Keyboard) {
-                d.keys.get_or_insert_with(|| seat.get_keyboard(q, ()));
-            } else if let Some(keys) = d.keys.take() {
-                keys.release();
-                st.repeat = None;
-                st.keyboard = None;
-            }
-            if c.contains(wl_seat::Capability::Pointer) {
-                if d.pointer.is_none() {
-                    let pointer = seat.get_pointer(q, ());
-                    d.cursor = d.manager.as_ref().map(|m| m.get_pointer(&pointer, q, ()));
-                    d.pointer = Some(pointer);
+            let pointer_removed = {
+                let d = &mut st.devices;
+                if c.contains(wl_seat::Capability::Keyboard) {
+                    d.keys.get_or_insert_with(|| seat.get_keyboard(q, ()));
+                } else if let Some(keys) = d.keys.take() {
+                    keys.release();
+                    st.repeat = None;
+                    st.keyboard = None;
                 }
-            } else if let Some(pointer) = d.pointer.take() {
-                if let Some(cursor) = d.cursor.take() {
-                    cursor.destroy()
+                if c.contains(wl_seat::Capability::Pointer) {
+                    if d.pointer.is_none() {
+                        let pointer = seat.get_pointer(q, ());
+                        d.cursor = d.manager.as_ref().map(|m| m.get_pointer(&pointer, q, ()));
+                        d.pointer = Some(pointer);
+                    }
+                    false
+                } else if let Some(pointer) = d.pointer.take() {
+                    if let Some(cursor) = d.cursor.take() {
+                        cursor.destroy()
+                    }
+                    pointer.release();
+                    true
+                } else {
+                    false
                 }
-                pointer.release();
-                d.serial = None;
-                st.scroll_accum = 0.;
-                st.pressed_send = None;
-                st.pressed_link = None;
-                st.pressed_approval = None;
-                st.app.ui.pressed = Hit::None;
-                st.app.ui.hover = Hit::None;
-                st.app.ui.hovered_url = None;
-                st.pointer = (-1., -1.);
+            };
+            if pointer_removed {
+                st.reset_pointer_interaction();
             }
         }
     }

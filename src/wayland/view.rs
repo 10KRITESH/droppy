@@ -12,7 +12,84 @@ pub(super) struct View {
     panel: layer::ZwlrLayerSurfaceV1,
     pub buffers: [(wl_buffer::WlBuffer, Arc<AtomicBool>); 2],
     pub pixels: memmap2::MmapMut,
+    pub changes: BufferChanges,
 }
+/// Track the difference between the two buffers, including when the same
+/// buffer is released and reused for several consecutive commits.
+#[derive(Default)]
+pub(super) struct BufferChanges {
+    front: Option<usize>,
+    offset: u32,
+    stale: Option<crate::render::Damage>,
+}
+
+impl BufferChanges {
+    pub fn update(
+        &mut self,
+        pixels: &mut [u8],
+        index: usize,
+        canvas: &[u8],
+        mut dirty: crate::render::Damage,
+        offset: u32,
+    ) -> crate::render::Damage {
+        use crate::render::{Damage, bgra_rect};
+        let (first, second) = pixels.split_at_mut(BYTES);
+        let (dst, other) = if index == 0 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let previous = self.front.replace(index);
+        let start = (offset * WIDTH * 4) as usize;
+        if self.offset != offset {
+            self.offset = offset;
+            dst[..start].fill(0);
+            bgra_rect(
+                canvas,
+                &mut dst[start..],
+                Damage {
+                    h: HEIGHT - offset,
+                    ..Damage::FULL
+                },
+            );
+            self.stale = Some(Damage::FULL);
+            return Damage::FULL;
+        }
+        if previous != Some(index)
+            && let Some(rect) = self.stale.take()
+        {
+            // The other buffer may still be in use by the compositor. Only read it.
+            for y in rect.y..rect.y + rect.h {
+                let start = (y * WIDTH + rect.x) as usize * 4;
+                let range = start..start + rect.w as usize * 4;
+                dst[range.clone()].copy_from_slice(&other[range]);
+            }
+        }
+        dirty.h = dirty.h.min((HEIGHT - offset).saturating_sub(dirty.y));
+        let mut changed = bgra_rect(canvas, &mut dst[start..], dirty);
+        if !changed.is_empty() {
+            changed.y += offset;
+        }
+        self.stale = Some(self.stale.unwrap_or(Damage::EMPTY).union(changed));
+        if previous.is_none() {
+            Damage::FULL
+        } else {
+            changed
+        }
+    }
+}
+
+// Layout coordinates start at TOP. Translate inside the fixed-size surface
+// so compact and expanded panels have identical margins on the anchored edge.
+pub(super) fn panel_offset(anchor: crate::config::Anchor, height: f32) -> u32 {
+    let extra = HEIGHT.saturating_sub(height.round() as u32 + 2 * TOP as u32);
+    match anchor {
+        crate::config::Anchor::Top => 0,
+        crate::config::Anchor::Center => extra / 2,
+        crate::config::Anchor::Bottom => extra,
+    }
+}
+
 fn layer_anchor(anchor: crate::config::Anchor) -> layer::Anchor {
     match anchor {
         crate::config::Anchor::Top => layer::Anchor::Top,
@@ -85,6 +162,7 @@ impl View {
             panel,
             buffers,
             pixels,
+            changes: BufferChanges::default(),
         })
     }
     pub fn set_placement(&self, margin_top: i32, anchor: crate::config::Anchor) {
@@ -107,12 +185,14 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicBool>> for State {
     fn event(
         _: &mut Self,
         _: &wl_buffer::WlBuffer,
-        _: wl_buffer::Event,
+        event: wl_buffer::Event,
         busy: &Arc<AtomicBool>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        busy.store(false, Ordering::Relaxed);
+        if let wl_buffer::Event::Release = event {
+            busy.store(false, Ordering::Relaxed);
+        }
     }
 }
 impl Dispatch<wl_callback::WlCallback, mpsc::Sender<()>> for State {

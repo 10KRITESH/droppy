@@ -8,11 +8,11 @@ use anyhow::{Context, Result, bail, ensure};
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage, imageops};
 use std::{
-    io::{Read, Write},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
@@ -25,8 +25,20 @@ const OLLAMA_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 const TEST_PROVIDER_TIMEOUT: Duration = Duration::from_secs(8);
 const KEYRING_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub(crate) fn resolve_overlay_path(current_exe: &Path) -> PathBuf {
+    let installed = current_exe.with_file_name("toggle");
+    if installed.exists() {
+        return installed;
+    }
+    let dev = current_exe.with_file_name("droppy");
+    if dev.exists() {
+        return dev;
+    }
+    installed
+}
+
 pub fn overlay() -> Result<Command> {
-    let path = std::env::current_exe()?.with_file_name("toggle");
+    let path = resolve_overlay_path(&std::env::current_exe()?);
     Ok(Command::new(path))
 }
 
@@ -37,56 +49,18 @@ pub(crate) fn run_overlay_raw(
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut cmd = overlay()?;
-    cmd.args(args)
-        .stdin(if stdin_data.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .context("Install toggle beside droppy-settings")?;
-    if let Some(data) = stdin_data
-        && let Err(err) = child
-            .stdin
-            .take()
-            .context("Overlay stdin unavailable")?
-            .write_all(data)
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(err.into());
-    }
-    let stdout = child.stdout.take().context("Overlay stdout unavailable")?;
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        stdout.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
-        Ok::<_, std::io::Error>(buf)
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                bail!("Overlay command timed out");
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(err.into());
-            }
-        }
-    };
-    let bytes = reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("Overlay reader panicked"))??;
+    cmd.args(args);
+    let (status, bytes) = crate::subproc::run_bounded(
+        cmd,
+        stdin_data,
+        Some(max_bytes),
+        timeout,
+        "Overlay command timed out",
+        false,
+        None,
+    )
+    .context("Install toggle beside droppy-settings")?;
+    let status = status.context("Overlay command did not exit")?;
     ensure!(bytes.len() <= max_bytes, "Overlay response too large");
     Ok((status, bytes))
 }
@@ -253,9 +227,13 @@ struct ActionResult {
 #[derive(serde::Deserialize)]
 struct KeyStatusResult {
     #[serde(default)]
+    ok: Option<bool>,
+    #[serde(default)]
     configured: bool,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -267,11 +245,6 @@ struct KeyNameReq<'a> {
 struct KeyStoreReq<'a> {
     key_name: &'a str,
     secret: &'a str,
-}
-
-fn zero_bytes(buf: &mut [u8]) {
-    buf.fill(0);
-    std::hint::black_box(buf);
 }
 
 #[derive(serde::Deserialize)]
@@ -295,7 +268,12 @@ fn parse_ollama_models(bytes: &[u8]) -> Result<Vec<String>> {
             &res.message
         }
     );
-    Ok(res.models)
+    let mut seen = std::collections::HashSet::new();
+    Ok(res
+        .models
+        .into_iter()
+        .filter(|m| seen.insert(m.clone()))
+        .collect())
 }
 
 pub fn ollama_models(endpoint: Option<&str>) -> Result<Vec<String>> {
@@ -325,6 +303,14 @@ pub fn test_provider(provider: &ProviderConfig) -> Result<(bool, String)> {
 fn parse_key_status(bytes: &[u8]) -> Result<KeyState> {
     let res = serde_json::from_slice::<KeyStatusResult>(bytes)
         .context("Invalid key status response from toggle")?;
+    if res.ok == Some(false) {
+        bail!(
+            "{}",
+            res.message
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| "Key status unavailable".into())
+        );
+    }
     Ok(match res.status.as_deref() {
         Some("configured") => KeyState::Configured,
         Some("absent") => KeyState::Absent,
@@ -353,15 +339,13 @@ pub fn key_status(key_name: &str) -> Result<KeyState> {
 }
 
 pub fn key_store(key_name: &str, secret: &str) -> Result<(bool, String)> {
-    let mut input = serde_json::to_vec(&KeyStoreReq { key_name, secret })?;
-    let result = run_overlay(
+    let input = zeroize::Zeroizing::new(serde_json::to_vec(&KeyStoreReq { key_name, secret })?);
+    let bytes = run_overlay(
         &["--key-store"],
         Some(&input),
         MAX_STATUS_BYTES,
         KEYRING_TIMEOUT,
-    );
-    zero_bytes(&mut input);
-    let bytes = result?;
+    )?;
     let res = serde_json::from_slice::<ActionResult>(&bytes)
         .context("Invalid key store response from toggle")?;
     Ok((res.ok, res.message))
@@ -394,17 +378,36 @@ pub struct Request {
     pub wallpaper: usize,
 }
 
+fn decode_preview(bytes: &[u8]) -> Result<RgbaImage> {
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader.decode()?.into_rgba8())
+}
+
 impl Request {
-    pub fn render(&self) -> Result<Arc<RenderImage>> {
+    pub fn render(&self, owner: std::sync::Weak<()>) -> Result<Arc<RenderImage>> {
         let input = serde_json::to_vec(&(&self.appearance, self.expanded))?;
-        let bytes = run_overlay(
-            &["--settings-preview"],
+        let mut cmd = overlay()?;
+        cmd.arg("--settings-preview");
+        let (status, bytes) = crate::subproc::run_bounded(
+            cmd,
             Some(&input),
-            MAX_PREVIEW_BYTES,
+            Some(MAX_PREVIEW_BYTES),
             PREVIEW_TIMEOUT,
+            "Preview timed out",
+            false,
+            Some(owner),
         )?;
-        let layer =
-            image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.into_rgba8();
+        ensure!(
+            status.is_some_and(|s| s.success()),
+            "Preview command failed"
+        );
+        let layer = decode_preview(&bytes)?;
         let bg = preview_bg(self.wallpaper);
         let blur = self.appearance.as_ref().map_or(0, |a| a.blur);
         Ok(texture(composite(bg, &layer, blur)))
@@ -437,8 +440,42 @@ mod tests {
     use crate::wallpaper::wallpaper;
 
     #[test]
+    fn preview_dimensions_are_bounded() {
+        for (w, h, valid) in [(608, 402, true), (2049, 1, false), (1, 2049, false)] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            RgbaImage::new(w, h)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            assert_eq!(decode_preview(bytes.get_ref()).is_ok(), valid);
+        }
+        assert!(decode_preview(b"invalid").is_err());
+    }
+
+    #[test]
+    fn resolves_overlay_sibling_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("droppy-settings");
+        let toggle = dir.path().join("toggle");
+        let droppy = dir.path().join("droppy");
+
+        assert_eq!(resolve_overlay_path(&current), toggle);
+
+        std::fs::write(&droppy, b"").unwrap();
+        assert_eq!(resolve_overlay_path(&current), droppy);
+
+        std::fs::write(&toggle, b"").unwrap();
+        assert_eq!(resolve_overlay_path(&current), toggle);
+
+        std::fs::remove_file(&droppy).unwrap();
+        assert_eq!(resolve_overlay_path(&current), toggle);
+    }
+
+    #[test]
     fn parses_ollama_models_envelope() {
-        let ok = parse_ollama_models(br#"{"ok":true,"models":["qwen3:4b-instruct"]}"#).unwrap();
+        let ok = parse_ollama_models(
+            br#"{"ok":true,"models":["qwen3:4b-instruct","qwen3:4b-instruct"]}"#,
+        )
+        .unwrap();
         assert_eq!(ok, vec!["qwen3:4b-instruct"]);
         let err = parse_ollama_models(br#"{"ok":false,"models":[],"message":"offline"}"#)
             .unwrap_err()
@@ -525,6 +562,11 @@ mod tests {
             KeyState::Absent
         );
         assert!(parse_key_status(b"invalid").is_err());
+        let err = parse_key_status(
+            br#"{"ok":false,"configured":false,"status":"unavailable","message":"Invalid key name"}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Invalid key name"));
     }
 
     #[test]

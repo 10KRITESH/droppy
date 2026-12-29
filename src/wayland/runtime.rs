@@ -3,9 +3,12 @@ use super::*;
 use crate::worker::Worker;
 use std::process::{Command, Stdio};
 
+const COPIED_HOLD: Duration = Duration::from_millis(1500);
+
 impl State {
     fn caret_blink_deadline(&self, now: Instant) -> Option<Instant> {
-        (!self.app.ui.closing()
+        (self.app.ui.style.speed > 0.
+            && !self.app.ui.closing()
             && !self.app.ui.picker.open
             && !self.app.ui.quick_picker_open
             && self.app.ui.draft.range().is_empty())
@@ -60,13 +63,18 @@ impl State {
     }
 
     pub(super) fn can_repeat(&self, key: u32) -> bool {
-        if matches!(key, 1 | 28 | 96) || (key == 57 && self.app.ui.approval_focus != Hit::None) {
-            return false;
-        }
+        use xkb::keysyms as k;
         let Some(raw_code) = key.checked_add(8) else {
             return false;
         };
         self.keyboard.as_ref().is_some_and(|s| {
+            let sym = s.key_get_one_sym(xkb::Keycode::new(raw_code)).raw();
+            if matches!(sym, k::KEY_Escape | k::KEY_Return | k::KEY_KP_Enter)
+                || (sym == k::KEY_space
+                    && (self.app.ui.approval_focus != Hit::None || self.app.ui.picker.open))
+            {
+                return false;
+            }
             !s.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE)
                 && !s.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE)
                 && !s.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE)
@@ -94,7 +102,7 @@ impl State {
         self.finish_copy(action, now);
         self.app.opener.reap();
         if let Some(copied_at) = self.app.copied_at
-            && now.saturating_duration_since(copied_at) >= Duration::from_millis(1500)
+            && now.saturating_duration_since(copied_at) >= COPIED_HOLD
         {
             self.app.copied_at = None;
             self.app.ui.copied_block = None;
@@ -107,24 +115,34 @@ impl State {
         {
             self.caret_timer = now;
             self.app.ui.caret_on = !self.app.ui.caret_on;
-            self.app.dirty = true;
+            self.blink_pending = true;
         }
         self.check_helpers();
         let waiting = self.app.ui.chat.waiting;
         let approval = self.app.ui.chat.approval.as_ref().map(|a| a.id);
         self.app.check_job();
-        // Only notify on transitions. Never pass model, message or tool data to the desktop.
-        if self.notification.is_none()
-            && let Some(text) = self.background_notice(view_present, waiting, approval)
+        if view_present
+            && !self.frame
+            && (self.app.stream_dirty || self.layout.measure_due_at().is_some())
+            && self
+                .layout
+                .stream_deadline(&self.app.ui)
+                .is_none_or(|due| now >= due)
         {
-            self.notification = Worker::spawn("droppy-notify", move || {
-                let mut cmd = Command::new("notify-send");
-                cmd.args(["--app-name=droppy", "droppy", text]);
-                if crate::agy::run_stdout_bounded(cmd, 1024, Duration::from_secs(3)).is_err() {
-                    crate::log::line("notifications: notify-send failed");
-                }
-            })
-            .ok();
+            self.app.dirty = true;
+        }
+        // Only notify on transitions. Never pass model, message or tool data to the desktop.
+        if let Some(text) = self.background_notice(view_present, waiting, approval) {
+            if self.notification.is_none() {
+                self.spawn_notification(text);
+            } else {
+                // Keep a finish transition from being lost behind a permission notice.
+                self.pending_notice = Some(text);
+            }
+        } else if self.notification.is_none()
+            && let Some(text) = self.pending_notice.take()
+        {
+            self.spawn_notification(text);
         }
         self.app.check_models();
         // Warm once per conversation. An idle failure is retried only on submission.
@@ -136,10 +154,7 @@ impl State {
             && !self.app.ui.picker.open
             && !self.app.ui.quick_picker_open
         {
-            self.app.warmed = true;
-            if self.app.ensure_session().is_err() {
-                crate::log::line("agy: session warmup failed");
-            }
+            self.app.prewarm();
         }
         if let Some((key, when)) = self.repeat
             && now >= when
@@ -150,6 +165,20 @@ impl State {
             } else {
                 self.repeat = None;
             }
+        }
+    }
+
+    fn spawn_notification(&mut self, text: &'static str) {
+        match Worker::spawn("droppy-notify", move || {
+            let mut cmd = Command::new("notify-send");
+            crate::desktop_filter_env(&mut cmd);
+            cmd.args(["--app-name=droppy", "droppy", text]);
+            if crate::agy::run_stdout_bounded(cmd, 1024, Duration::from_secs(3)).is_err() {
+                crate::log::line("notifications: notify-send failed");
+            }
+        }) {
+            Ok(worker) => self.notification = Some(worker),
+            Err(_) => crate::log::line("notifications: worker failed to spawn"),
         }
     }
 
@@ -198,12 +227,13 @@ impl State {
             surface,
             buffers,
             pixels,
+            changes,
             ..
         }) = view
         else {
             return;
         };
-        if !self.configured || !self.app.dirty || self.frame {
+        if !self.configured || (!self.app.dirty && !self.blink_pending) || self.frame {
             return;
         }
         let Some(i) = buffers
@@ -212,8 +242,13 @@ impl State {
         else {
             return;
         };
-        self.app.flush_stream();
-        let mut b = self.layout.draw(canvas, face, &self.app.ui, now);
+        self.blink_pending = false;
+        let mut b = if !self.app.dirty && self.layout.blink(canvas, self.app.ui.caret_visible()) {
+            self.bounds
+        } else {
+            self.app.flush_stream();
+            self.layout.draw(canvas, face, &self.app.ui, now)
+        };
         if self.app.ui.auto_scroll
             && !self.app.ui.chat.manual_scroll
             && (self.app.ui.chat.waiting || self.app.ui.chat.follow_tail)
@@ -223,25 +258,26 @@ impl State {
         if !self.app.ui.provider_kind.supports_approvals() {
             b.badge_visible = false;
         }
-        let copy_rect = self.layout.last_damage.union(self.buffer_damage[i]);
-        self.buffer_damage[i] = self.layout.last_damage;
-        crate::render::bgra_rect(
-            canvas.data(),
-            &mut pixels[i * BYTES..(i + 1) * BYTES],
-            copy_rect,
-        );
-        if b.w != self.bounds.w || b.h != self.bounds.h {
+        let offset = super::view::panel_offset(configured_anchor(&self.app.config), b.h);
+        let copy_rect = changes.update(pixels, i, canvas.data(), self.layout.last_damage, offset);
+        if b.w != self.bounds.w || b.h != self.bounds.h || self.panel_offset != offset {
+            if self.pointer.0 >= 0. {
+                self.pointer.1 += self.panel_offset as f32 - offset as f32;
+            }
+            self.panel_offset = offset;
             let region = comp.create_region(q, ());
-            region.add(b.x as i32, TOP as i32, b.w as i32, b.h as i32);
+            region.add(
+                b.x as i32,
+                TOP as i32 + offset as i32,
+                b.w as i32,
+                b.h as i32,
+            );
             surface.set_input_region(Some(&region));
             region.destroy();
         }
         self.bounds = b;
         self.app.dirty = false;
-        let hover_changed = !self.app.ui.closing()
-            && self.pointer.0 >= 0.
-            && self.pointer.1 >= 0.
-            && self.sync_hover();
+        let hover_changed = !self.app.ui.closing() && self.pointer.0 >= 0. && self.sync_hover();
         buffers[i]
             .1
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -257,11 +293,8 @@ impl State {
         self.frame = hover_changed
             || self.app.ui.moving(now)
             || self.layout.animating(now)
-            || self.layout.needs_measure(&self.app.ui)
-            || (self.app.ui.chat.waiting
-                && !self.app.ui.chat.answer.is_empty()
-                && self.app.stream_changed);
-        self.app.stream_changed = false;
+            || (self.layout.needs_measure(&self.app.ui)
+                && !self.layout.measure_blocked(&self.app.ui));
         if self.frame {
             self.frame_gen = self.frame_gen.wrapping_add(1);
             surface.frame(q, self.frame_gen);
@@ -324,9 +357,20 @@ impl State {
                     .has_active()
                     .then_some(Duration::from_millis(250))
             });
-        let copied_due = self.app.copied_at.map(|at| {
-            Duration::from_millis(1500).saturating_sub(now_poll.saturating_duration_since(at))
-        });
+        let copied_due = self
+            .app
+            .copied_at
+            .map(|at| COPIED_HOLD.saturating_sub(now_poll.saturating_duration_since(at)));
+        // A dirty frame may already be waiting for a buffer release. Do not
+        // turn an expired formatting deadline into a zero-timeout poll loop.
+        let stream_due = (view_present
+            && self.configured
+            && !self.frame
+            && !self.app.dirty
+            && (self.app.stream_dirty || self.layout.measure_due_at().is_some()))
+        .then(|| self.layout.stream_deadline(&self.app.ui))
+        .flatten()
+        .map(|due| due.saturating_duration_since(now_poll));
         let timeout = [
             self.app
                 .ui
@@ -334,6 +378,7 @@ impl State {
                 .map(|(_, until)| until.saturating_duration_since(now_poll)),
             timeout,
             copied_due,
+            stream_due,
             background_due,
             self.app
                 .job
@@ -350,20 +395,15 @@ impl State {
         .and_then(|duration| Timespec::try_from(duration).ok())
     }
 
-    pub(super) fn apply_live_settings(&mut self, mut cfg: crate::config::Config) {
-        // Startup approval policy and auto-capture mode do not change a running session.
-        self.app.ui.style = configured_style(&cfg);
-        cfg.auto_approve_default = self.app.config.auto_approve_default;
-        cfg.screen_capture = self.app.config.screen_capture;
-        self.app.reload_config_with_reason(Some(cfg), None);
+    pub(super) fn sync_quick_prompts(&mut self) {
         if self.app.ui.quick_prompts != self.app.config.quick_prompts {
             // A saved prompt can change its capture policy between press and release.
             self.bounds.quick_rows.fill(None);
             if matches!(self.app.ui.pressed, Hit::QuickPrompt(_)) {
                 self.app.ui.pressed = Hit::None;
             }
+            self.app.ui.quick_prompts = self.app.config.quick_prompts.clone();
         }
-        self.app.ui.quick_prompts = self.app.config.quick_prompts.clone();
         if self.app.ui.quick_prompts.is_empty() {
             self.app.ui.quick_picker_open = false;
             self.app.ui.quick_picker_idx = 0;
@@ -374,6 +414,12 @@ impl State {
                 .quick_picker_idx
                 .min(self.app.ui.quick_prompts.len() - 1);
         }
+    }
+
+    pub(super) fn apply_live_settings(&mut self, cfg: crate::config::Config) {
+        self.app.ui.style = configured_style(&cfg);
+        self.app.reload_live_config(Some(cfg), None);
+        self.sync_quick_prompts();
         self.app.dirty = true;
     }
 
@@ -385,7 +431,10 @@ impl State {
     ) -> ipc::Reply {
         match incoming {
             ipc::Command::Reload => {
-                let (Some(cfg), _) = crate::config::Config::load_with_reason() else {
+                let (cfg, reason) = crate::config::Config::load_with_reason();
+                let Some(cfg) = cfg else {
+                    self.app.reload_live_config(None, reason);
+                    self.sync_quick_prompts();
                     return ipc::Reply::Busy;
                 };
                 self.apply_live_settings(cfg);
@@ -437,30 +486,14 @@ impl State {
                     let reopening_from_hidden = !view_present || self.app.ui.closing();
                     let (cfg, reason) = crate::config::Config::load_with_reason();
                     let config_ok = cfg.is_some();
-                    self.app.reload_config_with_reason(cfg, reason);
-                    if self.app.ui.quick_prompts != self.app.config.quick_prompts {
-                        self.bounds.quick_rows.fill(None);
-                        if matches!(self.app.ui.pressed, Hit::QuickPrompt(_)) {
-                            self.app.ui.pressed = Hit::None;
-                        }
-                    }
-                    self.app.ui.quick_prompts = self.app.config.quick_prompts.clone();
-                    if self.app.ui.quick_prompts.is_empty() {
-                        self.app.ui.quick_picker_open = false;
-                        self.app.ui.quick_picker_idx = 0;
-                    } else {
-                        self.app.ui.quick_picker_idx = self
-                            .app
-                            .ui
-                            .quick_picker_idx
-                            .min(self.app.ui.quick_prompts.len() - 1);
-                    }
-                    self.app.ui.style = configured_style(&self.app.config);
+                    self.app.reload_live_config(cfg, reason);
+                    self.sync_quick_prompts();
+                    let style = configured_style(&self.app.config);
                     if reopening_from_hidden
                         && self.app.config.new_chat_on_open
                         && !self.app.ui.chat.waiting
                     {
-                        self.app.reset_chat(configured_style(&self.app.config));
+                        self.app.reset_chat(style);
                         self.layout = Layout::default();
                         self.pressed_send = None;
                         self.pressed_link = None;
@@ -468,6 +501,8 @@ impl State {
                         if let Some(reason) = reason {
                             self.app.ui.notify(reason);
                         }
+                    } else {
+                        self.app.ui.style = style;
                     }
                     if self.app.config.start_expanded {
                         self.app.ui.set_expanded(Instant::now(), true);

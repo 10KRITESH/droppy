@@ -55,6 +55,7 @@ struct State {
     app: crate::app::App,
     settings: Option<crate::worker::Worker<bool>>,
     notification: Option<crate::worker::Worker<()>>,
+    pending_notice: Option<&'static str>,
     grab_cleared: bool,
     focus_gen: u64,
     frame_gen: u64,
@@ -62,11 +63,14 @@ struct State {
     layout: Layout,
     bounds: Bounds,
     pointer: (f32, f32),
+    panel_offset: u32,
     pressed_send: Option<(bool, u64, String)>,
     pressed_link: Option<(std::sync::Arc<str>, u64)>,
     pressed_approval: Option<(u64, Hit)>,
     scroll_accum: f64,
+    saw_value120: bool,
     caret_timer: Instant,
+    blink_pending: bool,
     capture_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pending_capture: Option<crate::capture::CaptureRequest>,
     confirm_quit_until: Option<Instant>,
@@ -76,7 +80,6 @@ struct State {
     repeat: Option<(u32, Instant)>,
     repeat_delay: Duration,
     period: Option<Duration>,
-    buffer_damage: [crate::render::Damage; 2],
     configured: bool,
     frame: bool,
     view_closed: bool,
@@ -89,11 +92,13 @@ fn capture_request(
     config_ok: bool,
 ) -> Option<crate::capture::CaptureRequest> {
     use crate::capture::CaptureRequest;
+    if !config_ok || !config.provider.active.supports_images() {
+        return None;
+    }
     match command {
-        ipc::Command::ToggleWithScreen if config_ok => Some(CaptureRequest::Full),
-        ipc::Command::ToggleWithScreen => None,
+        ipc::Command::ToggleWithScreen => Some(CaptureRequest::Full),
         ipc::Command::ToggleRegion => Some(CaptureRequest::Region),
-        ipc::Command::Toggle if config_ok => CaptureRequest::from_mode(config.screen_capture),
+        ipc::Command::Toggle => CaptureRequest::from_mode(config.screen_capture),
         _ => None,
     }
 }
@@ -218,15 +223,87 @@ impl CompositorSession {
     }
 }
 
-fn is_wayland_io_error(err: &wayland_client::backend::WaylandError) -> bool {
-    matches!(err, wayland_client::backend::WaylandError::Io(_))
+fn transient_wayland_error(err: &wayland_client::backend::WaylandError) -> bool {
+    matches!(err, wayland_client::backend::WaylandError::Io(e)
+        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted))
 }
 
-fn is_wayland_dispatch_io_error(err: &wayland_client::DispatchError) -> bool {
-    matches!(
-        err,
-        wayland_client::DispatchError::Backend(wayland_client::backend::WaylandError::Io(_))
-    )
+// A full socket needs a writable wake-up, even when the overlay is idle.
+fn flush_wayland(
+    queue: &wayland_client::EventQueue<State>,
+) -> Result<bool, wayland_client::backend::WaylandError> {
+    loop {
+        match queue.flush() {
+            Ok(()) => return Ok(false),
+            Err(wayland_client::backend::WaylandError::Io(e))
+                if e.kind() == ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(err) if transient_wayland_error(&err) => return Ok(true),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+// Keep the provider and IPC responsive while no compositor is connected.
+// Worker completion and provider output wake the loop before the next retry.
+fn wait_for_reconnect(
+    st: &mut State,
+    ipc_server: &mut ipc::Server,
+    capturing: bool,
+    delay: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + delay;
+    loop {
+        st.tick_background(false, Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || st.done {
+            return Ok(());
+        }
+        let mut fds: [PollFd<'_>; 6] =
+            std::array::from_fn(|_| PollFd::new(&ipc_server.listener, PollFlags::IN));
+        let mut count = 1;
+        for ready in [
+            st.app.warming.as_ref().map(|w| &w.ready),
+            st.app.stopping.as_ref().map(|w| &w.ready),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            fds[count] = PollFd::new(ready, PollFlags::IN);
+            count += 1;
+        }
+        let mut wait = remaining;
+        if let Some(job) = &st.app.job {
+            for (fd, flags) in job.poll_fds().into_iter().flatten() {
+                fds[count] = PollFd::from_borrowed_fd(fd, flags);
+                count += 1;
+            }
+            if let Some(timeout) = job.timeout() {
+                wait = wait.min(timeout);
+            }
+        }
+        if ipc_server.pending() {
+            wait = wait.min(Duration::from_millis(10));
+        }
+        if st.app.discovery.is_some() {
+            wait = wait.min(Duration::from_millis(50));
+        }
+        let timeout = Timespec::try_from(wait)?;
+        match poll(&mut fds[..count], Some(&timeout)) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(err.into()),
+            Ok(_) => {
+                if !fds[0].revents().is_empty() || ipc_server.pending() {
+                    ipc_server.poll_commands(|incoming| st.handle_ipc(incoming, false, capturing));
+                    if st.done {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn reconnect(
@@ -235,8 +312,6 @@ fn reconnect(
     capture: &mut Option<crate::worker::Worker<crate::capture::CaptureOutcome>>,
     ipc_server: &mut ipc::Server,
 ) -> Result<()> {
-    let should_recreate_view =
-        session.as_ref().is_some_and(|s| s.view.is_some()) && !st.app.ui.closing();
     if let Some(mut old) = session.take() {
         st.reset_view_interaction(&mut old.focus);
         drop(old);
@@ -254,43 +329,24 @@ fn reconnect(
 
     let mut last_err = None;
     for (attempt, delay) in RECONNECT_BACKOFF.iter().enumerate() {
-        let deadline = Instant::now() + *delay;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let mut fds = [PollFd::new(&ipc_server.listener, PollFlags::IN)];
-            let timeout = Timespec::try_from(remaining).ok();
-            match poll(&mut fds, timeout.as_ref()) {
-                Err(rustix::io::Errno::INTR) => continue,
-                Ok(0) => break,
-                Ok(_) => {
-                    let capturing = capture.is_some();
-                    ipc_server.poll_commands(|incoming| st.handle_ipc(incoming, false, capturing));
-                    if st.done {
-                        return Ok(());
-                    }
-                }
-                Err(_) => {
-                    std::thread::sleep(remaining);
-                    break;
-                }
-            }
-        }
+        wait_for_reconnect(st, ipc_server, capture.is_some(), *delay)?;
         if st.done {
             return Ok(());
         }
         match CompositorSession::connect() {
             Ok((mut next, cursor_manager)) => {
                 st.devices.manager = cursor_manager;
-                if should_recreate_view && !st.done {
+                if !st.app.ui.closing()
+                    && capture.is_none()
+                    && st.pending_capture.is_none()
+                    && !st.done
+                {
                     let now = Instant::now();
                     if next.recreate_view(st, now, "after compositor reconnect") {
                         st.app.dirty = true;
                     }
                 }
-                if let Err(err) = next.queue.flush() {
+                if let Err(err) = flush_wayland(&next.queue) {
                     crate::log::line(&format!(
                         "wayland: reconnect attempt {} flush failed: {err}",
                         attempt + 1
@@ -371,7 +427,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         .is_none()
         .then(|| initial_session.create_view(initial_top_margin, initial_anchor))
         .transpose()?;
-    initial_session.queue.flush()?;
+    flush_wayland(&initial_session.queue)?;
     let data = font::load()?;
     let mut face = font::Font::new(&data)?;
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).context("Allocate canvas")?;
@@ -386,10 +442,14 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
         while let Some(s) = session.as_mut() {
             let step: Result<LoopStep> = (|| {
                 if let Err(err) = s.queue.dispatch_pending(&mut st) {
-                    if is_wayland_dispatch_io_error(&err) {
-                        return Ok(LoopStep::Reconnect(err.into()));
+                    match &err {
+                        wayland_client::DispatchError::Backend(e) if transient_wayland_error(e) => {
+                        }
+                        wayland_client::DispatchError::Backend(
+                            wayland_client::backend::WaylandError::Io(_),
+                        ) => return Ok(LoopStep::Reconnect(err.into())),
+                        _ => return Err(err.into()),
                     }
-                    return Err(err.into());
                 }
                 let now = Instant::now();
                 if st.app.ui.notice.is_some_and(|(_, until)| now >= until) {
@@ -428,9 +488,16 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     })?);
                 }
                 if capture.as_ref().is_some_and(|worker| worker.is_finished()) {
-                    let outcome = capture.take().unwrap().join().unwrap_or_else(|_| {
-                        crate::capture::CaptureOutcome::Failed("Capture worker failed".into())
-                    });
+                    let outcome = capture.take().map_or_else(
+                        || crate::capture::CaptureOutcome::Failed("Capture worker failed".into()),
+                        |worker| {
+                            worker.join().unwrap_or_else(|_| {
+                                crate::capture::CaptureOutcome::Failed(
+                                    "Capture worker failed".into(),
+                                )
+                            })
+                        },
+                    );
                     let initial = std::mem::take(&mut starting);
                     let is_region = std::mem::take(&mut capture_is_region);
                     let outcome_ready = matches!(outcome, crate::capture::CaptureOutcome::Ready(_));
@@ -455,7 +522,6 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     if st.app.job.is_none() {
                         st.app.warmed = false;
                     }
-                    st.buffer_damage = [crate::render::Damage::FULL; 2];
                     st.configured = false;
                     st.frame = false;
                     st.view_closed = false;
@@ -514,17 +580,21 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     &mut s.focus,
                     now,
                 );
-                if let Err(err) = s.queue.flush() {
-                    if is_wayland_io_error(&err) {
+                let blocked = match flush_wayland(&s.queue) {
+                    Ok(blocked) => blocked,
+                    Err(err @ wayland_client::backend::WaylandError::Io(_)) => {
                         return Ok(LoopStep::Reconnect(err.into()));
                     }
-                    return Err(err.into());
-                }
+                    Err(err) => return Err(err.into()),
+                };
                 let Some(guard) = s.queue.prepare_read() else {
                     return Ok(LoopStep::Continue);
                 };
                 let mut fds: [PollFd<'_>; 16] =
                     std::array::from_fn(|_| PollFd::new(&s.conn, PollFlags::IN));
+                if blocked {
+                    fds[0] = PollFd::new(&s.conn, PollFlags::IN | PollFlags::OUT);
+                }
                 fds[1] = PollFd::new(&ipc_server.listener, PollFlags::IN);
                 let mut nfds = 2usize;
                 for ready in [
@@ -532,6 +602,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     st.notification.as_ref().map(|w| &w.ready),
                     st.app.saving.as_ref().map(|w| &w.ready),
                     st.app.stopping.as_ref().map(|w| &w.ready),
+                    st.app.warming.as_ref().map(|w| &w.ready),
                     capture.as_ref().map(|w| &w.ready),
                     st.app.copy.as_ref().and_then(CopyJob::ready),
                     st.app.paste.as_ref().and_then(PasteJob::ready),
@@ -575,7 +646,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                         r?;
                     }
                 }
-                let wayland_ready = !fds[0].revents().is_empty();
+                let wayland_ready = !(fds[0].revents() - PollFlags::OUT).is_empty();
                 if !fds[1].revents().is_empty() || ipc_server.pending() {
                     let view_present = s.view.is_some();
                     let capturing = capture.is_some();
@@ -606,9 +677,8 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 if wayland_ready {
                     match guard.read() {
                         Ok(_) => {}
-                        Err(wayland_client::backend::WaylandError::Io(ref e))
-                            if e.kind() == ErrorKind::WouldBlock => {}
-                        Err(e) if is_wayland_io_error(&e) => {
+                        Err(e) if transient_wayland_error(&e) => {}
+                        Err(e @ wayland_client::backend::WaylandError::Io(_)) => {
                             return Ok(LoopStep::Reconnect(e.into()));
                         }
                         Err(e) => return Err(e.into()),
@@ -658,7 +728,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     }
     let flush_result = if let Some(mut session) = session.take() {
         drop(session.view.take());
-        session.queue.flush()
+        flush_wayland(&session.queue).map(|_| ())
     } else {
         Ok(())
     };
@@ -668,16 +738,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
 }
 
 impl State {
-    fn reset_view_interaction(&mut self, focus: &mut Option<grab::HyprlandFocusGrabV1>) {
-        if let Some(g) = focus.take() {
-            g.destroy();
-        }
-        self.buffer_damage = [crate::render::Damage::FULL; 2];
-        self.configured = false;
-        self.frame = false;
-        self.frame_gen = self.frame_gen.wrapping_add(1);
-        self.focus_gen = self.focus_gen.wrapping_add(1);
-        self.repeat = None;
+    pub(super) fn reset_pointer_interaction(&mut self) {
         self.scroll_accum = 0.;
         self.devices.serial = None;
         self.pointer = (-1., -1.);
@@ -687,6 +748,19 @@ impl State {
         self.app.ui.pressed = Hit::None;
         self.app.ui.hover = Hit::None;
         self.app.ui.hovered_url = None;
+    }
+
+    fn reset_view_interaction(&mut self, focus: &mut Option<grab::HyprlandFocusGrabV1>) {
+        if let Some(g) = focus.take() {
+            g.destroy();
+        }
+        self.configured = false;
+        self.frame = false;
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        self.focus_gen = self.focus_gen.wrapping_add(1);
+        self.repeat = None;
+        self.reset_pointer_interaction();
+        self.panel_offset = 0;
         self.bounds = Bounds::new(0., 0.);
     }
 
@@ -698,14 +772,14 @@ impl State {
                 self.app.ui.draft.insert("");
                 self.app.dirty = true;
             }
-            Some(CopyOutcome::Done(Action::Block(idx, code)))
-                if self
+            Some(CopyOutcome::Done(Action::Block(idx, code))) => {
+                // The copied block may have moved or scrolled out of view.
+                let live = self
                     .layout
                     .copy_targets
                     .get(idx)
-                    .is_some_and(|t| t.text == code) =>
-            {
-                let live = self.layout.copy_targets[idx].text.clone();
+                    .filter(|t| t.text == code)
+                    .map_or(code, |t| t.text.clone());
                 self.app.ui.copied_block = Some(live);
                 self.app.copied_at = Some(now);
                 self.app.dirty = true;
@@ -747,6 +821,7 @@ impl State {
             app: crate::app::App::new(ui),
             settings: None,
             notification: None,
+            pending_notice: None,
             grab_cleared: false,
             focus_gen: 0,
             frame_gen: 0,
@@ -754,11 +829,14 @@ impl State {
             layout: Layout::default(),
             bounds: Bounds::new(0., 0.),
             pointer: (-1., -1.),
+            panel_offset: 0,
             pressed_send: None,
             pressed_link: None,
             pressed_approval: None,
             scroll_accum: 0.,
+            saw_value120: false,
             caret_timer: Instant::now(),
+            blink_pending: false,
             capture_cancel: Default::default(),
             pending_capture: None,
             confirm_quit_until: None,
@@ -768,7 +846,6 @@ impl State {
             repeat: None,
             repeat_delay: Duration::from_millis(400),
             period: None,
-            buffer_damage: [crate::render::Damage::FULL; 2],
             configured: false,
             frame: false,
             view_closed: false,

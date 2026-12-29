@@ -17,14 +17,12 @@ pub(crate) fn unsupported_image_notice(
         (crate::config::ProviderKind::Claude, true) => {
             "Claude lacks image support; remove it first"
         }
-        (crate::config::ProviderKind::Pi, true) => "Pi lacks image support; remove it first",
         (_, true) => "Provider lacks image support; remove it first",
         (crate::config::ProviderKind::OpenCode, false) => {
             "OpenCode does not support image attachments"
         }
         (crate::config::ProviderKind::Codex, false) => "Codex does not support image attachments",
         (crate::config::ProviderKind::Claude, false) => "Claude does not support image attachments",
-        (crate::config::ProviderKind::Pi, false) => "Pi does not support image attachments",
         (_, false) => "Provider does not support image attachments",
     }
 }
@@ -33,10 +31,12 @@ pub struct App {
     pub config: crate::config::Config,
     pub discovery: Option<crate::models::Discovery>,
     pub warmed: bool,
+    pub warming: Option<crate::worker::Worker<Result<crate::backend::Session>>>,
     pub context: crate::context::Context,
     pub stream: String,
-    pub stream_changed: bool,
     pub stream_dirty: bool,
+    stream_sanitized: usize,
+    stream_answer_chars: usize,
     pub job: Option<crate::backend::Session>,
     pub stopping: Option<crate::worker::Worker<()>>,
     pending_provider: Option<crate::config::ProviderConfig>,
@@ -64,10 +64,12 @@ impl App {
             had_always_allow: false,
             discovery: None,
             warmed: false,
+            warming: None,
             context: Default::default(),
             stream: String::new(),
-            stream_changed: false,
             stream_dirty: false,
+            stream_sanitized: 0,
+            stream_answer_chars: 0,
             conversation: None,
             ui,
             copied_at: None,
@@ -83,32 +85,71 @@ impl App {
             return;
         }
         self.stream_dirty = false;
-        let visible = &self.stream;
-        sanitize_into(&mut self.ui.chat.answer, visible, MAX_ANSWER_CHARS);
-        self.ui.revision += 1;
+        let reset = self.stream_sanitized > self.stream.len()
+            || !self.stream.is_char_boundary(self.stream_sanitized)
+            || self.stream_sanitized == 0
+            || (self.ui.chat.answer.is_empty() && self.stream_answer_chars > 0);
+        if reset {
+            self.stream_sanitized = 0;
+            self.stream_answer_chars = 0;
+            self.ui.chat.answer.clear();
+        }
+        let start = self.stream_sanitized;
+        let remaining = MAX_ANSWER_CHARS.saturating_sub(self.stream_answer_chars);
+        let mut added = 0usize;
+        if remaining > 0 {
+            let tail = &self.stream[start..];
+            self.ui.chat.answer.extend(
+                tail.chars()
+                    .filter(|c| !crate::config::is_unsafe_prose_char(*c))
+                    .take(remaining)
+                    .inspect(|_| added += 1),
+            );
+            self.stream_answer_chars += added;
+        }
+        self.stream_sanitized = self.stream.len();
+        if reset || added > 0 {
+            self.ui.revision += 1;
+        }
     }
 
     pub fn stop_job_async(&mut self) {
         self.deferred = None;
-        if let Some(job) = self.job.take() {
+        if self.job.is_some() || self.warming.is_some() {
+            let job = self.job.take();
+            let warming = self.warming.take();
             let prev = self.stopping.take();
-            let handoff = std::sync::Arc::new(std::sync::Mutex::new(Some((prev, job))));
+            let handoff = std::sync::Arc::new(std::sync::Mutex::new(Some((prev, job, warming))));
             let moved = handoff.clone();
             match crate::worker::Worker::spawn("droppy-stop", move || {
-                let Some((prev, job)) = moved.lock().ok().and_then(|mut g| g.take()) else {
+                let Some((prev, job, warming)) = moved.lock().ok().and_then(|mut g| g.take())
+                else {
                     return;
                 };
                 if let Some(prev) = prev {
                     let _ = prev.join();
                 }
-                job.shutdown();
+                if let Some(job) = job {
+                    job.shutdown();
+                }
+                if let Some(worker) = warming
+                    && let Ok(Ok(job)) = worker.join()
+                {
+                    job.shutdown();
+                }
             }) {
                 Ok(worker) => self.stopping = Some(worker),
                 Err(_) => {
                     crate::log::line("agy: stop worker failed to spawn");
-                    if let Some((prev, job)) = handoff.lock().ok().and_then(|mut g| g.take()) {
+                    if let Some((prev, job, warming)) =
+                        handoff.lock().ok().and_then(|mut g| g.take())
+                    {
                         self.stopping = prev;
-                        job.kill_async();
+                        if let Some(job) = job {
+                            job.kill_async();
+                        }
+                        // Dropping the handle discards the result on the worker.
+                        drop(warming);
                     }
                 }
             }
@@ -120,6 +161,20 @@ impl App {
         self.reload_config_with_reason(config, None);
     }
 
+    pub fn reload_live_config(
+        &mut self,
+        config: Option<crate::config::Config>,
+        reason: Option<&'static str>,
+    ) {
+        let config = config.map(|mut next| {
+            // Startup approval policy and auto-capture mode do not change a running session.
+            next.auto_approve_default = self.config.auto_approve_default;
+            next.screen_capture = self.config.screen_capture;
+            next
+        });
+        self.reload_config_with_reason(config, reason);
+    }
+
     pub fn reload_config_with_reason(
         &mut self,
         config: Option<crate::config::Config>,
@@ -127,16 +182,17 @@ impl App {
     ) {
         if config.is_none() {
             let had_deferred = self.deferred.is_some();
-            if self.ui.auto_approve || !self.ui.sandbox || had_deferred {
+            let had_always_allow = self.has_always_allow();
+            if self.ui.auto_approve || !self.ui.sandbox || had_deferred || had_always_allow {
                 self.set_approval(false);
                 self.set_sandbox(true);
                 if self.ui.chat.waiting || had_deferred {
-                    self.abandon_session();
-                    self.stream.clear();
-                    self.ui.answered(
+                    self.finish_abandoned(
                         "Stopped because the configuration is invalid.".into(),
                         false,
                     );
+                } else if had_always_allow {
+                    self.abandon_session();
                 }
             }
             if let Some(reason) = reason {
@@ -173,6 +229,8 @@ impl App {
     pub fn reset_provider_session(&mut self) {
         self.abandon_session();
         self.stream.clear();
+        self.stream_sanitized = 0;
+        self.stream_answer_chars = 0;
         self.ui.picker.open = false;
         self.dirty = true;
     }
@@ -209,12 +267,14 @@ impl App {
     }
 
     pub fn revoke_grants(&mut self) {
-        self.had_always_allow = false;
+        let had_grants = self.active_grant_count() > 0;
         if let Some(job) = self.job.as_mut() {
             job.revoke_always_allow();
         }
-        self.ui.notify("Session grants revoked");
-        self.dirty = true;
+        if had_grants {
+            self.ui.notify("Session grants revoked");
+            self.dirty = true;
+        }
     }
 
     pub fn apply_permission_timeout(&mut self) {
@@ -231,11 +291,12 @@ impl App {
             self.had_auto_approve = false;
             return;
         }
-        if self.ui.auto_approve != enabled {
+        if self.ui.auto_approve != enabled || (enabled && !self.ui.sandbox) {
             self.stop_job_async();
             self.warmed = false;
             self.ui.auto_approve = enabled;
             if enabled {
+                self.ui.sandbox = true;
                 self.had_auto_approve = true;
             }
             self.ui.pressed = Hit::None;
@@ -250,10 +311,14 @@ impl App {
             self.ui.sandbox = true;
             return;
         }
+        if !enabled && self.ui.auto_approve {
+            self.ui.notify("Turn off auto-approval first");
+            self.dirty = true;
+            return;
+        }
         if self.ui.sandbox != enabled {
             self.stop_job_async();
             self.warmed = false;
-            self.had_always_allow = false;
             self.ui.sandbox = enabled;
             self.ui.pressed = Hit::None;
             self.ui.notify(if enabled {
@@ -265,7 +330,32 @@ impl App {
         }
     }
 
-    pub fn ensure_session(&mut self) -> Result<()> {
+    pub fn prewarm(&mut self) {
+        self.warmed = true;
+        if self.job.is_some() || self.warming.is_some() || self.stopping.is_some() {
+            return;
+        }
+        let provider = self.config.provider.clone();
+        let model = self.ui.picker.active.id.clone();
+        let conversation = self.conversation.clone();
+        let auto = self.ui.auto_approve;
+        let sandbox = self.ui.sandbox;
+        self.warming = crate::worker::Worker::spawn("droppy-warm", move || {
+            crate::backend::Session::start(
+                &provider,
+                &model,
+                conversation.as_deref(),
+                auto,
+                sandbox,
+            )
+        })
+        .ok();
+        if self.warming.is_none() {
+            crate::log::line("session warmup worker unavailable");
+        }
+    }
+
+    fn ensure_session(&mut self) -> Result<()> {
         self.activate_pending();
         if self.job.is_none() {
             let mut job = crate::backend::Session::start(
@@ -289,13 +379,17 @@ impl App {
                 .as_ref()
                 .is_some_and(crate::backend::Session::has_always_allow)
     }
-    // A killed local client cannot confirm remote cancellation. Never resume that ID.
-    fn abandon_session(&mut self) {
-        self.ui.auto_approve = false;
+    fn clear_approval(&mut self) {
         self.ui.chat.approval = None;
         self.ui.approval_expanded = false;
         self.ui.approval_page = 0;
         self.ui.approval_focus = crate::ui::Hit::None;
+    }
+
+    // A killed local client cannot confirm remote cancellation. Never resume that ID.
+    fn abandon_session(&mut self) {
+        self.ui.auto_approve = false;
+        self.clear_approval();
         self.had_auto_approve = false;
         self.had_always_allow = false;
         self.stop_job_async();
@@ -303,9 +397,24 @@ impl App {
         self.context = Default::default();
         self.ui.carried = false;
         self.stream_dirty = false;
-        self.stream_changed = false;
+        self.stream_sanitized = 0;
+        self.stream_answer_chars = 0;
         self.warmed = false;
         self.dirty = true;
+    }
+
+    fn finish_abandoned(&mut self, msg: String, error_if_no_tool: bool) {
+        let had_tool = self.ui.chat.had_tool;
+        self.abandon_session();
+        self.stream.clear();
+        self.stream_sanitized = 0;
+        self.stream_answer_chars = 0;
+        self.stream_dirty = false;
+        if had_tool {
+            self.ui.answered_uncertain(msg);
+        } else {
+            self.ui.answered(msg, error_if_no_tool);
+        }
     }
 
     pub fn reset_chat(&mut self, style: Style) {
@@ -317,7 +426,8 @@ impl App {
         self.conversation = None;
         self.context = Default::default();
         self.stream.clear();
-        self.stream_changed = false;
+        self.stream_sanitized = 0;
+        self.stream_answer_chars = 0;
         self.stream_dirty = false;
         self.stop_job_async();
         self.discovery = None;
@@ -329,6 +439,8 @@ impl App {
     pub fn cancel_turn(&mut self) {
         // Include the newest delta even if Wayland has not painted it yet.
         let partial = std::mem::take(&mut self.stream);
+        self.stream_sanitized = 0;
+        self.stream_answer_chars = 0;
         self.abandon_session();
         if partial.trim().is_empty() {
             if self.ui.chat.had_tool {
@@ -397,15 +509,17 @@ impl App {
             self.warmed = false;
             self.conversation = None;
             self.context = Default::default();
+            self.ui.carried = false;
         } else if shot.is_some() {
             self.set_approval(false);
         }
         self.stream.clear();
+        self.stream_sanitized = 0;
+        self.stream_answer_chars = 0;
         self.stream_dirty = false;
-        self.stream_changed = false;
         self.ui.submitted(now);
         self.dirty = true;
-        if self.stopping.is_some() {
+        if self.stopping.is_some() || self.warming.is_some() {
             self.deferred = Some(shot);
             return;
         }
@@ -430,8 +544,7 @@ impl App {
             }
         });
         if let Err(e) = result {
-            self.abandon_session();
-            self.ui.answered(format!("{e:#}"), true)
+            self.finish_abandoned(format!("{e:#}"), true);
         }
     }
     pub fn check_job(&mut self) {
@@ -440,11 +553,26 @@ impl App {
             .stopping
             .as_ref()
             .is_some_and(|worker| worker.is_finished())
+            && let Some(worker) = self.stopping.take()
         {
-            let _ = self.stopping.take().unwrap().join();
-            if let Some(shot) = self.deferred.take() {
-                self.send_turn(shot);
+            let _ = worker.join();
+        }
+        if self.warming.as_ref().is_some_and(|w| w.is_finished())
+            && let Some(worker) = self.warming.take()
+        {
+            match worker.join() {
+                Ok(Ok(job)) => {
+                    self.job = Some(job);
+                    self.apply_permission_timeout();
+                }
+                _ => crate::log::line("session warmup failed"),
             }
+        }
+        if self.stopping.is_none()
+            && self.warming.is_none()
+            && let Some(shot) = self.deferred.take()
+        {
+            self.send_turn(shot);
         }
         let Some(job) = self.job.as_mut() else { return };
         let events = job.read();
@@ -460,50 +588,31 @@ impl App {
         };
         match result {
             Ok(crate::agy::PermissionOutcome::Allowed) => {
-                self.ui.chat.approval = None;
-                self.ui.approval_expanded = false;
-                self.ui.approval_page = 0;
-                self.ui.approval_focus = crate::ui::Hit::None;
+                self.clear_approval();
                 crate::log::line("approval: allowed");
             }
             Ok(crate::agy::PermissionOutcome::AlwaysAllowed) => {
-                self.ui.chat.approval = None;
-                self.ui.approval_expanded = false;
-                self.ui.approval_page = 0;
-                self.ui.approval_focus = crate::ui::Hit::None;
+                self.clear_approval();
                 self.had_always_allow = true;
                 crate::log::line("approval: always allowed");
             }
             Ok(crate::agy::PermissionOutcome::AllowedOnceUnscoped) => {
-                self.ui.chat.approval = None;
-                self.ui.approval_expanded = false;
-                self.ui.approval_page = 0;
-                self.ui.approval_focus = crate::ui::Hit::None;
+                self.clear_approval();
                 self.ui.notify("Allowed once (cannot scope)");
                 crate::log::line("approval: allowed once (not scopeable)");
             }
             Ok(crate::agy::PermissionOutcome::Denied) => {
-                self.ui.chat.approval = None;
-                self.ui.approval_expanded = false;
-                self.ui.approval_page = 0;
-                self.ui.approval_focus = crate::ui::Hit::None;
+                self.clear_approval();
                 crate::log::line("approval: denied");
             }
             Ok(crate::agy::PermissionOutcome::Stale) => {
-                self.ui.chat.approval = None;
-                self.ui.approval_expanded = false;
-                self.ui.approval_page = 0;
-                self.ui.approval_focus = crate::ui::Hit::None;
+                self.clear_approval();
                 self.ui.notify("Approval request expired");
                 crate::log::line("approval: stale request");
             }
             Err(e) => {
                 crate::log::line("approval: could not send decision");
-                self.abandon_session();
-                self.stream.clear();
-                self.stream_dirty = false;
-                self.ui
-                    .answered(format!("Approval could not be sent: {e:#}"), true);
+                self.finish_abandoned(format!("Approval could not be sent: {e:#}"), true);
             }
         }
         self.dirty = true;
@@ -512,20 +621,20 @@ impl App {
         use crate::agy::Event;
         for ev in events {
             match ev {
-                Event::Conversation(id) => self.conversation = Some(id),
+                Event::Conversation(id) if self.ui.chat.waiting => self.conversation = Some(id),
                 Event::Delta(text) if self.ui.chat.waiting => {
-                    self.stream_changed = true;
                     let remaining = (1024 * 1024usize).saturating_sub(self.stream.len());
                     let end = text.floor_char_boundary(remaining.min(text.len()));
                     self.stream.push_str(&text[..end]);
                     if end < text.len() {
-                        self.abandon_session();
                         self.stream.push_str("\n\n[Incomplete response at 1 MiB. The next message starts a new session.]");
-                        self.ui.answered(std::mem::take(&mut self.stream), false);
+                        let msg = std::mem::take(&mut self.stream);
+                        self.stream_sanitized = 0;
+                        self.stream_answer_chars = 0;
+                        self.finish_abandoned(msg, false);
                         break;
                     }
                     self.stream_dirty = true;
-                    self.dirty = true;
                 }
                 Event::Tool if self.ui.chat.waiting => {
                     self.ui.tool = true;
@@ -543,6 +652,8 @@ impl App {
                 }
                 Event::Done if self.ui.chat.waiting => {
                     let mut text = std::mem::take(&mut self.stream);
+                    self.stream_sanitized = 0;
+                    self.stream_answer_chars = 0;
                     if text.trim().is_empty() {
                         text = "Completed without a text reply.".into()
                     }
@@ -565,6 +676,8 @@ impl App {
                 }
                 Event::Refused if self.ui.chat.waiting => {
                     let mut text = std::mem::take(&mut self.stream);
+                    self.stream_sanitized = 0;
+                    self.stream_answer_chars = 0;
                     if text.trim().is_empty() {
                         text = "The model refused this request.".into();
                     } else {
@@ -582,6 +695,8 @@ impl App {
                 Event::Failed(reason) | Event::End(reason) => {
                     crate::log::line("agy: session ended with an error");
                     let partial = std::mem::take(&mut self.stream);
+                    self.stream_sanitized = 0;
+                    self.stream_answer_chars = 0;
                     self.stream_dirty = false;
                     if self.ui.chat.waiting {
                         let had_tool = self.ui.chat.had_tool;
@@ -647,8 +762,9 @@ impl App {
             .saving
             .as_ref()
             .is_some_and(|worker| worker.is_finished())
+            && let Some(worker) = self.saving.take()
         {
-            if !self.saving.take().unwrap().join().unwrap_or(false) {
+            if !worker.join().unwrap_or(false) {
                 self.ui.notify("Model changed but not saved");
                 crate::log::line("models: could not persist selection");
             }
@@ -704,6 +820,106 @@ mod tests {
         app.ui.insert(now, "question");
         app.ui.submitted(now);
         app
+    }
+    #[test]
+    fn reset_discards_an_inflight_warmup_and_deferred_turn() {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::load(), now));
+        app.config.provider.active = crate::config::ProviderKind::Ollama;
+        app.prewarm();
+        assert!(app.warming.is_some());
+        app.ui.insert(now, "never dispatch after reset");
+        app.submit(now);
+        assert!(app.deferred.is_some() && app.job.is_none());
+        app.reset_chat(Style::load());
+        assert!(app.warming.is_none() && app.deferred.is_none());
+        app.stopping.take().unwrap().join().unwrap();
+        app.check_job();
+        assert!(app.job.is_none() && !app.ui.chat.waiting);
+    }
+
+    #[test]
+    fn incremental_flush_matches_sanitized_stream() {
+        let mut app = pending();
+        app.apply_events(vec![Event::Delta("a\u{0007}b".into())]);
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer, "ab");
+        app.apply_events(vec![Event::Delta("c\td\ne".into())]);
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer, "abc\td\ne");
+        app.apply_events(vec![Event::Delta("\u{0000}f".into())]);
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer, "abc\td\nef");
+    }
+    #[test]
+    fn flush_stream_caps_at_max_answer_chars_and_resets() {
+        let mut app = pending();
+        app.stream = "a".repeat(MAX_ANSWER_CHARS - 2);
+        app.stream.push_str("\u{0007}b");
+        app.stream_dirty = true;
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer.chars().count(), MAX_ANSWER_CHARS - 1);
+        assert_eq!(app.stream_answer_chars, MAX_ANSWER_CHARS - 1);
+
+        // Only 1 non-control char fits; control chars must not consume cap budget.
+        app.stream.push_str("\u{0000}cd");
+        app.stream_dirty = true;
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer.chars().count(), MAX_ANSWER_CHARS);
+        assert!(app.ui.chat.answer.ends_with("bc"));
+        assert_eq!(app.stream_answer_chars, MAX_ANSWER_CHARS);
+
+        // Further deltas past the cap are skipped without bumping revision.
+        let rev = app.ui.revision;
+        app.stream.push_str("efg");
+        app.stream_dirty = true;
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer.chars().count(), MAX_ANSWER_CHARS);
+        assert_eq!(app.stream_sanitized, app.stream.len());
+        assert_eq!(app.ui.revision, rev);
+
+        // Clear resets cap tracking cleanly.
+        app.stream.clear();
+        app.stream_dirty = true;
+        app.flush_stream();
+        assert!(app.ui.chat.answer.is_empty());
+        assert_eq!(app.stream_answer_chars, 0);
+        assert_eq!(app.stream_sanitized, 0);
+
+        // Cap is measured in Unicode scalar values, not bytes.
+        app.stream = "a".repeat(MAX_ANSWER_CHARS - 1);
+        app.stream.push_str("界x");
+        app.stream_dirty = true;
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer.chars().count(), MAX_ANSWER_CHARS);
+        assert!(app.ui.chat.answer.ends_with('界'));
+
+        // Truncation resets cleanly and re-syncs the counter.
+        app.stream.truncate(5);
+        app.stream_dirty = true;
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer, "aaaaa");
+        assert_eq!(app.stream_answer_chars, 5);
+        assert_eq!(app.stream_sanitized, 5);
+    }
+    #[test]
+    fn idle_conversation_event_is_ignored() {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::load(), now));
+        app.apply_events(vec![Event::Conversation("late-idle".into())]);
+        assert!(app.conversation.is_none());
+        let mut waiting = pending();
+        waiting.apply_events(vec![Event::Conversation("active".into())]);
+        assert_eq!(waiting.conversation.as_deref(), Some("active"));
+    }
+    #[test]
+    fn revoke_grants_without_grants_is_silent() {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::load(), now));
+        app.dirty = false;
+        app.revoke_grants();
+        assert!(app.ui.notice.is_none());
+        assert!(!app.dirty);
     }
     #[test]
     fn cancelled_turn_is_never_retried_or_resumed() {
@@ -972,6 +1188,19 @@ mod tests {
         assert!(app.ui.notice.is_none());
     }
     #[test]
+    fn automatic_approval_requires_sandbox_in_both_toggle_orders() {
+        let mut app = App::new(Ui::new(Style::load(), Instant::now()));
+        app.set_sandbox(false);
+        app.set_approval(true);
+        assert!(app.ui.auto_approve && app.ui.sandbox);
+        app.set_sandbox(false);
+        assert!(app.ui.auto_approve && app.ui.sandbox);
+        app.set_approval(false);
+        app.set_sandbox(false);
+        assert!(!app.ui.sandbox);
+    }
+
+    #[test]
     fn sandbox_toggle_is_independent_and_resets_safely() {
         let now = Instant::now();
         let mut app = App::new(Ui::new(Style::load(), now));
@@ -1000,5 +1229,179 @@ mod tests {
         app.apply_ui_prefs();
         assert!(app.ui.sandbox);
         assert!(!app.ui.sandbox_available());
+    }
+    #[test]
+    fn invalid_reload_revokes_always_allow_session() {
+        let mut waiting = pending();
+        waiting.had_always_allow = true;
+        waiting.job = Some(crate::backend::Session::Agy(Box::new(
+            crate::agy::Job::launch(std::process::Command::new("cat")).unwrap(),
+        )));
+        waiting.reload_config_with_reason(None, Some("Invalid config.toml; safe mode enabled"));
+        assert!(waiting.job.is_none());
+        assert!(waiting.conversation.is_none());
+        assert!(!waiting.had_always_allow);
+        assert!(!waiting.ui.chat.waiting);
+        assert!(!waiting.ui.retry());
+        assert_eq!(
+            waiting.ui.chat.answer,
+            "Stopped because the configuration is invalid."
+        );
+        assert_eq!(
+            waiting.ui.notice.map(|(msg, _)| msg),
+            Some("Invalid config.toml; safe mode enabled")
+        );
+
+        let now = Instant::now();
+        let mut idle = App::new(Ui::new(Style::load(), now));
+        idle.conversation = Some("idle-grant".into());
+        idle.had_always_allow = true;
+        idle.job = Some(crate::backend::Session::Agy(Box::new(
+            crate::agy::Job::launch(std::process::Command::new("cat")).unwrap(),
+        )));
+        idle.reload_config_with_reason(None, None);
+        assert!(idle.job.is_none());
+        assert!(idle.conversation.is_none());
+        assert!(!idle.had_always_allow);
+    }
+    #[test]
+    fn taint_latch_survives_sandbox_toggle_and_revoke_until_image_reset() {
+        let make_shot = || {
+            Attachment::Ready(crate::capture::Screenshot {
+                jpeg_b64: "synthetic".into(),
+                window_label: None,
+                thumb: Box::new([1; 4]),
+                dims: (1, 1),
+                jpeg_bytes: 1,
+            })
+        };
+
+        let now = Instant::now();
+        let mut after_sandbox = App::new(Ui::new(Style::load(), now));
+        after_sandbox.conversation = Some("tainted-sandbox".into());
+        after_sandbox
+            .context
+            .complete("prior", &"x".repeat(96 * 1024));
+        assert!(after_sandbox.context.fresh());
+        after_sandbox.had_always_allow = true;
+        after_sandbox.set_sandbox(false);
+        assert!(after_sandbox.had_always_allow);
+        after_sandbox.ui.insert(now, "describe");
+        after_sandbox.ui.attachment = make_shot();
+        after_sandbox.ui.picker.active.id = "--invalid".into();
+        after_sandbox.submit(now);
+        assert!(after_sandbox.conversation.is_none());
+        assert!(!after_sandbox.context.fresh());
+        assert!(!after_sandbox.had_always_allow);
+
+        let mut after_revoke = App::new(Ui::new(Style::load(), now));
+        after_revoke.conversation = Some("tainted-revoke".into());
+        after_revoke
+            .context
+            .complete("prior", &"x".repeat(96 * 1024));
+        assert!(after_revoke.context.fresh());
+        after_revoke.had_always_allow = true;
+        after_revoke.revoke_grants();
+        assert!(after_revoke.had_always_allow);
+        after_revoke.ui.insert(now, "describe");
+        after_revoke.ui.attachment = make_shot();
+        after_revoke.ui.picker.active.id = "--invalid".into();
+        after_revoke.submit(now);
+        assert!(after_revoke.conversation.is_none());
+        assert!(!after_revoke.context.fresh());
+        assert!(!after_revoke.had_always_allow);
+    }
+    #[test]
+    fn finish_abandoned_marks_uncertain_after_tool_activity() {
+        let mut with_tool = pending();
+        with_tool.ui.chat.had_tool = true;
+        with_tool.stream = "partial".into();
+        with_tool.stream_dirty = true;
+        with_tool.finish_abandoned("stopped".into(), true);
+        assert!(with_tool.conversation.is_none());
+        assert!(with_tool.stream.is_empty());
+        assert!(!with_tool.stream_dirty);
+        assert!(!with_tool.ui.chat.waiting);
+        assert!(with_tool.ui.chat.uncertain);
+        assert!(!with_tool.ui.chat.error);
+        assert!(!with_tool.ui.retry());
+        assert_eq!(with_tool.ui.chat.answer, "stopped");
+
+        let mut without_tool = pending();
+        without_tool.finish_abandoned("failed".into(), true);
+        assert!(!without_tool.ui.chat.uncertain);
+        assert!(without_tool.ui.chat.error);
+        assert!(without_tool.ui.retry());
+        assert_eq!(without_tool.ui.chat.answer, "failed");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn app_stateful_security_and_bounds_invariants(
+            ops in proptest::collection::vec(0u8..7, 0..32),
+        ) {
+            let now = Instant::now();
+            let mut app = App::new(Ui::new(Style::test_default(), now));
+            for op in ops {
+                match op {
+                    0 => app.set_approval(true),
+                    1 => app.set_approval(false),
+                    2 => app.set_sandbox(false),
+                    3 => app.set_sandbox(true),
+                    4 => app.apply_events(vec![Event::Delta("chunk ".into())]),
+                    5 => app.apply_events(vec![Event::Cancelled]),
+                    _ => app.reload_config(None),
+                }
+                proptest::prop_assert!(app.stream.len() <= 1024 * 1024);
+                if app.ui.auto_approve {
+                    proptest::prop_assert!(app.ui.sandbox);
+                }
+                if !app.ui.provider_kind.supports_approvals() {
+                    proptest::prop_assert!(!app.ui.auto_approve);
+                    proptest::prop_assert!(app.ui.sandbox);
+                }
+                if !app.ui.chat.waiting {
+                    proptest::prop_assert!(app.ui.chat.approval.is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn validate_endpoint_url_idempotent_and_http_requires_loopback(
+            raw in "[a-zA-Z0-9:/._\\[\\]-]{0,80}"
+        ) {
+            use crate::config::{is_loopback_endpoint, validate_endpoint_url};
+            if let Ok(norm) = validate_endpoint_url(&raw) {
+                let again = validate_endpoint_url(&norm);
+                proptest::prop_assert_eq!(again.as_deref(), Ok(norm.as_str()));
+                if norm.starts_with("http://") {
+                    proptest::prop_assert!(is_loopback_endpoint(&norm));
+                }
+            }
+        }
+
+        #[test]
+        fn config_editable_roundtrip_preserves_protected_rules(
+            extra in proptest::collection::vec("[a-zA-Z0-9_-]{1,16}", 0..8),
+            auto_approve in proptest::bool::ANY,
+            corner in 16u8..=32,
+        ) {
+            use crate::config::{Appearance, Config, PROTECTED};
+            let cfg = Config {
+                auto_approve_default: auto_approve,
+                ignore_windows: extra.clone(),
+                appearance: Some(Appearance {
+                    corner_radius: corner,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let encoded = toml::to_string(&cfg).unwrap();
+            let parsed = Config::parse(&encoded).unwrap();
+            for p in PROTECTED {
+                proptest::prop_assert!(parsed.ignore_windows.iter().any(|x| x == p));
+            }
+            proptest::prop_assert_eq!(parsed.auto_approve_default, auto_approve);
+        }
     }
 }

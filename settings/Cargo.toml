@@ -2,19 +2,37 @@
 name = "droppy-settings"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+description = "Companion GPUI settings application for the Droppy Wayland overlay"
+repository = "https://github.com/10KRITESH/dropy"
+readme = "../README.md"
+categories = ["gui"]
+keywords = ["wayland", "hyprland", "settings", "gpui", "droppy"]
 publish = false
 
 [dependencies]
 gpui-kit = "=1.1.0"
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "settings"] }
+futures-lite = "2"
 anyhow = "1"
 serde = {version="1", features=["derive"]}
 serde_json = "1"
 toml = "1"
-rustix = { version="1", features=["fs","process"] }
+rustix = { version="1", features=["fs","process","event"] }
 image = {version="0.25", default-features=false, features=["png"]}
 toml_edit = "0.25"
 tempfile="3"
+zeroize="1"
 [profile.dev]
 debug=0
 [profile.release]
-opt-level=1
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Keep droppy-settings itself at opt-level = 3 for snappy wallpaper/preview rendering.
+[profile.release.package.droppy-settings]
+opt-level = 3
+
+[features]
+driver = ["gpui-kit/driver"]

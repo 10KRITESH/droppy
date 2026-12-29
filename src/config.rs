@@ -5,16 +5,17 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::Read,
-    os::unix::fs::OpenOptionsExt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
-const MIN_IMAGE_WIDTH: u32 = 640;
-const MAX_IMAGE_WIDTH: u32 = 3840;
+pub const MIN_IMAGE_WIDTH: u32 = 640;
+pub const MAX_IMAGE_WIDTH: u32 = 3840;
 const DEFAULT_IMAGE_WIDTH: u32 = 1280;
 
-const PROTECTED: [&str; 6] = [
+pub(crate) const PROTECTED: [&str; 6] = [
     "keepassxc",
     "1password",
     "bitwarden",
@@ -58,8 +59,8 @@ pub enum EscapeMode {
     Hide,
 }
 
-const MAX_PRESETS: usize = 12;
-const MAX_QUICK_PROMPTS: usize = 12;
+pub const MAX_PRESETS: usize = 12;
+pub const MAX_QUICK_PROMPTS: usize = 12;
 const MAX_PROMPT_NAME_CHARS: usize = 40;
 const MAX_PROMPT_BODY_CHARS: usize = 512;
 
@@ -88,12 +89,20 @@ pub struct AppearancePreset {
     pub appearance: Appearance,
 }
 
+pub const MAX_TOP_MARGIN: u8 = 80;
+pub const MIN_CORNER_RADIUS: u8 = 16;
+pub const MAX_CORNER_RADIUS: u8 = 32;
+pub const MIN_PANEL_WIDTH: u16 = 420;
+pub const MAX_PANEL_WIDTH: u16 = 580;
+pub const MAX_IGNORE_RULES: usize = 64;
+pub const MAX_IGNORE_RULE_BYTES: usize = 128;
+
 impl AppearancePreset {
     pub fn valid(&self) -> bool {
         let name = self.name.trim();
         !name.is_empty()
             && name.chars().count() <= MAX_PROMPT_NAME_CHARS
-            && !name.chars().any(char::is_control)
+            && !name.chars().any(|c| c.is_control() || has_bidi_control(c))
             && self.appearance.valid()
     }
 }
@@ -107,6 +116,40 @@ pub struct QuickPrompt {
     pub attach: PromptAttach,
 }
 
+pub fn has_bidi_override(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+pub fn has_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}') || has_bidi_override(c)
+}
+
+pub fn is_valid_ignore_rule(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_IGNORE_RULE_BYTES
+        && !trimmed
+            .chars()
+            .any(|c| c.is_control() || has_bidi_control(c))
+}
+
+#[allow(dead_code)]
+pub fn is_unsafe_prose_char(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\t')) || has_bidi_override(c)
+}
+
+#[allow(dead_code)]
+pub fn sanitize_label(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !has_bidi_control(*c))
+        .collect()
+}
+
+#[allow(dead_code)]
+pub fn sanitize_prose(s: &str) -> String {
+    s.chars().filter(|c| !is_unsafe_prose_char(*c)).collect()
+}
+
 impl QuickPrompt {
     pub fn valid(&self) -> bool {
         let name = self.name.trim();
@@ -114,11 +157,12 @@ impl QuickPrompt {
         !name.is_empty()
             && name.chars().count() <= MAX_PROMPT_NAME_CHARS
             && !name.chars().any(char::is_control)
+            && !name.chars().any(has_bidi_control)
             && !body.is_empty()
             && body.chars().count() <= MAX_PROMPT_BODY_CHARS
             && !body
                 .chars()
-                .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+                .any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || has_bidi_control(c))
     }
 }
 
@@ -179,11 +223,11 @@ impl Appearance {
     pub fn valid(&self) -> bool {
         self.opacity <= 100
             && self.blur <= 64
-            && (16..=32).contains(&self.corner_radius)
+            && (MIN_CORNER_RADIUS..=MAX_CORNER_RADIUS).contains(&self.corner_radius)
             && self.shadow <= 100
             && self.border_opacity <= 100
-            && self.top_margin <= 80
-            && (420..=580).contains(&self.panel_width)
+            && self.top_margin <= MAX_TOP_MARGIN
+            && (MIN_PANEL_WIDTH..=MAX_PANEL_WIDTH).contains(&self.panel_width)
             && self.animation_speed <= 200
             && self.accent.as_deref().is_none_or(|s| {
                 s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|c| c.is_ascii_hexdigit())
@@ -270,16 +314,19 @@ impl ProviderKind {
         }
     }
 
+    // Consumed by the standalone droppy-settings crate via #[path].
     #[allow(dead_code)]
     pub fn needs_endpoint(self) -> bool {
         matches!(self, Self::Ollama | Self::OpenAiCompat | Self::Anthropic)
     }
 
+    // Consumed by the standalone droppy-settings crate via #[path].
     #[allow(dead_code)]
     pub fn supports_key(self) -> bool {
         matches!(self, Self::Ollama | Self::OpenAiCompat | Self::Anthropic)
     }
 
+    // Consumed by the standalone droppy-settings crate via #[path] (and tests).
     #[allow(dead_code)]
     pub fn supports_tools(self) -> bool {
         matches!(
@@ -299,6 +346,7 @@ impl ProviderKind {
         )
     }
 
+    // Consumed by the standalone droppy-settings crate via #[path].
     #[allow(dead_code)]
     pub fn is_local_default(self) -> bool {
         matches!(self, Self::Ollama)
@@ -343,6 +391,41 @@ fn split_host_port(authority: &str) -> Result<(&str, Option<u16>), &'static str>
     Ok((host, port))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| match ip {
+            IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
+            IpAddr::V6(v6) => v6 == Ipv6Addr::LOCALHOST,
+        })
+}
+
+pub(crate) fn web_host(authority: &str) -> Result<&str, &'static str> {
+    let (host, _) = split_host_port(authority)?;
+    let is_ipv6 = authority.starts_with('[');
+    if is_ipv6 {
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err("Invalid IPv6 host");
+        }
+    } else if !valid_dns_host(host) {
+        return Err("Invalid endpoint host");
+    }
+    Ok(host)
+}
+
+fn valid_dns_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 pub fn is_loopback_endpoint(url: &str) -> bool {
     let trimmed = url.trim();
     let Some(rest) = trimmed
@@ -352,10 +435,7 @@ pub fn is_loopback_endpoint(url: &str) -> bool {
         return false;
     };
     let authority = rest.split('/').next().unwrap_or(rest);
-    matches!(
-        split_host_port(authority),
-        Ok(("127.0.0.1" | "localhost" | "::1", _))
-    )
+    matches!(split_host_port(authority), Ok((host, _)) if is_loopback_host(host))
 }
 
 pub fn validate_endpoint_url(url: &str) -> Result<String, &'static str> {
@@ -380,19 +460,8 @@ pub fn validate_endpoint_url(url: &str) -> Result<String, &'static str> {
         Some((a, p)) => (a, Some(p)),
         None => (rest, None),
     };
-    let (host, _) = split_host_port(authority)?;
-    let is_ipv6 = authority.starts_with('[');
-    if is_ipv6 {
-        if !host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-            return Err("Invalid IPv6 host");
-        }
-    } else if !host
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    {
-        return Err("Invalid endpoint host");
-    }
-    if is_http && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+    let host = web_host(authority)?;
+    if is_http && !is_loopback_host(host) {
         return Err("HTTP endpoints must use localhost, 127.0.0.1, or [::1]; use HTTPS remotely");
     }
     if let Some(p) = path
@@ -451,22 +520,14 @@ pub struct ProviderConfig {
 
 impl ProviderConfig {
     pub fn effective_endpoint(&self) -> Option<String> {
-        if let Some(ep) = self
-            .endpoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(ep) = non_empty(self.endpoint.as_deref()) {
             return Some(ep.trim_end_matches('/').to_owned());
         }
         self.active.default_endpoint().map(str::to_owned)
     }
 
     pub fn effective_key_name(&self) -> Option<&str> {
-        self.key_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.active.default_key_name())
+        non_empty(self.key_name.as_deref()).or_else(|| self.active.default_key_name())
     }
 
     pub fn is_local(&self) -> bool {
@@ -482,13 +543,13 @@ impl ProviderConfig {
     }
 
     pub fn valid(&self) -> Result<(), &'static str> {
-        if let Some(ref ep) = self.endpoint {
+        if let Some(ep) = non_empty(self.endpoint.as_deref()) {
             validate_endpoint_url(ep)?;
         }
-        if let Some(ref m) = self.model {
+        if let Some(m) = non_empty(self.model.as_deref()) {
             validate_provider_model(m)?;
         }
-        if let Some(ref k) = self.key_name {
+        if let Some(k) = non_empty(self.key_name.as_deref()) {
             validate_key_name(k)?;
         }
         Ok(())
@@ -594,6 +655,11 @@ impl Config {
 
     pub(crate) fn read_text(path: &Path) -> Result<String, &'static str> {
         const UNREADABLE: &str = "Config unreadable; safe mode enabled";
+        match parent_dir_is_private(path) {
+            Some(true) => {}
+            Some(false) => return Err("Config directory permissions unsafe; safe mode enabled"),
+            None => return Ok(String::new()),
+        }
         let file = match fs::File::options()
             .read(true)
             .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
@@ -642,12 +708,14 @@ impl Config {
             return Err("Invalid quick prompts; safe mode enabled");
         }
         cfg.max_image_width = cfg.max_image_width.clamp(MIN_IMAGE_WIDTH, MAX_IMAGE_WIDTH);
-        cfg.ignore_windows.retain(|s| !s.trim().is_empty());
-        if cfg.ignore_windows.len() > 64 || cfg.ignore_windows.iter().any(|s| s.len() > 128) {
-            return Err("ignore_windows limit exceeded; safe mode");
+        cfg.ignore_windows
+            .retain(|s| !s.trim().is_empty() && !is_protected(s));
+        if cfg.ignore_windows.len() > MAX_IGNORE_RULES
+            || cfg.ignore_windows.iter().any(|s| !is_valid_ignore_rule(s))
+        {
+            return Err("ignore_windows limit or rule invalid; safe mode");
         }
         // Protected defaults are policy, independent of the editable list.
-        cfg.ignore_windows.retain(|s| !is_protected(s));
         cfg.ignore_windows.extend(PROTECTED.map(str::to_owned));
         Ok(cfg)
     }
@@ -667,11 +735,36 @@ impl Config {
     }
 }
 
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+// Missing parent directory reports None; insecure ownership/type/write bits report Some(false).
+// Group/world-readable 0755 is accepted; group/world write bits are rejected.
+pub fn parent_dir_is_private(path: &Path) -> Option<bool> {
+    let parent = path.parent()?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => Some(
+            meta.is_dir()
+                && meta.uid() == rustix::process::getuid().as_raw()
+                && meta.mode() & 0o022 == 0,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(false),
+    }
+}
+
 fn xdg_dir(var: &str, fallback: &str) -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os(var).filter(|v| Path::new(v).is_absolute()) {
         return Some(PathBuf::from(xdg).join("droppy"));
     }
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(fallback))
+    let home = std::env::var_os("HOME").filter(|v| Path::new(v).is_absolute())?;
+    Some(PathBuf::from(home).join(fallback))
 }
 
 pub fn state_dir() -> Option<PathBuf> {
@@ -810,7 +903,10 @@ mod tests {
             let config = Config {
                 auto_approve_default: true,
                 screen_capture: ScreenMode::Auto,
-                ignore_windows: vec!["é".repeat(size); count],
+                ignore_windows: vec!["é".repeat(size); count]
+                    .into_iter()
+                    .chain(PROTECTED.map(str::to_owned))
+                    .collect(),
                 ..Default::default()
             };
             fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
@@ -844,6 +940,13 @@ mod tests {
             "[provider]\nendpoint='https://api.openai.com#frag'",
             "[provider]\nendpoint='file:///etc/passwd'",
             "[provider]\nendpoint='https://api.openai.com:0'",
+            "[provider]\nendpoint='http://[:::]:11434'",
+            "[provider]\nendpoint='http://[::1::1]:11434'",
+            "[provider]\nendpoint='https://---'",
+            "[provider]\nendpoint='https://-foo.com'",
+            "[provider]\nendpoint='https://foo-.com'",
+            "[provider]\nendpoint='https://foo..com'",
+            "[provider]\nendpoint='https://.example.com'",
             "[provider]\nmodel='--dangerously-skip-permissions'",
             "[provider]\nmodel='../secret'",
             "[provider]\nmodel='bad model'",
@@ -856,11 +959,118 @@ mod tests {
             assert!(Config::parse(bad).is_err(), "expected error for: {bad}");
         }
 
+        for good in [
+            "[provider]\nactive='ollama'\nendpoint='http://LOCALHOST:11434'",
+            "[provider]\nactive='ollama'\nendpoint='  '",
+            "[provider]\nendpoint=''\nmodel='  '\nkey_name='   '",
+            "[provider]\nactive='openai-compat'\nendpoint='https://Example.COM/api'\nmodel='gpt-4o'",
+        ] {
+            assert!(Config::parse(good).is_ok(), "expected ok for: {good}");
+        }
+        let blank = Config::parse(
+            "[provider]\nactive='openai-compat'\nendpoint=''\nmodel=''\nkey_name='  '",
+        )
+        .unwrap();
+        assert_eq!(
+            blank.provider.effective_endpoint().as_deref(),
+            Some("https://api.openai.com")
+        );
+        assert_eq!(blank.provider.effective_key_name(), Some("openai"));
+        let trimmed = Config::parse("[provider]\nkey_name='  custom  '").unwrap();
+        assert_eq!(trimmed.provider.effective_key_name(), Some("custom"));
+
         let ollama = Config::parse("[provider]\nactive='ollama'").unwrap();
         assert!(ollama.provider.is_local());
         let remote =
             Config::parse("[provider]\nactive='openai-compat'\nendpoint='https://api.openai.com'")
                 .unwrap();
         assert!(!remote.provider.is_local());
+        assert!(is_loopback_endpoint("http://LOCALHOST:11434"));
+        assert!(is_loopback_endpoint("http://[0:0:0:0:0:0:0:1]:11434"));
+    }
+
+    #[test]
+    fn rejects_bidi_controls_in_quick_prompts() {
+        for prompt in [
+            "hello\u{202E}world",
+            "hello\u{200F}world",
+            "hello\u{2066}world",
+        ] {
+            let cfg = Config {
+                quick_prompts: vec![QuickPrompt {
+                    name: "Safe".into(),
+                    prompt: prompt.into(),
+                    attach: PromptAttach::None,
+                }],
+                ..Default::default()
+            };
+            let text = toml::to_string(&cfg).unwrap();
+            assert!(Config::parse(&text).is_err());
+        }
+        let cfg = Config {
+            quick_prompts: vec![QuickPrompt {
+                name: "Family".into(),
+                prompt: "👨‍👩‍👧‍👦 status".into(),
+                attach: PromptAttach::None,
+            }],
+            ..Default::default()
+        };
+        assert!(Config::parse(&toml::to_string(&cfg).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn config_read_rejects_group_or_world_writable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, "screen_capture='window'\n").unwrap();
+        let (cfg, reason) = Config::load_from_with_reason(&path);
+        assert!(cfg.is_some() && reason.is_none());
+        for mode in [0o775, 0o757, 0o777] {
+            fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let (cfg, reason) = Config::load_from_with_reason(&path);
+            assert!(cfg.is_none(), "mode {mode:o} should be rejected");
+            assert!(reason.is_some_and(|r| r.contains("permissions")));
+        }
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Config::load_from(&path).is_some());
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            parent_dir_is_private(&tmp.path().join("config.toml")),
+            Some(true)
+        );
+        assert_eq!(
+            parent_dir_is_private(&tmp.path().join("nope/config.toml")),
+            None
+        );
+    }
+
+    #[test]
+    fn ignore_rule_validation_and_shared_sanitizers() {
+        assert!(is_valid_ignore_rule("1password"));
+        assert!(!is_valid_ignore_rule("   "));
+        assert!(!is_valid_ignore_rule(
+            &"a".repeat(MAX_IGNORE_RULE_BYTES + 1)
+        ));
+        assert!(!is_valid_ignore_rule("bad\nrule"));
+        assert!(!is_valid_ignore_rule("bad\u{202E}rule"));
+        assert!(!is_valid_ignore_rule("bad\u{200F}rule"));
+
+        assert!(Config::parse("ignore_windows = [\"bad\\u202Erule\"]\n").is_err());
+        assert!(Config::parse("ignore_windows = [\"bad\\nrule\"]\n").is_err());
+        let preset_bidi = AppearancePreset {
+            name: "Dark\u{202E}".into(),
+            appearance: Appearance::default(),
+        };
+        assert!(!preset_bidi.valid());
+
+        // sanitize_prose keeps legitimate Unicode, RTL marks, Markdown, newlines & tabs; strips overrides/controls.
+        let prose = "Hello 世界 **bold**\n\tمرحبا\u{200F} \u{202E}spoof\u{0007}!";
+        let cleaned = sanitize_prose(prose);
+        assert_eq!(cleaned, "Hello 世界 **bold**\n\tمرحبا\u{200F} spoof!");
+
+        // sanitize_label strips all bidi controls (including U+061C/U+200E/U+200F) and controls.
+        let label = "win\u{061C}\u{200E}\u{200F}\u{202E}\u{2066}\n!";
+        assert_eq!(sanitize_label(label), "win!");
     }
 }

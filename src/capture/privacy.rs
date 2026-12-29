@@ -20,7 +20,37 @@ pub(super) struct HyprMonitor {
     pub(super) name: String,
     pub(super) x: i32,
     pub(super) y: i32,
+    #[serde(default)]
+    pub(super) width: i32,
+    #[serde(default)]
+    pub(super) height: i32,
+    #[serde(default)]
+    pub(super) scale: Option<f64>,
+    #[serde(default)]
+    pub(super) transform: i32,
     focused: bool,
+}
+
+impl HyprMonitor {
+    pub(super) fn logical_size(&self) -> Option<(i32, i32)> {
+        if self.width <= 0 || self.height <= 0 {
+            return None;
+        }
+        let scale = self
+            .scale
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        let mut w = (f64::from(self.width) / scale).round();
+        let mut h = (f64::from(self.height) / scale).round();
+        if self.transform.rem_euclid(2) == 1 {
+            std::mem::swap(&mut w, &mut h);
+        }
+        if w >= 1.0 && h >= 1.0 && w <= f64::from(i32::MAX) && h <= f64::from(i32::MAX) {
+            Some((w as i32, h as i32))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -66,6 +96,7 @@ fn run_hyprctl(args: &[&str], limit: usize, cancel: &AtomicBool) -> Option<Vec<u
         return None;
     }
     let mut cmd = Command::new("hyprctl");
+    crate::desktop_filter_env(&mut cmd);
     cmd.args(args);
     let (bytes, status) =
         crate::agy::collect_stdout(cmd, limit, Duration::from_millis(300), Some(cancel)).ok()?;
@@ -105,11 +136,7 @@ fn focused_monitor(cancel: &AtomicBool) -> Option<HyprMonitor> {
 }
 
 fn strip_label_unsafe(s: &str) -> String {
-    s.chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-        })
-        .collect()
+    crate::config::sanitize_label(s)
 }
 
 pub(super) fn window_label(win: &ActiveWindow) -> Option<String> {

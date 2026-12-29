@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a crash, rendering issue, security flaw, or unexpected behavior in Droppy.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Press Super+I
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Distribution, compositor, and display scale
+      placeholder: "e.g. Arch Linux, Hyprland 0.57, 1.25x scale, dual monitors"
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Active provider / version
+      placeholder: "e.g. AGY / Pi / OpenCode / Ollama, droppy v0.1.0"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted diagnostic log tail (optional)
+      description: Remove any API keys, prompts, or private paths before pasting.
+      render: text

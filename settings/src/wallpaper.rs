@@ -11,23 +11,12 @@ pub const MATERIAL_CARD_WIDTH: u32 = 180;
 pub const MATERIAL_CARD_HEIGHT: u32 = 56;
 
 const WALLPAPER_COUNT: usize = 3;
-const MATERIAL_COUNT: usize = 5;
 
 type Color = [f32; 3];
 
 fn mix(a: Color, b: Color, amount: f32) -> Color {
     let t = amount.clamp(0., 1.);
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
-}
-
-fn material_slot(material: Material) -> usize {
-    match material {
-        Material::Frost => 0,
-        Material::Clear => 1,
-        Material::Smoke => 2,
-        Material::Opal => 3,
-        Material::Solid => 4,
-    }
 }
 
 pub fn preview_bg(index: usize) -> &'static RgbaImage {
@@ -38,13 +27,7 @@ pub fn preview_bg(index: usize) -> &'static RgbaImage {
 }
 
 pub fn material_card(wallpaper_index: usize, material: Material) -> Arc<RenderImage> {
-    static CARDS: [[OnceLock<Arc<RenderImage>>; MATERIAL_COUNT]; WALLPAPER_COUNT] =
-        [const { [const { OnceLock::new() }; MATERIAL_COUNT] }; WALLPAPER_COUNT];
-    let w_idx = wallpaper_index.min(WALLPAPER_COUNT - 1);
-    let m_idx = material_slot(material);
-    CARDS[w_idx][m_idx]
-        .get_or_init(|| preview::texture(render_material_card(w_idx, material)))
-        .clone()
+    preview::texture(render_material_card(wallpaper_index, material))
 }
 
 fn blend_pixel(dst: &mut Rgba<u8>, color: Color, alpha: f32) {
