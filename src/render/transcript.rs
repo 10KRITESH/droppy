@@ -1,13 +1,17 @@
-use super::blocks::{Block, Kind};
+use super::blocks::{Block, Kind, metrics::*, span_face};
 use super::tokens::{
-    ALPHA_DIM, ALPHA_WASH, CODE_ROW_H, FONT_BODY, FONT_CODE, FONT_META, RADIUS_LG, RADIUS_PILL,
-    RADIUS_SM, TRANSCRIPT_ROW_H,
+    ALPHA_COPIED, ALPHA_DIM, ALPHA_PRESSED, ALPHA_WASH, CODE_HEADER_TINT, CODE_PAD, CODE_ROW_H,
+    FONT_CODE, FONT_META, FONT_NOTICE, MIN_TARGET, RADIUS_LG, RADIUS_PILL, RADIUS_SM, RULE,
+    SCROLLBAR_W, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TRANSCRIPT_ROW_H,
 };
-use super::{Damage, Rgb, fill, format_secs, label, label_kind, mix, paint, rect, round};
+use super::{
+    Clip, Damage, Rgb, fill, fitted_kind, format_secs, label, label_kind_clipped, mix, paint,
+    rect_clipped, round,
+};
 use crate::{
     font::{FaceKind, Font},
     format::SpanStyle,
-    ui::{Bounds, HEIGHT, Hit, TOP, Ui, WIDTH},
+    ui::{Bounds, GLASS_TEXT_OPACITY, HEIGHT, Hit, TOP, Ui, WIDTH},
 };
 use std::sync::Arc;
 use tiny_skia::{PathBuilder, Pixmap, PremultipliedColorU8};
@@ -19,6 +23,7 @@ pub struct CopyTarget {
     pub w: f32,
     pub h: f32,
     pub text: Arc<str>,
+    pub block_idx: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -38,6 +43,14 @@ fn copied_index(ctx: &DrawContext<'_>, ui: &Ui) -> Option<usize> {
     blocks
         .clone()
         .position(|b| b.raw_text.as_ref().is_some_and(|v| Arc::ptr_eq(v, copied)))
+        .or_else(|| {
+            ui.copied_block_idx.filter(|&idx| {
+                blocks
+                    .clone()
+                    .nth(idx)
+                    .is_some_and(|b| b.raw_text.as_ref() == Some(copied))
+            })
+        })
         .or_else(|| {
             blocks
                 .into_iter()
@@ -61,6 +74,7 @@ struct TranscriptKey {
     tool_label: bool,
     awaiting_permission: bool,
     details: bool,
+    pressed: bool,
     hover_details: bool,
     hover_copy: Option<usize>,
     hover_link: Option<usize>,
@@ -70,6 +84,7 @@ struct TranscriptKey {
     material: Option<crate::config::Material>,
     ink: Rgb,
     blue: Rgb,
+    semantic_inks: [Rgb; 4],
 }
 
 pub struct TranscriptCache {
@@ -155,6 +170,8 @@ pub fn draw_grouped(
         tool_label: ui.tool && ui.show_tool_activity,
         awaiting_permission: ui.chat.approval.is_some(),
         details: ui.details,
+        pressed: ui.hover == ui.pressed
+            && matches!(ui.hover, Hit::Details | Hit::Link(_) | Hit::CopyBlock(_)),
         hover_details: ui.hover == Hit::Details,
         hover_copy: match ui.hover {
             Hit::CopyBlock(i) => Some(i),
@@ -170,9 +187,14 @@ pub fn draw_grouped(
         material: s.material,
         ink: s.ink,
         blue: s.blue,
+        semantic_inks: [s.muted(), s.info(), s.success(), s.danger()],
     };
-    let rx0 = (b.x as usize).saturating_add(8).min(WIDTH as usize);
-    let rx1 = ((b.x + b.w) as usize).saturating_sub(8).min(WIDTH as usize);
+    let rx0 = (b.x as usize)
+        .saturating_add(SPACE_MD as usize)
+        .min(WIDTH as usize);
+    let rx1 = ((b.x + b.w) as usize)
+        .saturating_sub(SPACE_MD as usize)
+        .min(WIDTH as usize);
     // The one-pixel question outline straddles the top of the viewport.
     let ry0 = (top as usize).saturating_sub(1).min(HEIGHT as usize);
     let ry1 = ((top + view) as usize)
@@ -194,12 +216,26 @@ pub fn draw_grouped(
     let offset =
         (ctx.latest.min(overflow) + ctx.scroll as f32 * TRANSCRIPT_ROW_H).clamp(0., overflow);
     let left = b.x + 23.;
+    let vp_clip = Clip::from_f32(left - 10., top, right - left + 20., view);
     let mut waiting_at = None;
-    let code_bg = paint(mix(s.surface, s.ink, 0.09), a);
+    let code_bg_rgb = mix(s.surface, s.ink, 0.09);
+    let code_bg = paint(code_bg_rgb, a);
+    let code_header_rgb = mix(s.surface, s.ink, CODE_HEADER_TINT);
+    let code_header_bg = paint(code_header_rgb, a);
     let inline_bg = paint(mix(s.surface, s.ink, 0.14), a);
-    let link_ink = paint(s.blue, a);
+    let table_head_bg = paint(mix(s.surface, s.ink, 0.08), a);
+    let table_rule = paint(s.ink, a * 0.12);
+    let quote_rail = paint(s.ink, a * 0.28);
+    let link_ink = paint(s.info(), a);
 
-    let hot_link_ink = paint(mix(s.blue, s.ink, 0.25), a);
+    let hot_link_ink = paint(
+        if cache_key.pressed {
+            s.ink
+        } else {
+            mix(s.info(), s.ink, 0.25)
+        },
+        a,
+    );
     for (block_idx, block) in ctx
         .history_groups
         .iter()
@@ -230,7 +266,14 @@ pub fn draw_grouped(
                     fill(
                         p,
                         &round(x, y, size, size, RADIUS_SM),
-                        &paint(s.ink, a * ALPHA_WASH),
+                        &paint(
+                            s.ink,
+                            a * if cache_key.pressed {
+                                ALPHA_PRESSED
+                            } else {
+                                ALPHA_WASH
+                            },
+                        ),
                     );
                 }
                 let pad = (size - 18.) / 2.;
@@ -244,7 +287,7 @@ pub fn draw_grouped(
                             (ix + 13.5, iy + 6.),
                         ],
                         1.5,
-                        &paint(s.blue, a),
+                        &paint(s.success(), a),
                     );
                 } else {
                     let ink = paint(s.ink, a * if hot { 0.95 } else { ALPHA_DIM });
@@ -266,6 +309,7 @@ pub fn draw_grouped(
                     w: size,
                     h: size,
                     text: text.clone(),
+                    block_idx: Some(block_idx),
                 });
             }
             if !inline {
@@ -279,28 +323,138 @@ pub fn draw_grouped(
             if h > 6. {
                 fill(
                     p,
-                    &round(left - 6., start, right - left + 12., h, RADIUS_LG),
+                    &round(
+                        left - CODE_OUTSET,
+                        start,
+                        right - left + 2. * CODE_OUTSET,
+                        h,
+                        RADIUS_LG,
+                    ),
                     &code_bg,
                 );
             }
-            if y >= top - 4. && y + 20. <= top + view {
+            let block_bottom = y + block.height();
+            let header_y = y.max(top);
+            let header_h =
+                Block::CODE_HEADER_H.min((block_bottom.min(top + view) - header_y).max(0.));
+            let code_clip = Clip::from_f32(
+                left - CODE_OUTSET,
+                (header_y + Block::CODE_HEADER_H).max(top),
+                right - left + 2. * CODE_OUTSET,
+                (block_bottom.min(top + view) - (header_y + Block::CODE_HEADER_H).max(top)).max(0.),
+            );
+            let code_ink = paint(mix(s.surface, s.ink, 0.92), a);
+            let start_row = ((top - (y + Block::CODE_HEADER_H)) / CODE_ROW_H)
+                .floor()
+                .max(0.) as usize;
+            let visible_rows = ((view / CODE_ROW_H).ceil() as usize).saturating_add(3);
+            if code_clip.y1 > code_clip.y0 {
+                for (i, range) in block
+                    .code_lines
+                    .iter()
+                    .enumerate()
+                    .skip(start_row)
+                    .take(visible_rows)
+                {
+                    let base = y + Block::CODE_HEADER_H + CODE_BASE + i as f32 * CODE_ROW_H;
+                    // At scroll boundaries avoid stray descenders under the header.
+                    // Keep partial rows in very short views so every line remains reachable.
+                    if view >= Block::CODE_HEADER_H + 2. * CODE_ROW_H + SPACE_XS
+                        && (base - CODE_BASE < code_clip.y0 as f32
+                            || base - CODE_BASE + CODE_ROW_H > code_clip.y1 as f32)
+                    {
+                        continue;
+                    }
+                    if let Some(code) = &block.raw_text {
+                        label_kind_clipped(
+                            p,
+                            f,
+                            &code[range.clone()],
+                            (left + SPACE_SM, base),
+                            FONT_CODE,
+                            FaceKind::Mono,
+                            &code_ink,
+                            code_clip,
+                        );
+                    }
+                }
+            }
+            // Dedicated header band prevents the sticky Copy pill from ever overlapping code.
+            if header_h >= MIN_TARGET {
+                fill(
+                    p,
+                    &round(
+                        left - CODE_OUTSET,
+                        header_y,
+                        right - left + 2. * CODE_OUTSET,
+                        header_h,
+                        RADIUS_LG,
+                    ),
+                    &code_header_bg,
+                );
+                rect_clipped(
+                    p,
+                    left - CODE_OUTSET,
+                    header_y + header_h - RULE,
+                    right - left + 2. * CODE_OUTSET,
+                    RULE,
+                    &paint(s.ink, a * 0.08),
+                    vp_clip,
+                );
                 let copy_idx = ctx.copy_targets.len();
                 let is_copied = cache_key.copied_block == Some(block_idx);
                 let is_hot = ui.hover == Hit::CopyBlock(copy_idx);
                 let btn_label = if is_copied { "Copied" } else { "Copy" };
-                let bx = right - if is_copied { 48. } else { 36. };
-                let pill = round(bx - 6., y + 3., right - bx + 10., 18., 5.);
+                let copy_width = if is_copied {
+                    CODE_COPIED_WIDTH
+                } else {
+                    CODE_COPY_WIDTH
+                };
+                let copy_x = right + CODE_OUTSET - copy_width;
+                let bx = copy_x + CODE_OUTSET;
+                // Always reserve the wider Copied label, so a long language
+                // identifier stays stationary when the user copies the code.
+                let lang_end = right + CODE_OUTSET - CODE_COPIED_WIDTH - SPACE_SM;
+                if let Some(ref lang) = block.code_lang {
+                    let short = lang.split_whitespace().next().unwrap_or("");
+                    if !short.is_empty() {
+                        let lang_x = left + SPACE_SM;
+                        let (label, _) =
+                            fitted_kind(f, short, FONT_META, FaceKind::Mono, lang_end - lang_x);
+                        label_kind_clipped(
+                            p,
+                            f,
+                            &label,
+                            (lang_x, header_y + CODE_HEADER_BASE),
+                            FONT_META,
+                            FaceKind::Mono,
+                            &paint(s.ink, a * ALPHA_DIM),
+                            Clip {
+                                x1: lang_end.floor() as i32,
+                                ..vp_clip
+                            },
+                        );
+                    }
+                }
+                let pill = round(
+                    copy_x,
+                    header_y + SPACE_SM,
+                    right - copy_x + SPACE_SM,
+                    Block::CODE_HEADER_H - 2. * SPACE_SM,
+                    5.,
+                );
+                let copy_ink = if is_copied { s.success() } else { s.ink };
                 fill(
                     p,
                     &pill,
                     &paint(
-                        if is_copied { s.blue } else { s.ink },
+                        copy_ink,
                         a * if is_hot {
                             ALPHA_WASH
                         } else if is_copied {
-                            0.12
+                            ALPHA_COPIED
                         } else {
-                            0.05
+                            0.06
                         },
                     ),
                 );
@@ -308,57 +462,45 @@ pub fn draw_grouped(
                     p,
                     &pill,
                     &paint(
-                        if is_copied { s.blue } else { s.ink },
-                        a * if is_hot || is_copied { 0.32 } else { 0.14 },
+                        copy_ink,
+                        a * if is_hot && cache_key.pressed {
+                            0.75
+                        } else if is_hot || is_copied {
+                            0.34
+                        } else {
+                            0.16
+                        },
                     ),
-                    1.,
+                    RULE,
                 );
-                label(
+                label_kind_clipped(
                     p,
                     f,
                     btn_label,
-                    bx,
-                    y + 16.,
+                    (bx, header_y + CODE_HEADER_BASE),
                     FONT_META,
+                    FaceKind::Regular,
                     &paint(
-                        if is_copied { s.blue } else { s.ink },
-                        a * if is_hot || is_copied { 0.96 } else { 0.72 },
+                        copy_ink,
+                        a * if is_copied {
+                            1.
+                        } else if is_hot {
+                            0.96
+                        } else {
+                            0.78
+                        },
                     ),
+                    vp_clip,
                 );
                 if let Some(ref code) = block.raw_text {
                     ctx.copy_targets.push(CopyTarget {
-                        x: bx - 6.,
-                        y,
-                        w: right - bx + 12.,
-                        h: 24.,
+                        x: copy_x,
+                        y: header_y,
+                        w: copy_width,
+                        h: header_h,
                         text: Arc::clone(code),
+                        block_idx: Some(block_idx),
                     });
-                }
-            }
-            let code_ink = paint(mix(s.surface, s.ink, 0.92), a);
-            let start_row = ((top - (y + 24.)) / CODE_ROW_H).floor().max(0.) as usize;
-            let visible_rows = ((view / CODE_ROW_H).ceil() as usize).saturating_add(2);
-            for (i, range) in block
-                .code_lines
-                .iter()
-                .enumerate()
-                .skip(start_row)
-                .take(visible_rows)
-            {
-                let base = y + 36. + i as f32 * CODE_ROW_H;
-                if base < top + 12. || base > top + view - 3. {
-                    continue;
-                }
-                if let Some(code) = &block.raw_text {
-                    label_kind(
-                        p,
-                        f,
-                        &code[range.clone()],
-                        (left + 4., base),
-                        FONT_CODE,
-                        FaceKind::Mono,
-                        &code_ink,
-                    );
                 }
             }
             continue;
@@ -375,7 +517,10 @@ pub fn draw_grouped(
             .skip(start)
             .take(visible_rows)
             .filter_map(|(i, row)| {
-                let base = y + 16. + if question { 6. } else { 0. } + i as f32 * TRANSCRIPT_ROW_H;
+                let base = y
+                    + SPACE_XL
+                    + if question { QUESTION_PAD_Y } else { 0. }
+                    + i as f32 * TRANSCRIPT_ROW_H;
                 if base < top + 12.
                     || base > top + view - 3.
                     || (question && row.iter().all(|piece| piece.text.trim().is_empty()))
@@ -389,7 +534,7 @@ pub fn draw_grouped(
             continue;
         }
         let x = if question {
-            right - 13. - block.width
+            right - QUESTION_PAD_X - block.width
         } else {
             left
         };
@@ -398,9 +543,9 @@ pub fn draw_grouped(
             let h = (y + block.height()).min(top + view) - start;
             if h > 3. {
                 let bubble = round(
-                    x - 13.,
+                    x - QUESTION_PAD_X,
                     start,
-                    block.width + 26.,
+                    block.width + 2. * QUESTION_PAD_X,
                     h,
                     RADIUS_PILL.min(h / 2.),
                 );
@@ -410,70 +555,129 @@ pub fn draw_grouped(
                     mix(s.surface, s.ink, 0.14)
                 };
                 fill(p, &bubble, &paint(tint, a));
-                super::stroke(p, &bubble, &paint(s.ink, a * ALPHA_WASH), 1.);
+                super::stroke(p, &bubble, &paint(s.ink, a * ALPHA_WASH), RULE);
             }
         }
         let tone = match block.kind {
             Kind::Question => s.ink,
-            Kind::Details | Kind::Waiting => mix(s.surface, s.ink, 0.68),
-            Kind::Error if s.ink[1] < 128 => [180, 42, 34],
-            Kind::Error => [255, 138, 128],
+            Kind::Details | Kind::Waiting => s.muted(),
+            Kind::Error => s.danger(),
             Kind::Answer | Kind::CodeBlock | Kind::CopyButton => s.ink,
         };
-        let ink = paint(tone, a * if block.kind == Kind::Answer { 0.90 } else { 1. });
+        let soften_prose = block.kind == Kind::Answer && s.opacity >= GLASS_TEXT_OPACITY;
+        let ink = paint(tone, a * if soften_prose { 0.90 } else { 1. });
+        if let Some(ref tbl) = block.table {
+            if !tbl.stacked && tbl.header_rows > 0 {
+                let hy0 = (y + SPACE_XS).max(top);
+                let hy1 =
+                    (y + tbl.header_rows as f32 * TRANSCRIPT_ROW_H + TABLE_RULE_Y).min(top + view);
+                if hy1 > hy0 {
+                    rect_clipped(
+                        p,
+                        left - SPACE_XS,
+                        hy0,
+                        right - left + 2. * SPACE_XS,
+                        hy1 - hy0,
+                        &table_head_bg,
+                        vp_clip,
+                    );
+                }
+                let rule_y = y + tbl.header_rows as f32 * TRANSCRIPT_ROW_H + TABLE_RULE_Y;
+                rect_clipped(
+                    p,
+                    left - SPACE_XS,
+                    rule_y,
+                    right - left + 2. * SPACE_XS,
+                    RULE,
+                    &table_rule,
+                    vp_clip,
+                );
+            }
+            for &sep_row in &tbl.row_seps {
+                let ry = y + sep_row as f32 * TRANSCRIPT_ROW_H + TABLE_RULE_Y;
+                rect_clipped(
+                    p,
+                    left - SPACE_XS,
+                    ry,
+                    right - left + 2. * SPACE_XS,
+                    RULE,
+                    &table_rule,
+                    vp_clip,
+                );
+            }
+        }
         for (i, row, base) in rows {
+            if block.row_quotes.get(i).copied().unwrap_or(false) {
+                rect_clipped(
+                    p,
+                    left,
+                    base - 13.,
+                    SPACE_XS,
+                    TRANSCRIPT_ROW_H,
+                    &quote_rail,
+                    vp_clip,
+                );
+            }
             for piece in row {
                 let px = x + piece.x;
+                let (face, size) = span_face(piece.style);
                 match piece.style {
-                    SpanStyle::Normal => {
-                        label(p, f, &piece.text, px, base, FONT_BODY, &ink);
-                    }
-                    SpanStyle::Bold => {
-                        label_kind(
+                    SpanStyle::Normal | SpanStyle::Bold | SpanStyle::Italic => {
+                        label_kind_clipped(
                             p,
                             f,
                             &piece.text,
                             (px, base),
-                            FONT_BODY,
-                            FaceKind::Bold,
+                            size,
+                            face,
                             &ink,
+                            vp_clip,
                         );
                     }
                     SpanStyle::Code => {
                         fill(
                             p,
-                            &round(px - 2.5, base - 12., piece.w + 5., 16., RADIUS_SM),
+                            &round(
+                                px - CODE_PAD,
+                                base - INLINE_ASCENT,
+                                piece.w + CODE_PAD * 2.,
+                                INLINE_HEIGHT,
+                                RADIUS_SM,
+                            ),
                             &inline_bg,
                         );
-                        label_kind(
+                        label_kind_clipped(
                             p,
                             f,
                             &piece.text,
                             (px, base),
-                            FONT_CODE,
-                            FaceKind::Mono,
+                            size,
+                            face,
                             &paint(mix(s.surface, s.ink, 0.94), a),
+                            vp_clip,
                         );
                     }
                     SpanStyle::Link => {
                         let link_idx = ctx.link_targets.len();
                         let hot = ui.hover == Hit::Link(link_idx);
-                        label(
+                        label_kind_clipped(
                             p,
                             f,
                             &piece.text,
-                            px,
-                            base,
-                            FONT_BODY,
+                            (px, base),
+                            size,
+                            face,
                             if hot { &hot_link_ink } else { &link_ink },
+                            vp_clip,
                         );
-                        rect(
+                        rect_clipped(
                             p,
                             px,
-                            base + 2.,
+                            base + SPACE_XS,
                             piece.w,
-                            1.,
-                            &paint(s.blue, a * if hot { 0.9 } else { 0.5 }),
+                            RULE,
+                            &paint(s.info(), a * if hot { 0.9 } else { 0.5 }),
+                            vp_clip,
                         );
                         if let Some(ref url) = piece.url {
                             ctx.link_targets.push(LinkTarget {
@@ -493,34 +697,33 @@ pub fn draw_grouped(
             if block.kind == Kind::Error && i == 0 {
                 let cx = right - 31.;
                 b.details = Some((cx, base - 5.));
-                label(
+                label_kind_clipped(
                     p,
                     f,
                     if ui.details { "Hide" } else { "Details" },
-                    cx - 18.,
-                    base,
+                    (cx - 18., base),
                     FONT_CODE,
-                    &paint(
-                        s.blue,
-                        if ui.hover == Hit::Details {
-                            a
-                        } else {
-                            a * 0.85
-                        },
-                    ),
+                    FaceKind::Regular,
+                    if ui.hover == Hit::Details {
+                        &hot_link_ink
+                    } else {
+                        &link_ink
+                    },
+                    vp_clip,
                 );
             }
         }
     }
     if overflow > 0. {
         let h = (view * view / ctx.total).max(14.);
-        rect(
+        rect_clipped(
             p,
             right + 10.,
             top + offset / overflow * (view - h),
-            2.,
+            SCROLLBAR_W,
             h,
             &paint(s.ink, a * 0.29),
+            Clip::FULL,
         );
     }
     let rows = p.pixels().as_chunks::<{ WIDTH as usize }>().0;
@@ -563,8 +766,8 @@ fn draw_waiting(p: &mut Pixmap, f: &mut Font, ui: &Ui, a: f32, right: f32, ctx: 
         format_secs(ctx.seconds, &mut sec_buf),
         right - 36.,
         base,
-        13.,
-        &paint(s.ink, a * 0.68),
+        FONT_NOTICE,
+        &paint(s.muted(), a),
     );
     for dot_i in 0..3 {
         if let Some(dot) = PathBuilder::from_circle(x + dot_i as f32 * 6., base - 4., 1.7) {
@@ -572,7 +775,7 @@ fn draw_waiting(p: &mut Pixmap, f: &mut Font, ui: &Ui, a: f32, right: f32, ctx: 
                 p,
                 &dot,
                 &paint(
-                    s.blue,
+                    s.info(),
                     a * (0.60 + 0.39 * (ctx.phase - dot_i as f32 * 1.2).cos()),
                 ),
             )
@@ -660,6 +863,72 @@ mod tests {
         );
         ui.copied_block = None;
         assert_eq!(Arc::strong_count(&text), 1);
+    }
+
+    #[test]
+    fn long_fence_identifier_keeps_copy_and_copied_targets_clear() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let now = Instant::now();
+        let mut capture = |language: &str, copied: bool| {
+            let mut style = Style::test_default();
+            style.speed = 0.;
+            style.panel_width = 420.;
+            let mut ui = Ui::new(style, now);
+            ui.insert(now, "show code");
+            ui.submitted(now);
+            ui.answered(format!("```{language}\necho hi\n```"), false);
+            let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+            let mut layout = crate::render::Layout::default();
+            layout.draw(&mut canvas, &mut f, &ui, now);
+            if copied {
+                ui.copied_block = Some(layout.copy_targets[0].text.clone());
+                layout.draw(&mut canvas, &mut f, &ui, now);
+            }
+            let target = &layout.copy_targets[0];
+            assert_eq!(target.text.as_ref(), "echo hi");
+            assert_eq!(target.w, if copied { 60. } else { 48. });
+            assert!(target.h >= MIN_TARGET);
+            let clip = Clip::from_f32(target.x, target.y, target.w, target.h);
+            let mut pixels = Vec::new();
+            for y in clip.y0..clip.y1 {
+                let start = y as usize * WIDTH as usize;
+                pixels.extend_from_slice(
+                    &canvas.pixels()[start + clip.x0 as usize..start + clip.x1 as usize],
+                );
+            }
+            pixels
+        };
+        for copied in [false, true] {
+            assert!(capture("sh", copied) == capture(&"W".repeat(128), copied));
+        }
+    }
+
+    #[test]
+    fn duplicate_code_block_copy_preserves_second_ordinal_across_reflow() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let now = Instant::now();
+        let mut style = Style::test_default();
+        style.speed = 0.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "two blocks");
+        ui.submitted(now);
+        ui.answered("```\necho hi\n```\n\n```\necho hi\n```".into(), false);
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = crate::render::Layout::default();
+        layout.draw(&mut canvas, &mut f, &ui, now);
+        assert!(layout.copy_targets.len() >= 2);
+        // Copy a fresh equal Arc pointing at the second block ordinal.
+        let second_target = &layout.copy_targets[1];
+        let second_text: Arc<str> = Arc::from(&*second_target.text);
+        let second_idx = second_target.block_idx;
+        ui.copied_block = Some(second_text);
+        ui.copied_block_idx = second_idx;
+        ui.style.panel_width = 440.;
+        layout.draw(&mut canvas, &mut f, &ui, now);
+        let got = layout.transcript_cache.as_ref().unwrap().key.copied_block;
+        assert_eq!(got, second_idx);
     }
 
     #[test]

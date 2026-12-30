@@ -1,5 +1,8 @@
 use super::{
-    tokens::{CODE_PAD, CODE_ROW_H, COPY_ICON_SIZE, FONT_BODY, FONT_CODE, TRANSCRIPT_ROW_H},
+    tokens::{
+        self, CODE_PAD, CODE_ROW_H, COPY_ICON_SIZE, FONT_BODY, FONT_CODE, SPACE_LG, SPACE_MD,
+        SPACE_SM, SPACE_XS, TRANSCRIPT_ROW_H,
+    },
     wrap_bounded,
 };
 use crate::{
@@ -7,6 +10,31 @@ use crate::{
     format::{DocBlock, SpanStyle, StyledSpan},
 };
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
+
+// Shared by fresh layout, history reflow and painting. Keep the optical insets
+// independent of the shape radii and the type's baseline independent of size.
+pub(super) mod metrics {
+    use super::{SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS};
+    pub const TURN_GAP: f32 = SPACE_LG + SPACE_XS;
+    pub const BLOCK_GAP: f32 = SPACE_MD + SPACE_XS;
+    pub const QUESTION_PAD_X: f32 = 13.;
+    pub const QUESTION_PAD_Y: f32 = SPACE_LG / 2.;
+    pub const CODE_OUTSET: f32 = SPACE_LG / 2.;
+    pub const CODE_BOTTOM_PAD: f32 = SPACE_MD + SPACE_XS;
+    pub const CODE_HEADER_BASE: f32 = 16.5;
+    pub const CODE_COPY_WIDTH: f32 = 48.;
+    pub const CODE_COPIED_WIDTH: f32 = CODE_COPY_WIDTH + SPACE_LG;
+    pub const CODE_BASE: f32 = 13.;
+    pub const INLINE_ASCENT: f32 = 12.2;
+    pub const INLINE_HEIGHT: f32 = 16.5;
+    // One threshold for choosing a presentation and sizing the actual grid.
+    pub const TABLE_COL_MIN: f32 = 100.;
+    pub const TABLE_CELL_INSET: f32 = SPACE_SM;
+    pub const TABLE_GUTTER: f32 = 2. * TABLE_CELL_INSET + SPACE_XS;
+    pub const TABLE_RULE_Y: f32 = 3.;
+}
+use metrics::*;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
@@ -28,25 +56,35 @@ pub struct SpanPiece {
     pub w: f32,
 }
 
+pub(super) struct TableMeta {
+    pub header_rows: usize,
+    pub row_seps: Vec<usize>,
+    pub stacked: bool,
+}
+
 pub struct Block {
     pub kind: Kind,
     pub rows: Vec<Vec<SpanPiece>>,
+    pub(super) row_quotes: Vec<bool>,
+    pub(super) table: Option<TableMeta>,
     pub(super) code_lines: Vec<std::ops::Range<usize>>,
+    pub(super) code_lang: Option<Arc<str>>,
     pub raw_text: Option<Arc<str>>,
     pub width: f32,
     pub top: f32,
 }
 
 impl Block {
-    pub const COPY_GAP: f32 = 2.;
+    pub const COPY_GAP: f32 = SPACE_XS;
     pub const COPY_SIZE: f32 = COPY_ICON_SIZE;
+    pub const CODE_HEADER_H: f32 = Self::COPY_SIZE + SPACE_XS;
     pub fn history_gap(&self, index: usize) -> f32 {
         if self.kind == Kind::CopyButton {
             Self::COPY_GAP
         } else if index <= 1 {
-            14.
+            TURN_GAP
         } else {
-            10.
+            BLOCK_GAP
         }
     }
 
@@ -58,7 +96,10 @@ impl Block {
         let button = Block {
             kind: Kind::CopyButton,
             rows: Vec::new(),
+            row_quotes: Vec::new(),
+            table: None,
             code_lines: Vec::new(),
+            code_lang: None,
             raw_text: Some(Arc::from(text)),
             width: Self::COPY_SIZE,
             top: *top,
@@ -69,9 +110,14 @@ impl Block {
     pub fn height(&self) -> f32 {
         match self.kind {
             Kind::CopyButton => Self::COPY_SIZE,
-            Kind::Question => self.rows.len() as f32 * TRANSCRIPT_ROW_H + 12.,
-            Kind::CodeBlock => self.code_lines.len() as f32 * CODE_ROW_H + 30.,
-            _ => self.rows.len() as f32 * TRANSCRIPT_ROW_H,
+            Kind::Question => self.rows.len() as f32 * TRANSCRIPT_ROW_H + 2. * QUESTION_PAD_Y,
+            Kind::CodeBlock => {
+                self.code_lines.len() as f32 * CODE_ROW_H + Self::CODE_HEADER_H + CODE_BOTTOM_PAD
+            }
+            _ => {
+                let extra = if self.table.is_some() { SPACE_MD } else { 0. };
+                self.rows.len() as f32 * TRANSCRIPT_ROW_H + extra
+            }
         }
     }
     #[cfg(test)]
@@ -104,7 +150,15 @@ fn plain_rows(
     (rows, width, truncated)
 }
 
+fn is_code_break_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t' | '/' | '_' | ',' | '(' | ')' | '.' | ':' | ';' | '-' | '=' | '|' | '&'
+    )
+}
+
 // Keep one shared code string. Only visible byte ranges need painting.
+// Prefer delimiter/token breaks in the last 40% of the line before hard grapheme wrap.
 fn code_rows(
     f: &mut Font,
     code: &str,
@@ -116,62 +170,160 @@ fn code_rows(
     }
     let scale = FONT_CODE / f.em;
     let mut rows = Vec::new();
-    let mut start = 0;
-    let mut used = 0.;
-    for (i, ch) in code.char_indices() {
-        if ch == '\n' {
-            rows.push(start..i);
+    let mut line_start = 0usize;
+    let mut used = 0_f32;
+    let mut last_break: Option<(usize, f32)> = None; // (byte_end_after_break, width_at_break)
+    let iter = code.grapheme_indices(true);
+
+    for (i, g) in iter {
+        if g == "\n" || g == "\r\n" {
+            rows.push(line_start..i);
             if rows.len() >= max_rows {
-                return (rows, i + 1 < code.len());
+                return (rows, i + g.len() < code.len());
             }
-            start = i + 1;
+            line_start = i + g.len();
             used = 0.;
+            last_break = None;
             continue;
         }
-        let w = f.advance_kind(ch, FaceKind::Mono) * scale;
-        if used + w > max_w && start < i {
-            rows.push(start..i);
+        let w: f32 = g
+            .chars()
+            .map(|ch| f.advance_kind(ch, FaceKind::Mono) * scale)
+            .sum();
+        if used + w > max_w && line_start < i {
+            let cut = if let Some((bp, bw)) = last_break
+                && bp > line_start
+                && bp <= i
+                && bw >= max_w * 0.58
+            {
+                bp
+            } else {
+                i
+            };
+            rows.push(line_start..cut);
             if rows.len() >= max_rows {
                 return (rows, true);
             }
-            start = i;
-            used = 0.;
+            line_start = cut;
+            // Measure remaining slice from `cut` through current grapheme `g`.
+            used = code[cut..i + g.len()]
+                .chars()
+                .map(|ch| f.advance_kind(ch, FaceKind::Mono) * scale)
+                .sum();
+            last_break = None;
+            if g.chars().all(is_code_break_char) {
+                last_break = Some((i + g.len(), used));
+            }
+            continue;
         }
         used += w;
+        if g.chars().all(is_code_break_char) {
+            last_break = Some((i + g.len(), used));
+        }
     }
-    if start < code.len() || rows.is_empty() {
-        rows.push(start..code.len());
+    if line_start < code.len() || rows.is_empty() {
+        rows.push(line_start..code.len());
     }
     (rows, false)
 }
 
-fn span_face(style: SpanStyle) -> (FaceKind, f32) {
+pub(super) fn span_face(style: SpanStyle) -> (FaceKind, f32) {
     match style {
         SpanStyle::Bold => (FaceKind::Bold, FONT_BODY),
+        SpanStyle::Italic => (FaceKind::Italic, FONT_BODY),
         SpanStyle::Code => (FaceKind::Mono, FONT_CODE),
         SpanStyle::Normal | SpanStyle::Link => (FaceKind::Regular, FONT_BODY),
     }
 }
 
-fn styled_rows(
+fn is_closing_punct(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(
+        chars.next(),
+        Some('.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '…')
+    )
+}
+
+/// Detect list or blockquote prefix on the first plain span of a paragraph line,
+/// returning `(hanging_indent_px, is_blockquote)`.
+fn detect_line_prefix(f: &mut Font, text: &str, max_w: f32) -> (f32, bool) {
+    let scale = FONT_BODY / f.em;
+    let measure = |f: &mut Font, s: &str| -> f32 {
+        s.chars()
+            .map(|c| f.advance_kind(c, FaceKind::Regular) * scale)
+            .sum()
+    };
+    if text.starts_with("› ") {
+        return (measure(f, "› ").min(max_w * 0.25), true);
+    }
+    let spaces = text.bytes().take_while(|&b| b == b' ').count();
+    let after = &text[spaces..];
+    if after.starts_with("• ") {
+        let prefix = &text[..spaces + "• ".len()];
+        return (measure(f, prefix).min(max_w * 0.45), false);
+    }
+    let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && after[digits..].starts_with(". ") {
+        let prefix = &text[..spaces + digits + 2];
+        return (measure(f, prefix).min(max_w * 0.45), false);
+    }
+    (0., false)
+}
+
+fn measure_span_text(f: &mut Font, text: &str, style: SpanStyle) -> f32 {
+    let (kind, size) = span_face(style);
+    let scale = size / f.em;
+    text.chars().map(|c| f.advance_kind(c, kind) * scale).sum()
+}
+
+/// Compute trailing closing punctuation width attached immediately after `span_idx`
+/// so punctuation like `.` after `[docs](...)` never wraps orphaned onto a new line.
+fn attached_punct_width(
+    f: &mut Font,
+    spans: &[StyledSpan],
+    span_idx: usize,
+    para_is_last: bool,
+) -> f32 {
+    if !para_is_last {
+        return 0.;
+    }
+    let Some(next) = spans.get(span_idx + 1) else {
+        return 0.;
+    };
+    let head = next.text.split([' ', '\n']).next().unwrap_or("");
+    if !head.is_empty() && is_closing_punct(head) {
+        measure_span_text(f, head, next.style)
+    } else {
+        0.
+    }
+}
+
+pub(super) fn styled_rows(
     f: &mut Font,
     spans: &[StyledSpan],
     max_w: f32,
     budget: usize,
-) -> (Vec<Vec<SpanPiece>>, f32, usize, bool) {
+) -> (Vec<Vec<SpanPiece>>, Vec<bool>, f32, usize, bool) {
     let mut rows: Vec<Vec<SpanPiece>> = Vec::new();
+    let mut row_quotes: Vec<bool> = Vec::new();
     let mut current: Vec<SpanPiece> = Vec::new();
     let mut x = 0_f32;
     let mut longest = 0_f32;
     let mut used_cost = 0usize;
     let mut truncated = false;
+    let mut line_indent = 0_f32;
+    let mut line_quote = false;
+    let mut at_para_start = true;
 
     let flush_row = |f: &mut Font,
                      rows: &mut Vec<Vec<SpanPiece>>,
+                     row_quotes: &mut Vec<bool>,
                      current: &mut Vec<SpanPiece>,
                      x: &mut f32,
                      longest: &mut f32,
-                     used_cost: &mut usize| {
+                     used_cost: &mut usize,
+                     next_indent: f32,
+                     quote: bool| {
         if let Some(last) = current.last_mut() {
             let trimmed = last.text.trim_end_matches(' ');
             if trimmed.len() < last.text.len() {
@@ -185,10 +337,11 @@ fn styled_rows(
         *longest = (*longest).max(end_x);
         *used_cost += current.len().max(1);
         rows.push(std::mem::take(current));
-        *x = 0.;
+        row_quotes.push(quote);
+        *x = next_indent;
     };
 
-    'outer: for span in spans {
+    'outer: for (span_idx, span) in spans.iter().enumerate() {
         let (kind, size) = span_face(span.style);
         let scale = size / f.em;
         let pad = if span.style == SpanStyle::Code {
@@ -196,23 +349,58 @@ fn styled_rows(
         } else {
             0.
         };
-        for (line_idx, para) in span.text.split('\n').enumerate() {
+        let paras: Vec<&str> = span.text.split('\n').collect();
+        let para_count = paras.len();
+        for (line_idx, para) in paras.into_iter().enumerate() {
             if line_idx > 0 {
                 flush_row(
                     f,
                     &mut rows,
+                    &mut row_quotes,
                     &mut current,
                     &mut x,
                     &mut longest,
                     &mut used_cost,
+                    0.,
+                    line_quote,
                 );
                 if used_cost >= budget {
                     truncated = true;
                     break 'outer;
                 }
+                line_indent = 0.;
+                line_quote = false;
+                at_para_start = true;
             }
-            for word in para.split_inclusive(' ') {
-                let mut word_w = if word.trim().is_empty() { 0. } else { pad * 2. };
+            if at_para_start && !para.is_empty() {
+                let (ind, qt) = detect_line_prefix(f, para, max_w);
+                line_indent = ind;
+                line_quote = qt;
+                at_para_start = false;
+                if qt {
+                    x = ind;
+                }
+            }
+            let para = if line_quote && para.starts_with("› ") {
+                &para["› ".len()..]
+            } else {
+                para
+            };
+            let is_last_para = line_idx + 1 == para_count;
+            let words: Vec<&str> = para.split_inclusive(' ').collect();
+            let word_count = words.len();
+            for (word_idx, word) in words.into_iter().enumerate() {
+                let is_last_word = is_last_para && word_idx + 1 == word_count;
+                let punct_extra = if is_last_word && !word.ends_with(' ') {
+                    attached_punct_width(f, spans, span_idx, is_last_para)
+                } else {
+                    0.
+                };
+                let mut word_w = if word.trim().is_empty() {
+                    0.
+                } else {
+                    pad * 2. + punct_extra
+                };
                 for c in word.chars() {
                     word_w += f.advance_kind(c, kind) * scale;
                     if x + word_w > max_w {
@@ -223,27 +411,33 @@ fn styled_rows(
                     flush_row(
                         f,
                         &mut rows,
+                        &mut row_quotes,
                         &mut current,
                         &mut x,
                         &mut longest,
                         &mut used_cost,
+                        line_indent,
+                        line_quote,
                     );
                     if used_cost >= budget {
                         truncated = true;
                         break 'outer;
                     }
                 }
-                let start_x = x + if span.style == SpanStyle::Code {
-                    pad
-                } else {
-                    0.
-                };
+                let is_code = span.style == SpanStyle::Code;
+                let trailing_pad = if is_code { pad } else { 0. };
+                let start_x = x + trailing_pad;
                 let mut piece_text = String::new();
                 let mut piece_w = 0_f32;
                 let mut cur_x = start_x;
-                for ch in word.chars() {
-                    let w = f.advance_kind(ch, kind) * scale;
-                    if cur_x + w > max_w && (!current.is_empty() || !piece_text.is_empty()) {
+                for grapheme in word.graphemes(true) {
+                    let w: f32 = grapheme
+                        .chars()
+                        .map(|ch| f.advance_kind(ch, kind) * scale)
+                        .sum();
+                    if cur_x + w + trailing_pad > max_w
+                        && (!current.is_empty() || !piece_text.is_empty())
+                    {
                         if !piece_text.is_empty() {
                             current.push(SpanPiece {
                                 text: std::mem::take(&mut piece_text),
@@ -256,35 +450,37 @@ fn styled_rows(
                         flush_row(
                             f,
                             &mut rows,
+                            &mut row_quotes,
                             &mut current,
                             &mut x,
                             &mut longest,
                             &mut used_cost,
+                            line_indent,
+                            line_quote,
                         );
                         if used_cost >= budget {
                             truncated = true;
                             break 'outer;
                         }
-                        cur_x = if span.style == SpanStyle::Code {
-                            pad
-                        } else {
-                            0.
-                        };
+                        cur_x = line_indent + trailing_pad;
                         piece_w = 0.;
+                        if grapheme == " " {
+                            continue;
+                        }
                     }
                     cur_x += w;
                     piece_w += w;
-                    piece_text.push(ch);
+                    piece_text.push_str(grapheme);
                 }
                 if !piece_text.is_empty() {
                     let px = cur_x - piece_w;
-                    if span.style != SpanStyle::Code
-                        && let Some(last) = current
-                            .last_mut()
-                            .filter(|last| last.style == span.style && last.url == span.url)
-                    {
+                    let can_merge = current
+                        .last()
+                        .is_some_and(|last| last.style == span.style && last.url == span.url);
+                    if can_merge && let Some(last) = current.last_mut() {
                         last.text.push_str(&piece_text);
                         last.w += piece_w;
+                        x = last.x + last.w + trailing_pad;
                     } else {
                         current.push(SpanPiece {
                             text: piece_text,
@@ -293,13 +489,8 @@ fn styled_rows(
                             x: px,
                             w: piece_w,
                         });
+                        x = cur_x + trailing_pad;
                     }
-                    x = cur_x
-                        + if span.style == SpanStyle::Code {
-                            pad
-                        } else {
-                            0.
-                        };
                 }
             }
         }
@@ -308,22 +499,229 @@ fn styled_rows(
         flush_row(
             f,
             &mut rows,
+            &mut row_quotes,
             &mut current,
             &mut x,
             &mut longest,
             &mut used_cost,
+            0.,
+            line_quote,
         );
     }
-    (rows, longest.ceil(), used_cost, truncated)
+    (rows, row_quotes, longest.ceil(), used_cost, truncated)
+}
+
+fn build_table_block(
+    f: &mut Font,
+    headers: &[String],
+    body_rows: &[Vec<String>],
+    top: f32,
+    max_w: f32,
+    budget: usize,
+) -> (Block, usize, bool) {
+    let cols = headers
+        .len()
+        .max(body_rows.iter().map(Vec::len).max().unwrap_or(0));
+    if cols == 0 {
+        return (
+            Block {
+                kind: Kind::Answer,
+                rows: Vec::new(),
+                row_quotes: Vec::new(),
+                table: None,
+                code_lines: Vec::new(),
+                code_lang: None,
+                raw_text: None,
+                width: 0.,
+                top,
+            },
+            0,
+            false,
+        );
+    }
+    let minimum = cols as f32 * TABLE_COL_MIN;
+    let stacked = minimum > max_w;
+    let mut out_rows: Vec<Vec<SpanPiece>> = Vec::new();
+    let mut row_seps: Vec<usize> = Vec::new();
+    let mut truncated = false;
+    let mut header_rows = 0usize;
+
+    if stacked {
+        // A streaming table may have a delimiter row but no data yet. Keep
+        // its headings visible in the same order as the first stacked record.
+        for ri in 0..body_rows.len().max(1) {
+            let record = body_rows.get(ri);
+            for ci in 0..cols {
+                if out_rows.len() >= budget {
+                    truncated = true;
+                    break;
+                }
+                let key = headers.get(ci).map(String::as_str).unwrap_or("");
+                let mut spans = Vec::with_capacity(2);
+                if !key.is_empty() {
+                    spans.push(StyledSpan {
+                        text: if record.is_some() {
+                            format!("{key}: ")
+                        } else {
+                            key.to_owned()
+                        },
+                        style: SpanStyle::Bold,
+                        url: None,
+                    });
+                }
+                if let Some(val) = record.and_then(|r| r.get(ci)) {
+                    spans.push(StyledSpan {
+                        text: val.clone(),
+                        style: SpanStyle::Normal,
+                        url: None,
+                    });
+                }
+                let (wrapped, _, _, _, cut) =
+                    styled_rows(f, &spans, max_w - SPACE_MD, budget - out_rows.len());
+                out_rows.extend(wrapped);
+                if cut {
+                    truncated = true;
+                    break;
+                }
+            }
+            if truncated {
+                break;
+            }
+            if ri + 1 < body_rows.len() && !out_rows.is_empty() {
+                row_seps.push(out_rows.len());
+            }
+        }
+    } else {
+        // Reserve each column's minimum *before* fitting large cells. Sharing
+        // only the spare width keeps a long URL from collapsing its neighbours.
+        let mut col_w = vec![TABLE_COL_MIN; cols];
+        let measure_cell = |f: &mut Font, s: &str, style: SpanStyle| {
+            measure_span_text(f, s, style) + TABLE_GUTTER + SPACE_XS
+        };
+        for (ci, h) in headers.iter().enumerate() {
+            col_w[ci] = col_w[ci].max(measure_cell(f, h, SpanStyle::Bold));
+        }
+        for r in body_rows {
+            for (ci, c) in r.iter().enumerate() {
+                col_w[ci] = col_w[ci].max(measure_cell(f, c, SpanStyle::Normal));
+            }
+        }
+        let requested: f32 = col_w.iter().sum();
+        if requested > max_w {
+            let scale = (max_w - minimum) / (requested - minimum);
+            for width in &mut col_w {
+                *width = TABLE_COL_MIN + (*width - TABLE_COL_MIN) * scale;
+            }
+        }
+        let mut col_x = Vec::with_capacity(cols);
+        let mut acc = 0_f32;
+        for &w in &col_w {
+            col_x.push(acc);
+            acc += w;
+        }
+
+        let push_grid_row = |f: &mut Font,
+                             cells: &[String],
+                             style: SpanStyle,
+                             out_rows: &mut Vec<Vec<SpanPiece>>|
+         -> bool {
+            let mut per_col: Vec<Vec<Vec<SpanPiece>>> = Vec::with_capacity(cols);
+            let mut max_lines = 1usize;
+            let mut cell_cut = false;
+            for (ci, &cw) in col_w.iter().enumerate() {
+                let text = cells.get(ci).map(String::as_str).unwrap_or("");
+                let sp = [StyledSpan {
+                    text: text.to_owned(),
+                    style,
+                    url: None,
+                }];
+                let (wrapped, _, _, _, cut) = styled_rows(
+                    f,
+                    &sp,
+                    cw - TABLE_GUTTER,
+                    budget.saturating_sub(out_rows.len()).max(1),
+                );
+                cell_cut |= cut;
+                max_lines = max_lines.max(wrapped.len());
+                per_col.push(wrapped);
+            }
+            if out_rows.len() + max_lines > budget {
+                return true;
+            }
+            for li in 0..max_lines {
+                let mut row_pieces = Vec::new();
+                for (ci, col_lines) in per_col.iter().enumerate() {
+                    if let Some(pieces) = col_lines.get(li) {
+                        for piece in pieces {
+                            let mut shifted = piece.clone();
+                            shifted.x += col_x[ci] + TABLE_CELL_INSET;
+                            row_pieces.push(shifted);
+                        }
+                    }
+                }
+                out_rows.push(row_pieces);
+            }
+            cell_cut
+        };
+
+        if !headers.is_empty() {
+            truncated = push_grid_row(f, headers, SpanStyle::Bold, &mut out_rows);
+            header_rows = out_rows.len();
+        }
+        if !truncated {
+            for (ri, r) in body_rows.iter().enumerate() {
+                if push_grid_row(f, r, SpanStyle::Normal, &mut out_rows) {
+                    truncated = true;
+                    break;
+                }
+                if ri + 1 < body_rows.len() {
+                    row_seps.push(out_rows.len());
+                }
+            }
+        }
+    }
+
+    let cost = out_rows.len().max(1);
+    (
+        Block {
+            kind: Kind::Answer,
+            rows: out_rows,
+            row_quotes: Vec::new(),
+            table: Some(TableMeta {
+                header_rows,
+                row_seps,
+                stacked,
+            }),
+            code_lines: Vec::new(),
+            code_lang: None,
+            raw_text: None,
+            width: max_w,
+            top,
+        },
+        cost,
+        truncated,
+    )
 }
 
 // Bound work before Markdown parsing, including inputs made mostly of newlines.
+// On 64 KiB byte truncation, step back slightly to a word/line boundary when possible.
 fn display_prefix(text: &str) -> &str {
-    let prefix = &text[..text.floor_char_boundary(text.len().min(64 * 1024))];
-    let end = prefix
-        .match_indices('\n')
-        .nth(1023)
-        .map_or(prefix.len(), |(i, _)| i);
+    let raw_limit = 64 * 1024;
+    let mut prefix = &text[..text.floor_char_boundary(text.len().min(raw_limit))];
+    if prefix.len() < text.len() {
+        let search_from = prefix.floor_char_boundary(prefix.len().saturating_sub(128));
+        if let Some(rel) = prefix[search_from..].rfind(['\n', ' ']) {
+            let candidate = search_from + rel;
+            if candidate > 0 {
+                prefix = prefix[..candidate].trim_end_matches([' ', '\n']);
+            }
+        }
+    }
+    let end = match prefix.match_indices('\n').nth(1023) {
+        Some((i, _)) if i + 1 == prefix.len() && prefix.len() == text.len() => prefix.len(),
+        Some((i, _)) => i,
+        None => prefix.len(),
+    };
     &prefix[..end]
 }
 
@@ -332,7 +730,7 @@ pub fn block_cost(block: &Block) -> usize {
 }
 
 pub fn wrap_widths(panel_width: f32) -> (f32, f32, f32) {
-    let panel_w = panel_width.clamp(420., 580.);
+    let panel_w = tokens::panel_width(panel_width);
     let prose = (panel_w - 64.).clamp(240., 456.);
     let code = (panel_w - 86.).clamp(220., 434.);
     let question = (panel_w - 160.).clamp(200., 360.);
@@ -370,16 +768,19 @@ pub fn build_doc_blocks_with_width(
             break;
         }
         if !out.is_empty() {
-            top += 10.;
+            top += BLOCK_GAP;
         }
         let (block, cost, cut) = match doc {
             DocBlock::Prose(spans) => {
-                let (rows, width, cost, cut) = styled_rows(f, &spans, prose_w, budget);
+                let (rows, row_quotes, width, cost, cut) = styled_rows(f, &spans, prose_w, budget);
                 (
                     Block {
                         kind: Kind::Answer,
                         rows,
+                        row_quotes,
+                        table: None,
                         code_lines: Vec::new(),
+                        code_lang: None,
                         raw_text: None,
                         width,
                         top,
@@ -388,14 +789,17 @@ pub fn build_doc_blocks_with_width(
                     cut,
                 )
             }
-            DocBlock::CodeBlock { code, .. } => {
+            DocBlock::CodeBlock { code, lang } => {
                 let (lines, cut) = code_rows(f, &code, code_w, budget);
                 let cost = lines.len();
                 (
                     Block {
                         kind: Kind::CodeBlock,
                         rows: Vec::new(),
+                        row_quotes: Vec::new(),
+                        table: None,
                         code_lines: lines,
+                        code_lang: lang,
                         raw_text: Some(code),
                         width: code_w,
                         top,
@@ -403,6 +807,9 @@ pub fn build_doc_blocks_with_width(
                     cost,
                     cut,
                 )
+            }
+            DocBlock::Table { headers, rows } => {
+                build_table_block(f, &headers, &rows, top, prose_w, budget)
             }
         };
         budget = budget.saturating_sub(cost);
@@ -414,7 +821,7 @@ pub fn build_doc_blocks_with_width(
         }
     }
     if truncated {
-        top += 10.;
+        top += BLOCK_GAP;
         let note = build_plain_block_with_width(
             f,
             Kind::Details,
@@ -430,7 +837,10 @@ pub fn build_doc_blocks_with_width(
         let b = Block {
             kind: Kind::Answer,
             rows,
+            row_quotes: Vec::new(),
+            table: None,
             code_lines: Vec::new(),
+            code_lang: None,
             raw_text: None,
             width,
             top,
@@ -497,7 +907,10 @@ fn build_plain_block_inner(
     Block {
         kind,
         rows,
+        row_quotes: Vec::new(),
+        table: None,
         code_lines: Vec::new(),
+        code_lang: None,
         raw_text: None,
         width,
         top,
@@ -561,6 +974,126 @@ mod tests {
         assert_eq!(single_nl.len(), 1);
         assert_eq!(&"\n"[single_nl[0].clone()], "");
     }
+    #[test]
+    fn link_trailing_punctuation_stays_attached_instead_of_orphaning() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let md =
+            "Here is **bold**, *italic*, `inline_code_token`, and [docs](https://example.com).";
+        let (blocks, _) = build_doc_blocks_with_width(&mut f, md, 0., 356., 334.);
+        let texts: Vec<String> = blocks[0].row_texts().collect();
+        assert!(
+            texts.iter().all(|row| row.trim() != "."),
+            "period orphaned on its own row: {texts:?}"
+        );
+    }
+    #[test]
+    fn nested_list_and_blockquote_carry_indent_and_quote_flags() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let md = "    • Level 6 with enough words to wrap across multiple lines cleanly inside the overlay";
+        let (blocks, _) = build_doc_blocks_with_width(&mut f, md, 0., 320., 300.);
+        assert!(blocks[0].rows.len() >= 2);
+        assert!(
+            blocks[0].rows[1][0].x > 10.,
+            "wrapped nested list line lost hanging indent: {}",
+            blocks[0].rows[1][0].x
+        );
+
+        let bq = "> This is a long quoted passage that wraps across multiple lines inside the overlay viewport.";
+        let (bq_blocks, _) = build_doc_blocks_with_width(&mut f, bq, 0., 320., 300.);
+        assert!(bq_blocks[0].rows.len() >= 2);
+        assert!(bq_blocks[0].row_quotes.iter().all(|&q| q));
+    }
+    #[test]
+    fn over_64k_truncation_steps_back_to_word_boundary() {
+        let long = "Long streaming output line with some words. ".repeat(1600);
+        let p = display_prefix(&long);
+        assert!(p.len() <= 64 * 1024);
+        assert!(
+            p.ends_with("streaming"),
+            "expected clean word boundary, got tail: {:?}",
+            &p[p.len() - 20..]
+        );
+        assert!(long.as_bytes()[p.len()].is_ascii_whitespace());
+    }
+    #[test]
+    fn markdown_table_produces_structured_table_block() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let md = "| Name | Role |\n|---|---|\n| Alice | Admin |\n| Bob | User |";
+        let (blocks, _) = build_doc_blocks_with_width(&mut f, md, 0., 456., 434.);
+        assert!(blocks[0].table.is_some());
+        assert!(!blocks[0].table.as_ref().unwrap().stacked);
+        let (narrow, _) = build_doc_blocks_with_width(
+            &mut f,
+            "| A | B | C | D | E | F |\n|---|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 | 6 |",
+            0.,
+            356.,
+            334.,
+        );
+        assert!(narrow[0].table.as_ref().unwrap().stacked);
+    }
+    #[test]
+    fn table_breakpoint_reserves_each_column_even_with_a_long_endpoint() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let md = format!(
+            "| Provider | Endpoint | Auth | Status |\n|---|---|---|---|\n| Local | https://example.org/{} | Keyring | Ready |",
+            "long".repeat(32)
+        );
+        for panel in [420., 463., 464., 520., 580.] {
+            let (prose, code, _) = wrap_widths(panel);
+            let (blocks, _) = build_doc_blocks_with_width(&mut f, &md, 0., prose, code);
+            let block = &blocks[0];
+            let table = block.table.as_ref().unwrap();
+            assert_eq!(table.stacked, panel < 464.);
+            assert!(
+                block
+                    .rows
+                    .iter()
+                    .flatten()
+                    .all(|p| p.x + p.w <= prose + 0.01)
+            );
+            if table.stacked {
+                assert!(block.row_texts().any(|line| line.starts_with("Endpoint:")));
+            } else {
+                assert_eq!(table.header_rows, 1);
+                let header = &block.rows[0];
+                assert_eq!(header.len(), 4);
+                for pair in header.windows(2) {
+                    assert!(pair[1].x - pair[0].x >= 99.99);
+                }
+                assert!(prose - header.last().unwrap().x + header[0].x >= 99.99);
+            }
+        }
+    }
+
+    #[test]
+    fn stacked_table_shows_headers_while_waiting_for_the_first_record() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let md = "| Provider | Endpoint | Model | Auth | Status |\n|---|---|---|---|---|";
+        let (blocks, _) = build_doc_blocks_with_width(&mut f, md, 0., 456., 434.);
+        assert!(blocks[0].table.as_ref().unwrap().stacked);
+        assert_eq!(
+            blocks[0].row_texts().collect::<Vec<_>>(),
+            ["Provider", "Endpoint", "Model", "Auth", "Status"]
+        );
+    }
+
+    #[test]
+    fn grid_reports_truncation_when_the_last_cell_exhausts_the_budget() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let headers = ["Name".into(), "Description".into()];
+        let rows = [vec!["Local".into(), "long description ".repeat(8)]];
+        let (table, cost, truncated) = build_table_block(&mut f, &headers, &rows, 0., 356., 2);
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(cost, 2);
+        assert!(truncated);
+    }
+
     #[test]
     fn wrap_widths_scale_for_narrow_panel() {
         assert_eq!(wrap_widths(520.), (456., 434., 360.));

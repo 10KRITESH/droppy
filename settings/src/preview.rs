@@ -158,7 +158,7 @@ pub enum IpcOutcome {
 
 fn parse_ipc_outcome(bytes: &[u8]) -> Result<IpcOutcome> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(IpcOutcome::Applied);
+        bail!("Empty IPC response from toggle");
     }
     let v = serde_json::from_slice::<serde_json::Value>(bytes)
         .context("Invalid response from toggle")?;
@@ -166,6 +166,13 @@ fn parse_ipc_outcome(bytes: &[u8]) -> Result<IpcOutcome> {
         Some("ok") => Ok(IpcOutcome::Applied),
         Some("not_running") => Ok(IpcOutcome::NotRunning),
         Some("busy") => bail!("droppy is busy"),
+        Some("error") => {
+            let reason = v
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Invalid configuration");
+            bail!("{reason}");
+        }
         Some(other) => bail!("Unexpected response status from toggle: {other}"),
         None => bail!("Missing status in response from toggle"),
     }
@@ -339,7 +346,12 @@ pub fn key_status(key_name: &str) -> Result<KeyState> {
 }
 
 pub fn key_store(key_name: &str, secret: &str) -> Result<(bool, String)> {
-    let input = zeroize::Zeroizing::new(serde_json::to_vec(&KeyStoreReq { key_name, secret })?);
+    let cap = key_name
+        .len()
+        .saturating_add(secret.len().saturating_mul(2))
+        .saturating_add(128);
+    let mut input = zeroize::Zeroizing::new(Vec::with_capacity(cap));
+    serde_json::to_writer(&mut *input, &KeyStoreReq { key_name, secret })?;
     let bytes = run_overlay(
         &["--key-store"],
         Some(&input),
@@ -530,8 +542,14 @@ mod tests {
                 .to_string()
                 .contains("busy")
         );
-        assert_eq!(parse_ipc_outcome(b"").unwrap(), IpcOutcome::Applied);
-        assert_eq!(parse_ipc_outcome(b"  \n").unwrap(), IpcOutcome::Applied);
+        assert!(parse_ipc_outcome(b"").is_err());
+        assert!(parse_ipc_outcome(b"  \n").is_err());
+        assert!(
+            parse_ipc_outcome(br#"{"status":"error","reason":"Invalid config"}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid config")
+        );
         assert!(parse_ipc_outcome(b"{bad").is_err());
     }
 

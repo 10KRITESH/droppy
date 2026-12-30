@@ -1,5 +1,32 @@
 use super::*;
 
+fn init_compose_state() -> Option<xkb::compose::State> {
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let user_locale = std::env::var_os("LC_ALL")
+        .or_else(|| std::env::var_os("LC_CTYPE"))
+        .or_else(|| std::env::var_os("LANG"));
+    let mut table = None;
+    for loc in [
+        user_locale.as_deref(),
+        Some(std::ffi::OsStr::new("en_US.UTF-8")),
+        Some(std::ffi::OsStr::new("C")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(t) =
+            xkb::compose::Table::new_from_locale(&ctx, loc, xkb::compose::COMPILE_NO_FLAGS)
+        {
+            table = Some(t);
+            break;
+        }
+    }
+    Some(xkb::compose::State::new(
+        &table?,
+        xkb::compose::STATE_NO_FLAGS,
+    ))
+}
+
 fn read_keymap(file: File, size: u32) -> Option<xkb::State> {
     if !(2..16 * 1024 * 1024).contains(&size) {
         return None;
@@ -53,6 +80,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             } => {
                 st.repeat = None;
                 st.keyboard = read_keymap(File::from(fd), size);
+                st.compose = st.keyboard.as_ref().and_then(|_| init_compose_state());
             }
             Modifiers {
                 mods_depressed,
@@ -80,7 +108,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 st.repeat = repeat.then(|| (key, Instant::now() + st.repeat_delay));
             }
             Key { key, .. } if st.repeat.is_some_and(|v| v.0 == key) => st.repeat = None,
-            Leave { .. } => st.repeat = None,
+            Leave { .. } => {
+                st.repeat = None;
+                if let Some(c) = &mut st.compose {
+                    c.reset();
+                }
+            }
             _ => {}
         }
     }
@@ -114,6 +147,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             Leave { .. } => {
                 st.scroll_accum = 0.;
                 st.saw_value120 = false;
+                st.pending_axis = None;
                 st.reset_pointer_interaction();
             }
             AxisValue120 {
@@ -121,6 +155,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 value120,
             } => {
                 st.saw_value120 = true;
+                st.pending_axis = None;
                 // 120 units = 1 wheel detent (~30 legacy scroll units = 3 lines).
                 let lines = scroll_lines(&mut st.scroll_accum, value120 as f64 / 4.);
                 if lines != 0 {
@@ -132,19 +167,28 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 value,
                 ..
             } if !st.saw_value120 => {
-                let lines = scroll_lines(&mut st.scroll_accum, value);
-                if lines != 0 {
-                    st.scroll(lines);
-                }
+                // Defer legacy Axis until Frame so an AxisValue120 arriving later
+                // in the same pointer frame supersedes it without double-scrolling.
+                st.pending_axis = Some(st.pending_axis.unwrap_or(0.) + value);
             }
             AxisStop {
                 axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
                 ..
             } => {
                 st.scroll_accum = 0.;
+                st.pending_axis = None;
             }
             Frame => {
+                if !st.saw_value120
+                    && let Some(value) = st.pending_axis.take()
+                {
+                    let lines = scroll_lines(&mut st.scroll_accum, value);
+                    if lines != 0 {
+                        st.scroll(lines);
+                    }
+                }
                 st.saw_value120 = false;
+                st.pending_axis = None;
             }
             Button {
                 button: 0x110,

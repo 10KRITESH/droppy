@@ -492,6 +492,7 @@ impl Session {
     }
 
     pub fn send_with_image(&mut self, prompt: &str, image_b64: String) -> Result<()> {
+        let secret_img = Zeroizing::new(image_b64);
         if !self.provider_kind().supports_images() {
             bail!(
                 "{} does not support in-memory image attachments yet",
@@ -499,9 +500,9 @@ impl Session {
             );
         }
         match self {
-            Self::Agy(job) => job.send_with_image(prompt, image_b64),
-            Self::Pi(pi) => pi.send_inner(prompt, Some(Zeroizing::new(image_b64))),
-            Self::Stream(s) => s.send_inner(prompt, Some(Zeroizing::new(image_b64))),
+            Self::Agy(job) => job.send_with_image(prompt, secret_img),
+            Self::Pi(pi) => pi.send_inner(prompt, Some(secret_img)),
+            Self::Stream(s) => s.send_inner(prompt, Some(secret_img)),
         }
     }
 

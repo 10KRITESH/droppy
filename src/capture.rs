@@ -177,13 +177,26 @@ pub fn capture_sync(
                 bail!("Cancelled");
             }
             crate::log::line(&format!("capture: screencopy fallback to grim: {e:#}"));
-            let g = region_geom.map(|(x, y, w, h)| format!("{x},{y} {w}x{h}"));
-            let out_name = if g.is_none() {
-                monitor.as_ref().map(|m| m.name.as_str())
-            } else {
-                None
+            let clamped = match (region_geom, monitor.as_ref()) {
+                (Some(g), Some(m)) => clamped_global_region(g, (m.x, m.y), m.logical_size())
+                    .ok_or_else(|| anyhow::anyhow!("Window outside focused monitor"))?,
+                (Some(g), None) => g,
+                (None, _) => {
+                    let out_name = monitor.as_ref().map(|m| m.name.as_str());
+                    return capture_grim(None, out_name, cancel).and_then(|(rgb, w, h)| {
+                        encode_from_rgb(
+                            &rgb,
+                            w,
+                            h,
+                            config.max_image_width,
+                            config.jpeg_quality,
+                            label,
+                        )
+                    });
+                }
             };
-            capture_grim(g.as_deref(), out_name, cancel).and_then(|(rgb, w, h)| {
+            let g = format!("{},{} {}x{}", clamped.0, clamped.1, clamped.2, clamped.3);
+            capture_grim(Some(&g), None, cancel).and_then(|(rgb, w, h)| {
                 encode_from_rgb(
                     &rgb,
                     w,
@@ -219,6 +232,20 @@ pub fn capture_sync(
             CaptureOutcome::Failed(format!("{e:#}"))
         }
     }
+}
+
+fn clamped_global_region(
+    rect: (i32, i32, i32, i32),
+    monitor_origin: (i32, i32),
+    monitor_size: Option<(i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    let (lx, ly, lw, lh) = monitor_local_region(rect, monitor_origin, monitor_size)?;
+    Some((
+        monitor_origin.0.checked_add(lx)?,
+        monitor_origin.1.checked_add(ly)?,
+        lw,
+        lh,
+    ))
 }
 
 fn monitor_local_region(
@@ -746,6 +773,19 @@ mod tests {
         // Non-positive monitor_size passed directly returns None.
         assert_eq!(
             monitor_local_region((0, 0, 100, 100), (0, 0), Some((0, 1080))),
+            None
+        );
+        // DRP-081: clamped_global_region keeps grim fallback inside the focused monitor.
+        assert_eq!(
+            clamped_global_region((1800, 100, 400, 500), (0, 0), Some((1920, 1080))),
+            Some((1800, 100, 120, 500))
+        );
+        assert_eq!(
+            clamped_global_region((-2000, -50, 400, 300), (-1920, 0), Some((1920, 1080))),
+            Some((-1920, 0, 320, 250))
+        );
+        assert_eq!(
+            clamped_global_region((2000, 0, 400, 300), (0, 0), Some((1920, 1080))),
             None
         );
     }

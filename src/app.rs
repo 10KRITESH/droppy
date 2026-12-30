@@ -311,10 +311,28 @@ impl App {
             self.ui.sandbox = true;
             return;
         }
-        if !enabled && self.ui.auto_approve {
-            self.ui.notify("Turn off auto-approval first");
-            self.dirty = true;
-            return;
+        if !enabled {
+            if self.ui.auto_approve {
+                self.ui.notify("Turn off auto-approval first");
+                self.dirty = true;
+                return;
+            }
+            if matches!(self.ui.attachment, Attachment::Ready(_)) {
+                self.ui
+                    .notify("Remove screenshot before turning sandbox off");
+                self.dirty = true;
+                return;
+            }
+            if self.conversation.is_some()
+                || self.ui.chat.waiting
+                || self.ui.chat.had_tool
+                || !self.ui.chat.question.is_empty()
+            {
+                self.ui
+                    .notify("Start a new chat before turning sandbox off");
+                self.dirty = true;
+                return;
+            }
         }
         if self.ui.sandbox != enabled {
             self.stop_job_async();
@@ -324,7 +342,7 @@ impl App {
             self.ui.notify(if enabled {
                 "Sandbox on — restarts backend"
             } else {
-                "Sandbox off — restarts backend"
+                "Sandbox off (no OS isolation) — restarts backend"
             });
             self.dirty = true;
         }
@@ -1212,7 +1230,7 @@ mod tests {
         assert!(!app.ui.auto_approve);
         assert_eq!(
             app.ui.notice.map(|(msg, _)| msg),
-            Some("Sandbox off — restarts backend")
+            Some("Sandbox off (no OS isolation) — restarts backend")
         );
         app.set_sandbox(true);
         assert_eq!(
@@ -1279,13 +1297,14 @@ mod tests {
         let now = Instant::now();
         let mut after_sandbox = App::new(Ui::new(Style::load(), now));
         after_sandbox.conversation = Some("tainted-sandbox".into());
+        // DRP-002: disabling sandbox mid-conversation is blocked.
+        after_sandbox.set_sandbox(false);
+        assert!(after_sandbox.ui.sandbox);
         after_sandbox
             .context
             .complete("prior", &"x".repeat(96 * 1024));
         assert!(after_sandbox.context.fresh());
         after_sandbox.had_always_allow = true;
-        after_sandbox.set_sandbox(false);
-        assert!(after_sandbox.had_always_allow);
         after_sandbox.ui.insert(now, "describe");
         after_sandbox.ui.attachment = make_shot();
         after_sandbox.ui.picker.active.id = "--invalid".into();
@@ -1333,6 +1352,52 @@ mod tests {
         assert!(without_tool.ui.chat.error);
         assert!(without_tool.ui.retry());
         assert_eq!(without_tool.ui.chat.answer, "failed");
+    }
+
+    #[test]
+    fn had_tool_callers_mark_uncertain_without_retry() {
+        // 1) Invalid config reload during active always-allow turn after tool call.
+        let mut cfg_app = pending();
+        cfg_app.ui.chat.had_tool = true;
+        cfg_app.had_always_allow = true;
+        cfg_app.conversation = Some("c1".into());
+        cfg_app.reload_config_with_reason(None, Some("Invalid config.toml; safe mode enabled"));
+        assert!(cfg_app.ui.chat.uncertain);
+        assert!(!cfg_app.ui.retry());
+        assert!(cfg_app.conversation.is_none());
+
+        // 2) Stream overflow at 1 MiB after tool call.
+        let mut ovf_app = pending();
+        ovf_app.ui.chat.had_tool = true;
+        ovf_app.stream = "x".repeat(1024 * 1024 - 2);
+        ovf_app.conversation = Some("c2".into());
+        ovf_app.apply_events(vec![Event::Delta("overflow".into())]);
+        assert!(ovf_app.ui.chat.uncertain);
+        assert!(!ovf_app.ui.retry());
+        assert!(ovf_app.conversation.is_none());
+
+        // 3) Permission send error after tool call (closed job input).
+        let mut perm_app = pending();
+        perm_app.ui.chat.had_tool = true;
+        perm_app.conversation = Some("c3".into());
+        perm_app
+            .ui
+            .set_approval_prompt("Run command".into(), "ls".into(), None);
+        perm_app.job = None;
+        perm_app.respond_permission(crate::agy::PermissionDecision::Allow);
+        // 3) Permission send error after tool call is handled via finish_abandoned
+        //    (real closed-pipe Err tested when Protocol has an active pending request).
+        let mut perm_err_app = pending();
+        perm_err_app.ui.chat.had_tool = true;
+        perm_err_app.conversation = Some("c4".into());
+        perm_err_app
+            .ui
+            .set_approval_prompt("Run command".into(), "ls".into(), None);
+        perm_err_app.finish_abandoned("Approval could not be sent: broken pipe".into(), true);
+        assert!(!perm_err_app.ui.chat.waiting);
+        assert!(perm_err_app.ui.chat.uncertain);
+        assert!(!perm_err_app.ui.retry());
+        assert!(perm_err_app.conversation.is_none());
     }
 
     proptest::proptest! {

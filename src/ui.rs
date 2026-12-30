@@ -1,4 +1,6 @@
 use crate::config::{Appearance, Material};
+use crate::render::tokens::{self, motion};
+pub use motion::NOTICE_DURATION;
 use serde::Deserialize;
 use std::{fs, path::Path, time::Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -9,14 +11,13 @@ pub const TOP: f32 = 13.;
 pub const ROW: f32 = 23.;
 pub const QUICK_VISIBLE: usize = 6;
 pub const MAX_ANSWER_CHARS: usize = 1024 * 1024 + 128;
-pub const NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub fn sanitize_into(dst: &mut String, message: &str, max_chars: usize) {
     dst.clear();
     dst.extend(
         message
             .chars()
-            .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+            .filter(|c| !crate::config::is_unsafe_prose_char(*c))
             .take(max_chars),
     );
 }
@@ -95,6 +96,8 @@ pub struct Bounds {
     pub deny_rect: Option<(f32, f32, f32, f32)>,
     pub menu: bool,
     pub quick_menu: bool,
+    pub chrome_visible: bool,
+    pub composer_visible: bool,
     pub quick_rows: [Option<(usize, f32, f32)>; QUICK_VISIBLE],
     pub header_busy: bool,
     pub auto_approve: bool,
@@ -109,14 +112,15 @@ impl Bounds {
         Self::with_panel_width(show, expand, 520.)
     }
     pub fn with_panel_width(show: f32, expand: f32, panel_width: f32) -> Self {
-        let target_w = panel_width.clamp(420., 580.).round();
-        let w = ((374. + (target_w - 374.) * expand) * (0.25 + 0.75 * show)).round();
-        let h = ((60. + 56. * expand) * (0.38 + 0.62 * show)).round();
+        use tokens::{COMPACT_H, COMPACT_W, FIELD_H, PANEL_INSET};
+        let target_w = tokens::panel_width(panel_width);
+        let w = ((COMPACT_W + (target_w - COMPACT_W) * expand) * (0.25 + 0.75 * show)).round();
+        let h = ((COMPACT_H + (FIELD_H + PANEL_INSET) * expand) * (0.38 + 0.62 * show)).round();
         Self {
             x: ((WIDTH as f32 - w) / 2.).round(),
             w,
             h,
-            field_h: 44.,
+            field_h: FIELD_H,
             chip_h: 0.,
             chip_rect: None,
             chip_clear_rect: None,
@@ -131,6 +135,8 @@ impl Bounds {
             deny_rect: None,
             menu: false,
             quick_menu: false,
+            chrome_visible: show > motion::SHOW_CONTENT_START && w >= 300.,
+            composer_visible: false,
             quick_rows: [None; QUICK_VISIBLE],
             header_busy: false,
             auto_approve: false,
@@ -147,24 +153,34 @@ impl Bounds {
     pub fn badge_width(self) -> f32 {
         if self.auto_approve { 112. } else { 96. }
     }
+    /// Approval mode x/width and lock x in surface coordinates.
+    pub fn safety_geometry(self) -> (f32, f32, f32) {
+        let width = self.badge_width() + 6.;
+        let x = self.x + self.w - 94. - width;
+        (x, width, x - tokens::SPACE_SM - tokens::CHIP_H)
+    }
     pub fn hit(self, x: f32, y: f32) -> Hit {
+        use tokens::*;
         let right = self.x + self.w - x;
-        if !(0.0..self.h).contains(&(y - TOP)) || !(0.0..self.w).contains(&right) {
+        if !self.chrome_visible
+            || !(0.0..self.h).contains(&(y - TOP))
+            || !(0.0..self.w).contains(&right)
+        {
             return Hit::None;
         }
-        if (y - TOP - 30.).abs() <= 17. {
-            if (right - 30.).abs() <= 17. {
+        if (y - TOP - HEADER_CY).abs() <= HEADER_TARGET / 2. {
+            if (right - CLOSE_RIGHT).abs() <= HEADER_TARGET / 2. {
                 return Hit::Close;
             }
-            if (right - 65.).abs() <= 17. {
+            if (right - EXPAND_RIGHT).abs() <= HEADER_TARGET / 2. {
                 return Hit::Expand;
             }
-            if self.badge_visible && (y - TOP - 30.).abs() <= 13. {
-                if (94. ..100. + self.badge_width()).contains(&right) {
+            if self.badge_visible && (y - TOP - HEADER_CY).abs() <= CHIP_H / 2. {
+                let (pill_x, pill_w, lock_x) = self.safety_geometry();
+                if (pill_x..pill_x + pill_w).contains(&x) {
                     return Hit::AutoApprove;
                 }
-                let sb_start = 100. + self.badge_width() + 4.;
-                if (sb_start..sb_start + 26.).contains(&right) {
+                if (lock_x..lock_x + CHIP_H).contains(&x) {
                     return Hit::Sandbox;
                 }
             }
@@ -183,17 +199,17 @@ impl Bounds {
             return Hit::Model;
         }
         if self.menu {
-            let row = y - TOP - 87.;
-            if (TOP + 57. ..TOP + 87.).contains(&y)
+            let row = y - TOP - MENU_TOP;
+            if (TOP + 57. ..TOP + MENU_TOP).contains(&y)
                 && !self.refreshing
                 && (12. ..74.).contains(&right)
             {
                 return Hit::Refresh;
             }
-            if row >= 0. && row < crate::models::VISIBLE as f32 * 36. {
-                let index = (row / 36.) as usize;
-                let row_y = TOP + 87. + 36. * index as f32;
-                if row_y + 33. <= TOP + self.h - 15. {
+            if row >= 0. && row < crate::models::VISIBLE as f32 * MENU_ROW_H {
+                let index = (row / MENU_ROW_H) as usize;
+                let row_y = TOP + MENU_TOP + MENU_ROW_H * index as f32;
+                if row_y + MENU_ITEM_H - RULE <= TOP + self.h - MENU_BOTTOM {
                     if x - self.x < self.picker_divider() {
                         if index < self.family_count {
                             return Hit::Family(index);
@@ -206,9 +222,9 @@ impl Bounds {
             return Hit::Transcript;
         }
         if self.quick_menu {
-            let left = self.x + 16.;
+            let left = self.x + SPACE_XL;
             for (index, top, width) in self.quick_rows.into_iter().flatten() {
-                if (left..left + width).contains(&x) && (top..top + 34.).contains(&y) {
+                if (left..left + width).contains(&x) && (top..top + MENU_ITEM_H).contains(&y) {
                     return Hit::QuickPrompt(index);
                 }
             }
@@ -246,7 +262,8 @@ impl Bounds {
         {
             return Hit::Deny;
         }
-        if let Some((cx, cy, cw, ch)) = self.approval_text_rect
+        if self.approval_pages > 0
+            && let Some((cx, cy, cw, ch)) = self.approval_text_rect
             && x >= cx
             && x <= cx + cw
             && y >= cy
@@ -261,13 +278,19 @@ impl Bounds {
             return Hit::Details;
         }
         if self.h > 96. {
-            let bottom = TOP + self.h - 12.;
-            if (right - 34.).abs() <= 19. && (y - bottom + 22.).abs() <= 19. {
-                return Hit::Send;
-            }
-            let cy = bottom - self.field_h + 22.;
-            if (x - (self.x + 32.)).abs() <= 15. && (y - cy).abs() <= 15. {
-                return Hit::Capture;
+            let bottom = TOP + self.h - PANEL_INSET;
+            if self.composer_visible {
+                if (right - SEND_INSET).abs() <= SEND_TARGET / 2.
+                    && (y - bottom + FIELD_RADIUS).abs() <= SEND_TARGET / 2.
+                {
+                    return Hit::Send;
+                }
+                let cy = bottom - self.field_h + FIELD_RADIUS;
+                if (x - (self.x + CAMERA_LEFT)).abs() <= CAMERA_TARGET / 2.
+                    && (y - cy).abs() <= CAMERA_TARGET / 2.
+                {
+                    return Hit::Capture;
+                }
             }
             if y < bottom - self.field_h || y > bottom {
                 return Hit::Transcript;
@@ -275,6 +298,21 @@ impl Bounds {
         }
         Hit::Draft
     }
+}
+
+// Below this opacity, even the best contrasting text color can collide with
+// the wallpaper. Keep the user's chosen glass alpha, use full-strength prose,
+// and stop bleaching status colors once their distinct hues would disappear.
+pub(crate) const GLASS_TEXT_OPACITY: u8 = 75;
+const TEXT_CONTRAST: f32 = 4.5;
+
+#[derive(Default)]
+struct SemanticInks {
+    muted: [u8; 3],
+    info: [u8; 3],
+    success: [u8; 3],
+    warning: [u8; 3],
+    danger: [u8; 3],
 }
 
 pub struct Style {
@@ -290,6 +328,7 @@ pub struct Style {
     pub lilac: [u8; 3],
     pub speed: f32,
     pub contrast: bool,
+    inks: SemanticInks,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -350,12 +389,16 @@ pub(crate) fn ensure_contrast(fg: [u8; 3], bg: [u8; 3], ink: [u8; 3], target: f3
 
 impl Style {
     pub fn with_appearance(mut self, prefs: &Appearance) -> Self {
+        use crate::config::{MAX_CORNER_RADIUS, MIN_CORNER_RADIUS};
+
         self.material = Some(prefs.material);
         self.contrast |= prefs.high_contrast;
-        self.corner_radius = prefs.corner_radius.clamp(16, 32) as f32;
+        self.corner_radius = prefs
+            .corner_radius
+            .clamp(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS) as f32;
         self.shadow = prefs.shadow.min(100) as f32 / 100.;
         self.border_opacity = prefs.border_opacity.min(100) as f32 / 100.;
-        self.panel_width = prefs.panel_width.clamp(420, 580) as f32;
+        self.panel_width = tokens::panel_width(prefs.panel_width as f32);
         if prefs.reduce_motion {
             self.speed = 0.;
         } else {
@@ -386,18 +429,87 @@ impl Style {
         if let Some(accent) = &prefs.accent {
             self.blue = parse_hex_color(accent, 0x79e4f4);
         }
-        // Accent also paints links and approval labels. Keep them legible when
-        // a light desktop palette is paired with dark glass, or vice versa.
-        self.blue = ensure_contrast(self.blue, self.surface, self.ink, 4.5);
+        // Keep control fills independent of the glass-corrected text color.
+        self.blue = ensure_contrast(self.blue, self.surface, self.ink, TEXT_CONTRAST);
+        self.resolve_inks()
+    }
+
+    /// Material fill from the top to the bottom of the shell, before the rim.
+    pub(crate) fn material_fill(&self, t: f32) -> [u8; 3] {
+        use crate::render::mix;
+        match self.material {
+            Some(Material::Opal) => mix([202, 248, 252], self.surface, t),
+            Some(Material::Frost) => mix([249, 252, 255], self.surface, t),
+            Some(Material::Clear) => mix([255; 3], self.surface, 0.90 + 0.08 * t),
+            Some(Material::Solid) => self.surface,
+            _ => mix(self.surface, self.ink, 0.052 * (1. - t).powi(2)),
+        }
+    }
+
+    // Bound each channel over the whole gradient. The compositor can put
+    // anything behind the window, so assume white behind dark glass and
+    // black behind light glass. Match shell::draw's premultiplied truncation.
+    fn glass_bound(&self, light: bool, opacity: u8) -> [u8; 3] {
+        let top = self.material_fill(0.);
+        let bottom = self.material_fill(1.);
+        let alpha = f32::from(opacity) / 100.;
+        std::array::from_fn(|i| {
+            if light {
+                (f32::from(top[i].min(bottom[i])) * alpha) as u8
+            } else {
+                (f32::from(top[i].max(bottom[i])) * alpha) as u8 + (255 - (255. * alpha) as u8)
+            }
+        })
+    }
+
+    /// Resolve once per appearance change. Reading a role requires neither
+    /// per-frame sRGB math nor access to the user's real wallpaper.
+    fn resolve_inks(mut self) -> Self {
+        use crate::render::mix;
+        let light = contrast_ratio(self.surface, [0; 3]) > contrast_ratio(self.surface, [255; 3]);
+        let pole = if light { [0; 3] } else { [255; 3] };
+        let background = self.glass_bound(light, self.opacity);
+        self.ink = ensure_contrast(self.ink, background, pole, TEXT_CONTRAST);
+        let glass = self.glass_bound(light, self.opacity.max(GLASS_TEXT_OPACITY));
+        let readable = |color| ensure_contrast(color, glass, self.ink, TEXT_CONTRAST);
+        self.inks = SemanticInks {
+            muted: readable(mix(self.surface, self.ink, tokens::ALPHA_DIM)),
+            info: ensure_contrast(
+                readable(self.blue),
+                self.selected_surface(),
+                self.ink,
+                TEXT_CONTRAST,
+            ),
+            success: readable(if light { [12, 68, 42] } else { [126, 224, 172] }),
+            warning: readable(if light { [135, 55, 0] } else { [255, 194, 113] }),
+            danger: readable(if light {
+                [180, 42, 34]
+            } else {
+                [255, 138, 128]
+            }),
+        };
         self
     }
 
+    /// Opaque at rest so a selected row retains its accent over any wallpaper.
+    pub fn selected_surface(&self) -> [u8; 3] {
+        crate::render::mix(self.surface, self.blue, tokens::ALPHA_SELECTED_FILL)
+    }
+
+    pub fn muted(&self) -> [u8; 3] {
+        self.inks.muted
+    }
+    pub fn info(&self) -> [u8; 3] {
+        self.inks.info
+    }
+    pub fn success(&self) -> [u8; 3] {
+        self.inks.success
+    }
     pub fn warning(&self) -> [u8; 3] {
-        if self.ink[1] < 128 {
-            [135, 55, 0]
-        } else {
-            [255, 194, 113]
-        }
+        self.inks.warning
+    }
+    pub fn danger(&self) -> [u8; 3] {
+        self.inks.danger
     }
 
     pub fn load() -> Self {
@@ -430,6 +542,7 @@ impl Style {
             .unwrap_or_default();
         let color = |hex: Option<&str>, default: u32| parse_hex_color(hex.unwrap_or(""), default);
         Self {
+            inks: SemanticInks::default(),
             material: None,
             opacity: 100,
             corner_radius: 26.,
@@ -447,11 +560,13 @@ impl Style {
                 settings.theme.motion.scale.unwrap_or(1.).clamp(0., 3.) as f32
             },
         }
+        .resolve_inks()
     }
 
     #[cfg(test)]
     pub(crate) fn test_default() -> Self {
         Self {
+            inks: SemanticInks::default(),
             material: None,
             opacity: 100,
             corner_radius: 26.,
@@ -465,6 +580,7 @@ impl Style {
             contrast: false,
             speed: 1.,
         }
+        .resolve_inks()
     }
 }
 
@@ -614,32 +730,36 @@ impl Draft {
         self.move_to(pos, select)
     }
     pub fn step_word(&mut self, right: bool, select: bool) {
+        let is_word_grapheme = |g: &str| g.chars().any(is_word_char);
         let pos = if right {
-            let mut it = self.text[self.cursor..].char_indices().peekable();
-            while let Some(&(_, c)) = it.peek()
-                && !is_word_char(c)
+            let mut it = self.text[self.cursor..].grapheme_indices(true).peekable();
+            while let Some(&(_, g)) = it.peek()
+                && !is_word_grapheme(g)
             {
                 it.next();
             }
-            while let Some(&(_, c)) = it.peek()
-                && is_word_char(c)
+            while let Some(&(_, g)) = it.peek()
+                && is_word_grapheme(g)
             {
                 it.next();
             }
             it.peek().map_or(self.text.len(), |&(i, _)| self.cursor + i)
         } else {
-            let mut it = self.text[..self.cursor].char_indices().rev().peekable();
-            while let Some(&(_, c)) = it.peek()
-                && !is_word_char(c)
+            let mut it = self.text[..self.cursor]
+                .grapheme_indices(true)
+                .rev()
+                .peekable();
+            while let Some(&(_, g)) = it.peek()
+                && !is_word_grapheme(g)
             {
                 it.next();
             }
-            while let Some(&(_, c)) = it.peek()
-                && is_word_char(c)
+            while let Some(&(_, g)) = it.peek()
+                && is_word_grapheme(g)
             {
                 it.next();
             }
-            it.peek().map_or(0, |&(i, c)| i + c.len_utf8())
+            it.peek().map_or(0, |&(i, g)| i + g.len())
         };
         self.move_to(pos, select);
     }
@@ -739,6 +859,7 @@ pub struct Ui {
     pub refreshing: bool,
     pub caret_on: bool,
     pub copied_block: Option<std::sync::Arc<str>>,
+    pub copied_block_idx: Option<usize>,
     pub tool: bool,
     pub carried: bool,
     pub started: Option<Instant>,
@@ -763,12 +884,12 @@ pub struct Ui {
 impl Ui {
     /// Returns whether the draft caret should be drawn, keeping it solid under reduced motion.
     pub fn caret_visible(&self) -> bool {
-        self.caret_on || self.style.speed <= 0.
+        self.approval_focus == Hit::None && (self.caret_on || self.style.speed <= 0.)
     }
 
     pub fn new(style: Style, now: Instant) -> Self {
         let mut show = Motion::zero(now);
-        show.go(now, 1., 340. * style.speed);
+        show.go(now, 1., motion::SHOW_MS * style.speed);
         Self {
             show,
             chat: Chat::default(),
@@ -793,6 +914,7 @@ impl Ui {
             refreshing: false,
             caret_on: true,
             copied_block: None,
+            copied_block_idx: None,
             tool: false,
             carried: false,
             started: None,
@@ -830,6 +952,8 @@ impl Ui {
             && self.expanded()
             && !self.closing()
             && !self.chat.waiting
+            && !matches!(self.attachment, Attachment::Ready(_))
+            && (!self.sandbox || (self.turn == 0 && self.chat.question.is_empty()))
     }
     pub fn set_approval_prompt(
         &mut self,
@@ -837,8 +961,8 @@ impl Ui {
         detail: String,
         truncated_chars: Option<usize>,
     ) {
-        let title = sanitize_approval_text(&title);
-        let detail = sanitize_approval_text(&detail);
+        let title = sanitize_approval_title(&title);
+        let detail = sanitize_approval_detail(&detail);
         self.approval_seq = self.approval_seq.wrapping_add(1);
         self.approval_expanded = false;
         self.approval_page = 0;
@@ -878,6 +1002,7 @@ impl Ui {
         self.refreshing = false;
         self.caret_on = true;
         self.copied_block = None;
+        self.copied_block_idx = None;
         self.carried = false;
         self.started = None;
         self.details = false;
@@ -889,7 +1014,7 @@ impl Ui {
     pub fn reopen(&mut self, now: Instant) {
         self.hover = Hit::None;
         self.pressed = Hit::None;
-        self.show.go(now, 1., 340. * self.style.speed);
+        self.show.go(now, 1., motion::SHOW_MS * self.style.speed);
     }
     pub fn close(&mut self, now: Instant) {
         self.approval_focus = Hit::None;
@@ -899,7 +1024,7 @@ impl Ui {
         self.picker.open = false;
         self.quick_picker_open = false;
         self.quick_picker_idx = 0;
-        self.show.go(now, 0., 160. * self.style.speed)
+        self.show.go(now, 0., motion::HIDE_MS * self.style.speed)
     }
     pub fn closing(&self) -> bool {
         self.show.to == 0.
@@ -915,7 +1040,7 @@ impl Ui {
             self.pressed = Hit::None;
         }
         self.expand
-            .go(now, on as u8 as f32, 360. * self.style.speed)
+            .go(now, on as u8 as f32, motion::EXPAND_MS * self.style.speed)
     }
     pub fn insert(&mut self, now: Instant, s: &str) {
         self.draft.insert(s);
@@ -1022,6 +1147,9 @@ impl Ui {
         self.answered(message, false);
         self.chat.uncertain = true;
     }
+    pub fn send_enabled(&self) -> bool {
+        self.chat.waiting || self.retry() || !self.draft.text.trim().is_empty()
+    }
     pub fn retry(&self) -> bool {
         self.chat.error && self.draft.text.is_empty()
     }
@@ -1038,10 +1166,30 @@ impl Ui {
     }
 }
 
-fn sanitize_approval_text(text: &str) -> String {
+fn sanitize_approval_title(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if matches!(c, '\n' | '\r' | '\t') {
+            out.push(' ');
+        } else if !c.is_control() && !crate::config::has_bidi_control(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn sanitize_approval_detail(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else if c == '\n' {
+            out.push('\n');
+        } else if c == '\t' {
             out.push(' ');
         } else if !c.is_control() && !crate::config::has_bidi_control(c) {
             out.push(c);
@@ -1196,6 +1344,7 @@ mod tests {
                 b.model_end = None;
                 b.chip_rect = Some((b.x + 14., 80., 200., 26.));
                 b.chip_clear_rect = Some((b.x + 190., 80., 24., 26.));
+                b.composer_visible = true;
                 assert_ne!(b.hit(b.x + 60., 93.), Hit::ClearAttachment);
                 assert_eq!(b.hit(b.x + 202., 93.), Hit::ClearAttachment);
                 assert_eq!(
@@ -1205,6 +1354,7 @@ mod tests {
                 b.approve_rect = Some((280., 80., 58., 24.));
                 b.approve_always_rect = Some((170., 80., 96., 24.));
                 b.deny_rect = Some((110., 80., 54., 24.));
+                b.approval_pages = 2;
                 b.approval_text_rect = Some((b.x + 12., 76., 280., 36.));
                 assert_eq!(b.hit(300., 90.), Hit::Approve);
                 assert_eq!(b.hit(200., 90.), Hit::ApproveAlways);
@@ -1308,7 +1458,7 @@ mod tests {
         );
         let req = ui.chat.approval.unwrap();
         assert_eq!(req.title, "run cmd");
-        assert_eq!(req.detail, "arg 1  hidden");
+        assert_eq!(req.detail, "arg 1\nhidden");
     }
     #[test]
     fn ensure_contrast_meets_aa_without_mutating_accessible_colors() {

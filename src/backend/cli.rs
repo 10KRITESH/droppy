@@ -11,17 +11,18 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{OFlags, fcntl_setfl},
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
 };
 use serde_json::Value;
 use std::{
     io::{self, Read, Write},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
@@ -38,16 +39,21 @@ pub(crate) fn is_valid_session_id(id: &str) -> bool {
 
 fn is_executable(path: &Path) -> bool {
     path.is_absolute()
-        && std::fs::metadata(path)
-            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        && path.is_file()
+        && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
-pub fn find_binary(name: &str) -> Option<PathBuf> {
+fn find_binary_in_paths(
+    name: &str,
+    home: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return None;
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = Path::new(&home);
+    if let Some(home) = home
+        && home.is_absolute()
+    {
         for rel in [".local/bin", ".npm-global/bin"] {
             let candidate = home.join(rel).join(name);
             if is_executable(&candidate) {
@@ -55,8 +61,8 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
             if !dir.is_absolute() {
                 continue;
             }
@@ -67,6 +73,12 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn find_binary(name: &str) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let path_var = std::env::var_os("PATH");
+    find_binary_in_paths(name, home.as_deref(), path_var.as_deref())
 }
 
 pub(crate) fn build_command(
@@ -84,7 +96,7 @@ pub(crate) fn build_command(
     }
 
     let mut cmd = Command::new(bin_path);
-    crate::agy::filter_env(&mut cmd);
+    crate::policy::filter_backend_env(&mut cmd);
     if provider.env_fallback
         && let Some(var) = provider.active.env_var_name()
         && let Some(val) = std::env::var_os(var)
@@ -108,14 +120,8 @@ pub(crate) fn build_command(
             }
         }
         ProviderKind::Codex => {
-            cmd.args([
-                "exec",
-                "--json",
-                "--ephemeral",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-            ]);
+            cmd.args(["exec", "--json", "--skip-git-repo-check"]);
+            cmd.args(crate::policy::cli_isolation_args(ProviderKind::Codex));
             if let Some(m) = model {
                 cmd.args(["--model", m]);
             }
@@ -137,16 +143,23 @@ pub(crate) fn build_command(
 }
 
 fn sanitize_err(s: &str) -> String {
-    s.chars()
-        .filter(|c| !crate::config::has_bidi_control(*c))
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(240)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    sanitize_err_with_secret(s, None)
 }
 
-pub(crate) fn parse_opencode_line(line: &str) -> Vec<Event> {
+fn sanitize_err_with_secret(s: &str, secret: Option<&str>) -> String {
+    crate::policy::redact_and_sanitize_error(s, secret, crate::policy::MAX_ERROR_CHARS)
+}
+
+fn fallback_secret_for(provider: &ProviderConfig) -> Option<Zeroizing<String>> {
+    if !provider.env_fallback {
+        return None;
+    }
+    let var = provider.active.env_var_name()?;
+    let val = std::env::var(var).ok()?;
+    (!val.is_empty()).then(|| Zeroizing::new(val))
+}
+
+pub(crate) fn parse_opencode_line_redacted(line: &str, secret: Option<&str>) -> Vec<Event> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
         return Vec::new();
@@ -184,11 +197,16 @@ pub(crate) fn parse_opencode_line(line: &str) -> Vec<Event> {
                 .or_else(|| val.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("OpenCode error");
-            out.push(Event::Failed(sanitize_err(msg)));
+            out.push(Event::Failed(sanitize_err_with_secret(msg, secret)));
         }
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn parse_opencode_line(line: &str) -> Vec<Event> {
+    parse_opencode_line_redacted(line, None)
 }
 
 pub(crate) fn parse_codex_line(line: &str) -> Vec<Event> {
@@ -378,6 +396,8 @@ pub(crate) fn stream_turn(
             provider.active.label()
         );
     }
+    let fallback_secret = fallback_secret_for(provider);
+    let secret = fallback_secret.as_deref().map(String::as_str);
     let mut cmd = build_command(provider, &bin_path, session_id)?;
     cmd.process_group(0)
         .stdin(Stdio::piped())
@@ -401,12 +421,14 @@ pub(crate) fn stream_turn(
         }
     };
     let mut stderr = child.stderr.take();
-    if let Err(e) = fcntl_setfl(&stdout, OFlags::NONBLOCK) {
+    if let Err(e) = fcntl_getfl(&stdout).and_then(|f| fcntl_setfl(&stdout, f | OFlags::NONBLOCK)) {
         crate::agy::terminate_group(child, true);
         return Err(e.into());
     }
-    if let Some(ref e) = stderr {
-        let _ = fcntl_setfl(e, OFlags::NONBLOCK);
+    if let Some(ref e) = stderr
+        && let Ok(f) = fcntl_getfl(e)
+    {
+        let _ = fcntl_setfl(e, f | OFlags::NONBLOCK);
     }
 
     let mut line_buf = Vec::new();
@@ -421,7 +443,7 @@ pub(crate) fn stream_turn(
 
     let mut handle_line = |raw_line: &str| -> bool {
         let parsed = match provider.active {
-            ProviderKind::OpenCode => parse_opencode_line(raw_line),
+            ProviderKind::OpenCode => parse_opencode_line_redacted(raw_line, secret),
             ProviderKind::Codex => parse_codex_line(raw_line),
             ProviderKind::Claude => parse_claude_line(raw_line, &mut claude),
             _ => Vec::new(),
@@ -458,7 +480,7 @@ pub(crate) fn stream_turn(
                 }
                 Event::Failed(msg) => {
                     saw_error = true;
-                    tx.send(Event::Failed(msg));
+                    tx.send(Event::Failed(sanitize_err_with_secret(&msg, secret)));
                     return false;
                 }
                 other => {
@@ -530,7 +552,8 @@ pub(crate) fn stream_turn(
                         return Ok(());
                     }
                     if !status.success() {
-                        let err = sanitize_err(&String::from_utf8_lossy(&err_buf));
+                        let err =
+                            sanitize_err_with_secret(&String::from_utf8_lossy(&err_buf), secret);
                         tx.send(Event::Failed(if err.is_empty() {
                             format!("{} exited with {status}", provider.active.label())
                         } else {
@@ -541,7 +564,8 @@ pub(crate) fn stream_turn(
                     if saw_done || (provider.active == ProviderKind::OpenCode && saw_delta) {
                         tx.send(Event::Done);
                     } else {
-                        let err = sanitize_err(&String::from_utf8_lossy(&err_buf));
+                        let err =
+                            sanitize_err_with_secret(&String::from_utf8_lossy(&err_buf), secret);
                         tx.send(Event::Failed(if err.is_empty() {
                             format!(
                                 "{} exited without a complete response",
@@ -772,5 +796,52 @@ mod tests {
             ),
             vec![Event::Failed("limit".into())]
         );
+    }
+
+    #[test]
+    fn find_binary_ignores_relative_path_entries() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let rel_bin = tmp.path().join("fake-cli");
+        std::fs::write(&rel_bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&rel_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let abs_dir = tempfile::tempdir().unwrap();
+        let abs_bin = abs_dir.path().join("fake-cli");
+        std::fs::write(&abs_bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&abs_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            find_binary_in_paths(
+                "fake-cli",
+                Some(Path::new("rel/home")),
+                Some(std::ffi::OsStr::new("."))
+            )
+            .is_none()
+        );
+        assert_eq!(
+            find_binary_in_paths(
+                "fake-cli",
+                Some(Path::new("rel/home")),
+                Some(abs_dir.path().as_os_str())
+            ),
+            Some(abs_bin)
+        );
+    }
+
+    #[test]
+    fn opencode_error_redacts_fallback_secret_before_truncation() {
+        let key = "sk-fallback-secret-0123456789-abcdef";
+        let pad = "a".repeat(crate::policy::MAX_ERROR_CHARS - 8);
+        let line = serde_json::json!({
+            "type": "error",
+            "error": { "message": format!("{pad}{key}") }
+        })
+        .to_string();
+        let evs = parse_opencode_line_redacted(&line, Some(key));
+        match evs.as_slice() {
+            [Event::Failed(msg)] => {
+                assert!(!msg.contains("sk-fallback"), "{msg}");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
     }
 }

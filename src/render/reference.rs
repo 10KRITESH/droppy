@@ -1,0 +1,444 @@
+//! Reproducible design specimens. No desktop, profile, IPC, capture or provider access.
+use super::{tokens::*, *};
+use crate::config::{Appearance, Material, PromptAttach, QuickPrompt};
+use std::{path::Path as Dir, time::Instant};
+
+fn style(material: Material, width: u16, opacity: u8, accent: Option<&str>, high: bool) -> Style {
+    Style::test_default().with_appearance(&Appearance {
+        material,
+        panel_width: width,
+        opacity,
+        high_contrast: high,
+        accent: accent.map(str::to_owned),
+        follow_ryoku_colors: false,
+        reduce_motion: true,
+        ..Default::default()
+    })
+}
+
+fn canvas() -> Pixmap {
+    Pixmap::new(WIDTH, HEIGHT).unwrap()
+}
+
+fn specimens(p: &mut Pixmap, f: &mut Font, s: &Style) {
+    p.fill(col(s.surface, 1.));
+    let ink = paint(s.ink, 1.);
+    let muted = paint(s.muted(), 1.);
+    let accent = paint(s.info(), 1.);
+    let heading = |p: &mut Pixmap, f: &mut Font, txt, x, y| {
+        label_weight(p, f, txt, (x, y), FONT_SMALL, Weight::Bold, &accent)
+    };
+    heading(p, f, "TYPE   /   SIZE  ·  ROW", 24., 30.);
+    let regular = FaceKind::Regular;
+    let bold = FaceKind::Bold;
+    for (i, (name, size, row, face, sample)) in [
+        (
+            "Composer",
+            FONT_COMPOSER,
+            FIELD_H,
+            regular,
+            "Ask Pip  ·  日本語",
+        ),
+        ("Header", FONT_HEADER, COMPACT_H, bold, "Helium"),
+        (
+            "Body",
+            FONT_BODY,
+            TRANSCRIPT_ROW_H,
+            regular,
+            "A short reply.",
+        ),
+        (
+            "Emphasis",
+            FONT_BODY,
+            TRANSCRIPT_ROW_H,
+            FaceKind::Italic,
+            "Café, élan",
+        ),
+        ("Picker", FONT_MENU, MENU_ROW_H, regular, "Reasoning"),
+        ("Code", FONT_CODE, CODE_ROW_H, FaceKind::Mono, "let x = 42;"),
+        (
+            "Approval",
+            FONT_SMALL,
+            APPROVAL_ROW_H,
+            regular,
+            "Run command",
+        ),
+        ("Caption", FONT_META, CHIP_H, regular, "1280×720"),
+        ("Badge", FONT_BADGE, 18., regular, "Region"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 61. + 24. * i as f32;
+        label(p, f, name, 24., y, FONT_SMALL, &muted);
+        label(
+            p,
+            f,
+            &format!("{size}  ·  {row}"),
+            108.,
+            y,
+            FONT_META,
+            &muted,
+        );
+        label_kind(p, f, sample, (177., y), size, face, &ink);
+    }
+    heading(p, f, "SPACE   /   PX", 352., 30.);
+    for (i, size) in [SPACE_XS, SPACE_SM, SPACE_MD, SPACE_LG, SPACE_XL, MIN_TARGET]
+        .into_iter()
+        .enumerate()
+    {
+        let x = 352. + i as f32 * 39.;
+        rect(p, x, 75. - size, size, size, &accent);
+        label(p, f, &format!("{size}"), x, 94., FONT_META, &muted);
+    }
+    heading(p, f, "RADIUS   /   PX", 352., 126.);
+    for (i, r) in [
+        RADIUS_SM,
+        RADIUS_MD,
+        RADIUS_LG,
+        RADIUS_BAR,
+        RADIUS_PILL,
+        FIELD_RADIUS,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 352. + i as f32 * 39.;
+        let path = round(x, 145., if i == 5 { 44. } else { 32. }, 44., r);
+        fill(p, &path, &paint(s.selected_surface(), 1.));
+        stroke(p, &path, &accent, RULE);
+        label(p, f, &format!("{r}"), x, 209., FONT_META, &muted);
+    }
+    heading(p, f, "STROKE   /   PX", 352., 244.);
+    for (i, w) in [RULE, ICON_FINE, FOCUS_STROKE, ICON_ACTION]
+        .into_iter()
+        .enumerate()
+    {
+        let x = 352. + i as f32 * 59.;
+        line(p, &[(x, 264.), (x + 38., 264.)], w, &ink);
+        label(p, f, &format!("{w}"), x, 284., FONT_META, &muted);
+    }
+    for (i, (role, c)) in [
+        ("Primary", s.ink),
+        ("Muted", s.muted()),
+        ("Accent", s.blue),
+        ("Info", s.info()),
+        ("Success", s.success()),
+        ("Warning", s.warning()),
+        ("Danger", s.danger()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 24. + i as f32 * 81.;
+        fill(p, &round(x, 310., 72., 28., RADIUS_MD), &paint(c, 1.));
+        label(p, f, role, x, 358., FONT_SMALL, &ink);
+        label_kind(
+            p,
+            f,
+            &format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
+            (x, 377.),
+            FONT_META,
+            FaceKind::Mono,
+            &muted,
+        );
+    }
+}
+
+// The wallpaper is a deterministic fixture. The overlay is always Layout::draw.
+fn shot(dir: &Dir, name: &str, f: &mut Font, ui: &Ui, now: Instant) -> Layout {
+    let mut p = canvas();
+    let mut layout = Layout::default();
+    let b = layout.draw(&mut p, f, ui, now);
+    assert!(b.x >= 0. && b.x + b.w <= WIDTH as f32 && b.h + TOP <= HEIGHT as f32);
+    for target in &layout.copy_targets {
+        assert!(target.w >= MIN_TARGET && target.h >= MIN_TARGET);
+        assert!(target.x >= b.x && target.x + target.w <= b.x + b.w);
+    }
+    let mut bg = canvas();
+    for (i, pixel) in bg.pixels_mut().iter_mut().enumerate() {
+        let x = (i % WIDTH as usize) as f32 / WIDTH as f32;
+        let y = (i / WIDTH as usize) as f32 / HEIGHT as f32;
+        let color = if name.starts_with("glass-") {
+            if x < 0.5 {
+                [12, 17, 28]
+            } else {
+                [248, 249, 251]
+            }
+        } else {
+            mix([32, 52, 77], [104, 76, 121], x * 0.74 + y * 0.20)
+        };
+        *pixel = PremultipliedColorU8::from_rgba(color[0], color[1], color[2], 255).unwrap();
+    }
+    bg.draw_pixmap(
+        0,
+        0,
+        p.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    let h = (TOP + b.h + 26.).ceil() as u32;
+    bg.clone_rect(IntRect::from_xywh(0, 0, WIDTH, h.min(HEIGHT)).unwrap())
+        .unwrap()
+        .save_png(dir.join(format!("{name}.png")))
+        .unwrap();
+    layout
+}
+
+fn ask(ui: &mut Ui, now: Instant, prompt: &str) {
+    ui.insert(now, prompt);
+    ui.submitted(now);
+}
+
+#[test]
+#[ignore = "explicit output directory required for reference PNGs"]
+fn design_reference() {
+    use Material::*;
+    let out = std::env::var_os("DROPPY_REFERENCE_DIR")
+        .expect("Set DROPPY_REFERENCE_DIR to a new directory");
+    let dir = Dir::new(&out);
+    std::fs::create_dir_all(dir).unwrap();
+    let now = Instant::now();
+    let data = crate::font::load().unwrap();
+    let mut f = Font::new(&data).unwrap();
+    let base = |w| Ui::new(style(Smoke, w, 88, None, false), now);
+    for (name, mat) in [("tokens-dark", Smoke), ("tokens-light", Frost)] {
+        let mut p = canvas();
+        specimens(&mut p, &mut f, &style(mat, 520, 100, None, false));
+        p.save_png(dir.join(format!("{name}.png"))).unwrap();
+    }
+    let mut save = |name: &str, ui: &Ui| shot(dir, name, &mut f, ui, now);
+    let mut ui = base(520);
+    save("compact", &ui);
+    ui.set_expanded(now, true);
+    save("empty", &ui);
+    ui.insert(now, "Explain the selected text.");
+    for (name, hover, pressed) in [
+        ("rest", Hit::None, Hit::None),
+        ("hover", Hit::Send, Hit::None),
+        ("pressed", Hit::Send, Hit::Send),
+    ] {
+        ui.hover = hover;
+        ui.pressed = pressed;
+        save(name, &ui);
+    }
+    ui.pressed = Hit::None;
+    ui.hover = Hit::None;
+    ui.auto_approve = true;
+    save("elevated", &ui);
+    ui.auto_approve = false;
+    ui.sandbox = false;
+    ui.hover = Hit::Sandbox;
+    save("unlocked", &ui);
+    ui.sandbox = true;
+    ui.hover = Hit::Sandbox;
+    save("hint", &ui);
+    ui.style.panel_width = 420.;
+    save("hint-narrow", &ui);
+    ui.style.panel_width = 520.;
+    ui.hover = Hit::None;
+    ui.draft.anchor = 12;
+    save("selection", &ui);
+    for (name, mat, alpha, accent, hc) in [
+        ("smoke", Smoke, 85, None, false),
+        ("frost", Frost, 90, None, false),
+        ("opal", Opal, 85, Some("#8429db"), false),
+        ("solid", Solid, 40, Some("#ff9155"), false),
+        ("glass-clear-65", Clear, 65, None, false),
+        ("glass-clear-40", Clear, 40, None, false),
+        ("glass-contrast", Clear, 40, None, true),
+    ] {
+        let mut ui = Ui::new(style(mat, 520, alpha, accent, hc), now);
+        ask(&mut ui, now, "Explain this change.");
+        ui.answered("**Summary** · *One* fix for `inline code` and [docs](https://example.org).\n\n> Keep the line readable.\n\n```rust\nlet message = \"Café 日本語 🚀\";\n```".into(),false);
+        save(name, &ui);
+    }
+    let four = "| Provider | Endpoint | Auth | Status |\n|---|---|---|---|\n| Atlas | https://example.org/v1/very-long-route/stream | Keyring | Ready |";
+    for width in [420, 520, 580] {
+        let mut ui = base(width);
+        ask(&mut ui, now, "Which service is ready?");
+        ui.answered(four.into(), false);
+        ui.chat.follow_tail = false;
+        save(&format!("table-{width}"), &ui);
+        let mut ui = base(width);
+        ui.insert(now,"A short note\nReview these changes in the editor.\nThen check the next line.\nCafe\u{301} 日本語 🚀");
+        save(&format!("draft-{width}"), &ui);
+    }
+    let mut ui = base(520);
+    ask(&mut ui, now, "Compare providers.");
+    let header = "| Provider | Endpoint | Model ID | Auth | Status |\n|---|---|---|---|---|\n";
+    ui.chat.answer = header.into();
+    ui.revision += 1;
+    save("table-streaming", &ui);
+    ui.answered(format!("{header}| Atlas | https://example.org/v1 | text-mini | keyring | Ready |\n| Ollama | http://127.0.0.1:11434 | local | none | Local |"),false);
+    save("table-tail", &ui);
+    ui.chat.follow_tail = false;
+    save("table-top", &ui);
+    let mut ui = base(420);
+    ui.set_expanded(now, true);
+    ui.picker.groups = crate::models::parse(
+        "gemini-helium-low  Gemini Helium (Low)\ngemini-helium-medium  Gemini Helium (Medium)\ngemini-helium-high  Gemini Helium (High)\ngemini-flash-low  Gemini Flash (Low)\nclaude-sonnet  Claude Sonnet",
+    );
+    ui.picker.open = true;
+    ui.picker.right = true;
+    ui.picker.level = 1;
+    save("picker", &ui);
+    ui.picker.groups.clear();
+    ui.picker.failed = true;
+    save("picker-failed", &ui);
+    ui.picker.open = false;
+    ui.quick_picker_open = true;
+    ui.quick_prompts = (0..8)
+        .map(|i| QuickPrompt {
+            name: format!("Review {}", i + 1),
+            prompt: "Summarize changes in the selected section".into(),
+            attach: [PromptAttach::Region, PromptAttach::Full, PromptAttach::None][i % 3],
+        })
+        .collect();
+    ui.quick_picker_idx = 3;
+    save("prompts", &ui);
+    let mut ui = base(520);
+    ask(&mut ui, now, "Review the open file.");
+    save("thinking", &ui);
+    ui.tool = true;
+    save("tools", &ui);
+    ui.set_approval_prompt("Run command".into(), "cargo test --locked".into(), None);
+    ui.attachment = Attachment::Ready(crate::capture::Screenshot {
+        thumb: [68, 148, 181, 255]
+            .repeat(crate::capture::THUMB_W * crate::capture::THUMB_H)
+            .into_boxed_slice(),
+        jpeg_b64: String::new(),
+        window_label: Some("Editor · main.rs".into()),
+        dims: (1280, 720),
+        jpeg_bytes: 86016,
+    });
+    ui.insert(
+        now,
+        "One more detail\nKeep the original formatting.\nCheck the result.",
+    );
+    save("combined", &ui);
+    ui.hover = Hit::Approve;
+    ui.pressed = Hit::Approve;
+    save("approval-pressed", &ui);
+    ui.hover = Hit::None;
+    ui.pressed = Hit::None;
+    ui.approval_focus = Hit::Deny;
+    save("approval-focus", &ui);
+    ui.attachment = Attachment::None;
+    ui.draft = Default::default();
+    ui.set_approval_prompt(
+        "Read file".into(),
+        "head -n 20 docs/notes.md\n".repeat(8),
+        None,
+    );
+    ui.approval_expanded = true;
+    ui.approval_focus = Hit::ApprovalDetail;
+    save("review", &ui);
+    ui.answered("Connection refused by the local service.".into(), true);
+    save("recovery", &ui);
+    ui.toggle_details();
+    save("error-details", &ui);
+    let mut ui = base(520);
+    ui.set_expanded(now, true);
+    ui.attachment = Attachment::SkippedPrivate;
+    ui.notice = Some(("Capture skipped", now + NOTICE_DURATION));
+    save("notice", &ui);
+    ui.attachment = Attachment::Failed;
+    ui.notice = None;
+    save("capture-failed", &ui);
+    let mut ui = base(580);
+    ask(&mut ui, now, "Show a small example.");
+    ui.chat.answer = format!(
+        "```rust\n{}",
+        "let value = items.iter().next();\n".repeat(18)
+    );
+    ui.revision += 1;
+    let l = save("streaming", &ui);
+    ui.answered(format!("{}```", ui.chat.answer), false);
+    ui.chat.manual_scroll = true;
+    ui.chat.scroll = l.max_scroll / 2;
+    let l = save("code", &ui);
+    let target = &l.copy_targets[0];
+    ui.copied_block = Some(target.text.clone());
+    ui.copied_block_idx = target.block_idx;
+    save("copied", &ui);
+    let mut ui = base(420);
+    ui.insert(now, &"abcd ef ".repeat(1024));
+    assert_eq!(ui.draft.text.len(), 8192);
+    save("maximum", &ui);
+    ui.set_expanded(now, false);
+    save("compact-overflow", &ui);
+}
+
+#[test]
+fn hidden_layers_have_no_targets_or_cached_composer() {
+    let now = Instant::now();
+    let data = crate::font::load().unwrap();
+    let mut font = Font::new(&data).unwrap();
+    let mut p = canvas();
+    let mut layout = Layout::default();
+    let hidden = Ui::new(Style::test_default(), now);
+    let b = layout.draw(&mut p, &mut font, &hidden, now);
+    assert_eq!(b.hit(b.x + b.w - CLOSE_RIGHT, TOP + HEADER_CY), Hit::None);
+    for w in [420, 520, 580] {
+        let mut ui = Ui::new(style(Material::Smoke, w, 85, None, false), now);
+        ui.set_expanded(now, true);
+        ui.quick_prompts.push(QuickPrompt {
+            name: "Review".into(),
+            prompt: "Read".into(),
+            attach: PromptAttach::None,
+        });
+        for (picker, quick) in [(false, false), (true, false), (false, true), (false, false)] {
+            ui.picker.open = picker;
+            ui.quick_picker_open = quick;
+            let b = layout.draw(&mut p, &mut font, &ui, now);
+            let composer = !picker && !quick;
+            assert_eq!(
+                layout.shell_cache.as_ref().unwrap().includes_well(),
+                composer
+            );
+            assert_eq!(b.composer_visible, composer);
+            let at_send = b.hit(b.x + b.w - SEND_INSET, TOP + b.h - SEND_INSET);
+            assert_eq!(at_send == Hit::Send, composer);
+            assert_eq!(layout.caret.is_some(), composer);
+        }
+        ask(&mut ui, now, "Review this file.");
+        ui.set_approval_prompt("Run command".into(), "cargo test".into(), None);
+        ui.approval_focus = Hit::Deny;
+        let b = layout.draw(&mut p, &mut font, &ui, now);
+        assert!(layout.caret.is_none());
+        let (x, y, w, h) = b.deny_rect.unwrap();
+        assert!(h >= MIN_TARGET && w >= MIN_TARGET);
+        assert_eq!(b.hit(x + w / 2., y + h / 2.), Hit::Deny);
+        ui.approval_focus = Hit::None;
+        layout.draw(&mut p, &mut font, &ui, now);
+        assert!(layout.caret.is_some());
+    }
+}
+
+#[test]
+fn fitted_labels_preserve_whole_graphemes_and_face_widths() {
+    use unicode_segmentation::UnicodeSegmentation;
+    let data = crate::font::load().unwrap();
+    let mut f = Font::new(&data).unwrap();
+    let src = "Hi e\u{301} 🚀\u{200d}🚀 example label";
+    for face in FaceKind::ALL {
+        for width in 0..180 {
+            let (text, used) = fitted_kind(&mut f, src, FONT_LABEL, face, width as f32);
+            let prefix = text.trim_end_matches('…');
+            assert!(src.starts_with(prefix));
+            assert!(
+                src.grapheme_indices(true)
+                    .any(|(idx, _)| idx == prefix.len())
+                    || prefix == src
+            );
+            let em = f.em;
+            let actual: f32 = text
+                .chars()
+                .map(|ch| f.advance_kind(ch, face) * FONT_LABEL / em)
+                .sum();
+            assert!((used - actual).abs() < 0.001 && used <= width as f32);
+        }
+    }
+}

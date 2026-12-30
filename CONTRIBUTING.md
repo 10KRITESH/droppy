@@ -2,12 +2,12 @@
 
 Droppy is split into two deliberately isolated Rust crates:
 
-- **Root crate (`droppy`)** — lightweight Wayland layer-shell overlay (~3.5 MB stripped release binary, 66 normal crates, MSRV `1.91`).
-- **Settings crate (`droppy-settings`)** — companion GPUI settings GUI (~31.3 MiB stripped release binary, 504 normal crates, MSRV `1.95`).
+- **Root crate (`droppy`)** — lightweight Wayland layer-shell overlay (~3.5 MiB stripped release binary, 66 normal crates, MSRV `1.91`).
+- **Settings crate (`droppy-settings`)** — companion GPUI settings GUI (~31.4 MiB stripped release binary, 504 normal crates, MSRV `1.95`).
 
 ## Development Prerequisites
 
-- Rust stable (`rust-toolchain.toml` pins `channel = "stable"` with `rustfmt` and `clippy`).
+- Rust stable (`rust-toolchain.toml` tracks floating `channel = "stable"` with `rustfmt` and `clippy`; MSRVs are declared in each `Cargo.toml`).
 - System libraries: `libxkbcommon`, `wayland`, `xkb-data`, `fontconfig` (plus `libxcb`, `libvulkan`, `libfreetype`, `libssl`, `pkg-config` for `droppy-settings`).
 - Runtime helpers for manual testing: `wl-clipboard`, `curl`, `grim`, `slurp`, `secret-tool` (`libsecret`), `notify-send` (`libnotify`), `xdg-utils`.
 

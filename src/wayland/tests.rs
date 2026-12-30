@@ -24,7 +24,7 @@ fn axis_scroll_rejects_non_finite_values() {
 }
 #[test]
 fn keyboard_and_escape() {
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, Instant::now()));
     st.keyboard = Some(test_xkb_state());
@@ -43,7 +43,7 @@ fn keyboard_and_escape() {
 #[test]
 fn cut_only_deletes_the_confirmed_selection() {
     let now = Instant::now();
-    let mut st = State::new(Ui::new(Style::load(), now));
+    let mut st = State::new(Ui::new(Style::test_default(), now));
     st.app.ui.insert(now, "draft");
     st.app.ui.draft.anchor = 0;
     let cut = || Some(CopyOutcome::Done(Action::Cut("draft".into(), 0..5)));
@@ -109,7 +109,7 @@ fn click_controls() {
 #[test]
 fn dismiss_keeps_chat_and_manual_reset_forgets_it() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.app.conversation = Some("only-this-chat".into());
@@ -137,7 +137,7 @@ fn dismiss_keeps_chat_and_manual_reset_forgets_it() {
 #[test]
 fn enter_reviews_before_retry_and_ctrl_n_keeps_visibility() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.app.ui.picker.active.id = "--invalid".into();
@@ -187,7 +187,7 @@ fn dismissal_discards_ready_and_pending_images_even_during_fade() {
 #[test]
 fn collapsed_ready_attachment_expands_before_send_and_revokes_approval() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut app = crate::app::App::new(Ui::new(style, now));
     app.set_approval(true);
@@ -216,12 +216,13 @@ fn collapsed_ready_attachment_expands_before_send_and_revokes_approval() {
 #[test]
 fn screenshot_button_queues_capture() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.app.ui.set_expanded(now, true);
     st.bounds = Bounds::new(1., 1.);
     st.bounds.h = 200.;
+    st.bounds.composer_visible = true;
     let x = st.bounds.x + 32.;
     let y = TOP + st.bounds.h - 12. - st.bounds.field_h + 22.;
     st.motion(x as f64, y as f64);
@@ -257,7 +258,7 @@ fn hit_permission_decision_maps_exact_decisions() {
 fn approval_buttons_send_explicit_decision() {
     use crate::agy::PermissionDecision;
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let data = font::load().unwrap();
     let mut face = font::Font::new(&data).unwrap();
@@ -299,7 +300,7 @@ fn approval_buttons_send_explicit_decision() {
 #[test]
 fn approval_click_ignored_when_request_id_changes_before_release() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let data = font::load().unwrap();
     let mut face = font::Font::new(&data).unwrap();
@@ -337,7 +338,7 @@ fn approval_click_ignored_when_request_id_changes_before_release() {
 #[test]
 fn startup_auto_approve_default_cleared_on_image_turn() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut app = crate::app::App::new(Ui::new(style, now));
     let config = crate::config::Config {
@@ -370,7 +371,7 @@ fn startup_auto_approve_default_cleared_on_image_turn() {
 #[test]
 fn reset_view_interaction_clears_pressed_and_hover() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.app.ui.insert(now, "hello world");
@@ -410,7 +411,7 @@ fn invalid_config_blocks_with_screen_capture() {
 #[test]
 fn image_turn_after_toggled_off_auto_approve_clears_conversation() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut app = crate::app::App::new(Ui::new(style, now));
     app.set_approval(true);
@@ -439,7 +440,7 @@ fn image_turn_after_toggled_off_auto_approve_clears_conversation() {
 #[test]
 fn tool_interruption_marks_turn_uncertain() {
     let now = Instant::now();
-    let mut app = crate::app::App::new(Ui::new(Style::load(), now));
+    let mut app = crate::app::App::new(Ui::new(Style::test_default(), now));
     app.ui.insert(now, "run tool");
     app.ui.submitted(now);
     app.job = Some(crate::backend::Session::Agy(Box::new(
@@ -453,7 +454,7 @@ fn tool_interruption_marks_turn_uncertain() {
 #[test]
 fn invalid_reload_revokes_existing_job() {
     let now = Instant::now();
-    let mut app = crate::app::App::new(Ui::new(Style::load(), now));
+    let mut app = crate::app::App::new(Ui::new(Style::test_default(), now));
     app.set_approval(true);
     app.job = Some(crate::backend::Session::Agy(Box::new(
         crate::agy::Job::launch(std::process::Command::new("cat")).unwrap(),
@@ -472,7 +473,7 @@ fn invalid_reload_revokes_existing_job() {
 #[test]
 fn approval_requires_visible_stable_badge_and_fresh_chat() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.app.ui.set_expanded(now, true);
@@ -509,7 +510,7 @@ fn approval_requires_visible_stable_badge_and_fresh_chat() {
     st.click(true);
     st.click(false);
     assert!(st.app.ui.auto_approve);
-    st.app.ui.reset_chat(Style::load());
+    st.app.ui.reset_chat(Style::test_default());
     assert!(!st.app.ui.auto_approve);
     st.app.ui.insert(now, "synthetic");
     st.app.ui.submitted(now);
@@ -587,7 +588,7 @@ fn configured_expansion_and_reload_preserve_active_turn_and_security_policy() {
 #[test]
 fn escape_mode_hide_dismisses_without_cancelling_waiting_turn() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.keyboard = Some(test_xkb_state());
@@ -610,7 +611,7 @@ fn escape_mode_hide_dismisses_without_cancelling_waiting_turn() {
 #[test]
 fn background_notices_are_opt_in_content_free_and_edge_triggered() {
     let now = Instant::now();
-    let mut st = State::new(Ui::new(Style::load(), now));
+    let mut st = State::new(Ui::new(Style::test_default(), now));
     st.app.ui.insert(now, "private question");
     st.app.ui.submitted(now);
     st.app
@@ -639,7 +640,7 @@ fn background_notices_are_opt_in_content_free_and_edge_triggered() {
 #[test]
 fn confirm_quit_active_requires_two_presses_when_waiting() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.app.config.confirm_quit_active = true;
@@ -682,7 +683,7 @@ fn confirm_quit_active_requires_two_presses_when_waiting() {
 #[test]
 fn ipc_revoke_grants_and_cancel_task() {
     let now = Instant::now();
-    let mut st = State::new(Ui::new(Style::load(), now));
+    let mut st = State::new(Ui::new(Style::test_default(), now));
     st.app.conversation = Some("active".into());
 
     // Idle CancelTask is a no-op.
@@ -727,7 +728,7 @@ fn quick_prompts_picker_inserts_without_autosubmit_and_queues_capture() {
     use crate::config::{PromptAttach, QuickPrompt};
 
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     let kb = test_xkb_state();
@@ -835,7 +836,7 @@ fn quick_prompts_picker_inserts_without_autosubmit_and_queues_capture() {
 fn live_reload_updates_capture_and_activates_latest_provider_on_reset() {
     use crate::config::{Config, ProviderKind};
     let now = Instant::now();
-    let mut st = State::new(Ui::new(Style::load(), now));
+    let mut st = State::new(Ui::new(Style::test_default(), now));
     st.app.ui.insert(now, "initial");
     st.app.ui.submitted(now);
     let mut cfg =
@@ -850,7 +851,7 @@ fn live_reload_updates_capture_and_activates_latest_provider_on_reset() {
     assert_eq!(st.app.config.jpeg_quality, 85);
     assert!(st.app.config.is_ignored_window("mock-editor", ""));
     assert_eq!(st.app.config.provider.active, ProviderKind::Agy);
-    st.app.reset_chat(Style::load());
+    st.app.reset_chat(Style::test_default());
     assert!(
         matches!(st.handle_ipc(ipc::Command::Status,true,false),ipc::Reply::Running{provider:ProviderKind::Ollama,model,..} if model=="team/mock")
     );
@@ -861,9 +862,9 @@ fn stop_release_after_completion_keeps_draft_and_reset_clears_canvas() {
     let data = font::load().unwrap();
     let mut f = font::Font::new(&data).unwrap();
     let t = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
-    let mut reset_style = Style::load();
+    let mut reset_style = Style::test_default();
     reset_style.speed = 0.;
     let mut st = State::new(Ui::new(style, t));
     let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
@@ -896,13 +897,14 @@ fn stop_release_after_completion_keeps_draft_and_reset_clears_canvas() {
 #[test]
 fn screenshot_button_rejects_provider_without_image_support() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.app.config.provider.active = crate::config::ProviderKind::OpenCode;
     st.app.ui.set_expanded(now, true);
     st.bounds = Bounds::new(1., 1.);
     st.bounds.h = 200.;
+    st.bounds.composer_visible = true;
     let x = st.bounds.x + 32.;
     let y = TOP + st.bounds.h - 12. - st.bounds.field_h + 22.;
     st.motion(x as f64, y as f64);
@@ -917,7 +919,7 @@ fn screenshot_button_rejects_provider_without_image_support() {
 
 #[test]
 fn repeat_stops_when_shortcut_modifiers_are_active() {
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, Instant::now()));
     st.keyboard = Some(test_xkb_state());
@@ -937,7 +939,7 @@ fn repeat_stops_when_shortcut_modifiers_are_active() {
 #[test]
 fn arrows_browse_prompts_at_row_edges_and_restore_draft() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.keyboard = Some(test_xkb_state());
@@ -967,7 +969,7 @@ fn arrows_browse_prompts_at_row_edges_and_restore_draft() {
     arrow(&mut st, 108);
     assert_eq!(st.app.ui.draft.text, "α\nb");
     assert_eq!(st.app.ui.draft.cursor, cursor);
-    st.app.ui.reset_chat(Style::load());
+    st.app.ui.reset_chat(Style::test_default());
     arrow(&mut st, 103);
     assert!(st.app.ui.draft.text.is_empty());
 }
@@ -978,7 +980,7 @@ fn quick_prompt_click_inserts_without_autosend_and_ignores_approval() {
     use crate::config::{PromptAttach, QuickPrompt};
 
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let data = font::load().unwrap();
     let mut face = font::Font::new(&data).unwrap();
@@ -1044,7 +1046,7 @@ fn approval_keyboard_navigation_paging_and_ctrl_p_guard() {
     use crate::config::{PromptAttach, QuickPrompt};
 
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let data = font::load().unwrap();
     let mut face = font::Font::new(&data).unwrap();
@@ -1191,7 +1193,7 @@ fn approval_keyboard_navigation_paging_and_ctrl_p_guard() {
 #[test]
 fn retry_after_error_keeps_newly_attached_screenshot() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let data = font::load().unwrap();
     let mut face = font::Font::new(&data).unwrap();
@@ -1238,7 +1240,7 @@ fn retry_after_error_keeps_newly_attached_screenshot() {
 #[test]
 fn sync_hover_updates_when_layout_moves_under_stationary_pointer() {
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.app.ui.set_expanded(now, true);
@@ -1280,7 +1282,7 @@ fn sync_hover_updates_when_layout_moves_under_stationary_pointer() {
 #[test]
 fn copy_shortcut_text_includes_errors_on_ctrl_shift_c() {
     let now = Instant::now();
-    let mut ui = Ui::new(Style::load(), now);
+    let mut ui = Ui::new(Style::test_default(), now);
     assert_eq!(input::copy_shortcut_text(&ui, false), None);
     assert_eq!(input::copy_shortcut_text(&ui, true), None);
 
@@ -1306,7 +1308,7 @@ fn quick_picker_scroll_and_keys_use_ui_snapshot() {
     use crate::config::{PromptAttach, QuickPrompt};
 
     let now = Instant::now();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let mut st = State::new(Ui::new(style, now));
     st.keyboard = Some(test_xkb_state());
@@ -1369,7 +1371,7 @@ fn throttled_deltas_wait_for_the_deadline_without_polling_hidden_views() {
     let data = font::load().unwrap();
     let mut face = font::Font::new(&data).unwrap();
     let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
-    let mut style = Style::load();
+    let mut style = Style::test_default();
     style.speed = 0.;
     let now = Instant::now();
     let mut st = State::new(Ui::new(style, now));
@@ -1399,7 +1401,7 @@ fn reconnect_backoff_collects_background_session_without_a_compositor() {
     else {
         panic!("expected private IPC server")
     };
-    let mut st = State::new(Ui::new(Style::load(), Instant::now()));
+    let mut st = State::new(Ui::new(Style::test_default(), Instant::now()));
     st.app.config.provider.active = crate::config::ProviderKind::Ollama;
     st.app.prewarm();
     wait_for_reconnect(&mut st, &mut server, false, Duration::from_millis(100)).unwrap();

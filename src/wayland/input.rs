@@ -1,5 +1,30 @@
 use super::*;
 
+fn compose_or_utf8(
+    compose: &mut xkb::compose::State,
+    state: &xkb::State,
+    code: xkb::Keycode,
+    sym: xkb::Keysym,
+) -> String {
+    use xkb::compose::{FeedResult, Status};
+    match compose.feed(sym) {
+        FeedResult::Accepted => match compose.status() {
+            Status::Composing => String::new(),
+            Status::Composed => {
+                let s = compose.utf8().unwrap_or_default();
+                compose.reset();
+                s
+            }
+            Status::Cancelled => {
+                compose.reset();
+                state.key_get_utf8(code)
+            }
+            Status::Nothing => state.key_get_utf8(code),
+        },
+        FeedResult::Ignored => state.key_get_utf8(code),
+    }
+}
+
 pub(super) fn copy_shortcut_text(ui: &Ui, shift: bool) -> Option<&str> {
     if shift {
         (!ui.chat.answer.is_empty()).then_some(ui.chat.answer.as_str())
@@ -125,31 +150,42 @@ impl State {
             self.app.dirty = true
         }
     }
-    fn insert_quick_prompt(&mut self, index: usize, now: Instant) {
-        let ui = &mut self.app.ui;
-        if !ui.quick_picker_open || ui.chat.approval.is_some() {
+    fn queue_capture(&mut self, req: crate::capture::CaptureRequest) {
+        if !self.app.config.provider.active.supports_images() {
+            self.app.ui.notify(crate::app::unsupported_image_notice(
+                self.app.config.provider.active,
+                false,
+            ));
+            self.app.dirty = true;
             return;
         }
-        let Some(qp) = ui.quick_prompts.get(index) else {
+        self.pending_capture = Some(req);
+    }
+    fn insert_quick_prompt(&mut self, index: usize, now: Instant) {
+        if !self.app.ui.quick_picker_open || self.app.ui.chat.approval.is_some() {
+            return;
+        }
+        let Some(qp) = self.app.ui.quick_prompts.get(index).cloned() else {
             return;
         };
-        ui.quick_picker_idx = index;
-        ui.quick_picker_open = false;
-        if !ui.draft.fits(&qp.prompt) {
-            ui.notify("Draft exceeds 8192-byte limit");
+        if !self.app.ui.draft.fits(&qp.prompt) {
+            self.app.ui.notify("Draft exceeds 8192-byte limit");
+            self.app.dirty = true;
             return;
         }
-        ui.draft.insert(&qp.prompt);
+        self.app.ui.quick_picker_idx = index;
+        self.app.ui.quick_picker_open = false;
+        self.app.ui.draft.insert(&qp.prompt);
         match qp.attach {
             crate::config::PromptAttach::None => {}
             crate::config::PromptAttach::Full => {
-                self.pending_capture = Some(crate::capture::CaptureRequest::Full)
+                self.queue_capture(crate::capture::CaptureRequest::Full);
             }
             crate::config::PromptAttach::Region => {
-                self.pending_capture = Some(crate::capture::CaptureRequest::Region)
+                self.queue_capture(crate::capture::CaptureRequest::Region);
             }
         }
-        ui.set_expanded(now, true);
+        self.app.ui.set_expanded(now, true);
     }
     pub(super) fn press(&mut self, key: u32) {
         use xkb::keysyms as k;
@@ -224,7 +260,7 @@ impl State {
             self.app.dirty = true;
             return;
         }
-        if self.app.ui.quick_picker_open && !active(xkb::MOD_NAME_LOGO) {
+        if self.app.ui.quick_picker_open && !ctrl && !alt && !logo {
             let len = self.app.ui.quick_prompts.len();
             if len == 0 {
                 self.app.ui.quick_picker_open = false;
@@ -245,7 +281,7 @@ impl State {
             }
             return;
         }
-        if self.app.ui.picker.open && !active(xkb::MOD_NAME_LOGO) {
+        if self.app.ui.picker.open && !ctrl && !alt && !logo {
             let p = &mut self.app.ui.picker;
             match sym {
                 k::KEY_Escape => p.open = false,
@@ -391,10 +427,10 @@ impl State {
                     }
                 }
                 k::KEY_s | k::KEY_S if shift => {
-                    self.pending_capture = Some(crate::capture::CaptureRequest::Full);
+                    self.queue_capture(crate::capture::CaptureRequest::Full);
                 }
                 k::KEY_r | k::KEY_R if shift => {
-                    self.pending_capture = Some(crate::capture::CaptureRequest::Region);
+                    self.queue_capture(crate::capture::CaptureRequest::Region);
                 }
                 k::KEY_x | k::KEY_X if shift => {
                     self.app.ui.attachment = Attachment::None;
@@ -462,7 +498,12 @@ impl State {
                 k::KEY_BackSpace => d.erase(false),
                 k::KEY_Delete => d.erase(true),
                 _ => {
-                    let text = state.key_get_utf8(code);
+                    let sym = state.key_get_one_sym(code);
+                    let text = if let Some(compose) = self.compose.as_mut() {
+                        compose_or_utf8(compose, state, code, sym)
+                    } else {
+                        state.key_get_utf8(code)
+                    };
                     if !text.is_empty() && !text.chars().any(char::is_control) {
                         self.app.ui.insert(now, &text)
                     }
@@ -504,7 +545,9 @@ impl State {
     pub(super) fn refresh_cursor(&mut self) {
         let shape = match self.app.ui.hover {
             Hit::Draft => cursor::Shape::Text,
+            Hit::Send if !self.app.ui.send_enabled() => cursor::Shape::Default,
             Hit::AutoApprove if !self.app.ui.approval_available() => cursor::Shape::Default,
+            Hit::Sandbox if self.app.ui.auto_approve => cursor::Shape::Default,
             Hit::Model
             | Hit::AutoApprove
             | Hit::Sandbox

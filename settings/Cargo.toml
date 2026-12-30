@@ -29,7 +29,7 @@ debug=0
 opt-level = "s"
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+strip = true
 # Keep droppy-settings itself at opt-level = 3 for snappy wallpaper/preview rendering.
 [profile.release.package.droppy-settings]
 opt-level = 3

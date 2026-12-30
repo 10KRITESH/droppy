@@ -35,6 +35,9 @@ pub enum Command {
 pub enum Reply {
     Ok,
     Busy,
+    Error {
+        reason: String,
+    },
     Running {
         visible: bool,
         waiting: bool,
@@ -192,13 +195,25 @@ fn send_client(sock_path: &Path, cmd: Command) -> Result<Reply> {
     stream.set_nonblocking(false)?;
     let mut buf = serde_json::to_vec(&cmd)?;
     buf.push(b'\n');
-    stream.set_write_timeout(Some(remaining()?))?;
-    stream.write_all(&buf)?;
+    let mut written = 0;
+    while written < buf.len() {
+        stream.set_write_timeout(Some(remaining()?))?;
+        match stream.write(&buf[written..]) {
+            Ok(0) => bail!("Peer closed IPC socket before reading request"),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
     let mut line = Vec::new();
     let mut chunk = [0; MAX_MSG_BYTES as usize];
     loop {
         stream.set_read_timeout(Some(remaining()?))?;
-        let n = stream.read(&mut chunk)?;
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 || line.len() + n > chunk.len() {
             bail!("Incomplete or oversized IPC reply");
         }

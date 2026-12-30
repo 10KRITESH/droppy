@@ -38,7 +38,7 @@ impl Choice {
                 .family
                 .chars()
                 .chain(self.effort.chars())
-                .any(char::is_control)
+                .any(|c| c.is_control() || crate::config::has_bidi_control(c))
     }
     pub fn persist(self) -> std::io::Result<crate::worker::Worker<bool>> {
         crate::worker::Worker::spawn("droppy-model-save", move || {

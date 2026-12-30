@@ -3,22 +3,198 @@
 use anyhow::{Context, Result, bail};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{OFlags, fcntl_setfl},
-    process::{Pid, PidfdFlags, pidfd_open},
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open},
 };
 use std::{
+    future::Future,
     io::{self, Read, Write},
-    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    os::unix::process::CommandExt,
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
+    sync::{
+        OnceLock,
+        mpsc::{self, Sender},
+    },
     time::{Duration, Instant},
 };
+#[cfg(not(test))]
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context as TaskContext, Poll, Waker},
+};
 
-fn detach_child(mut child: Child) {
-    let _ = child.kill();
-    let _ = std::thread::Builder::new()
-        .name("droppy-reap".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
+#[cfg(not(test))]
+struct BlockingResult<T> {
+    value: Option<T>,
+    waker: Option<Waker>,
+}
+
+#[cfg(not(test))]
+struct BlockingFuture<T>(Arc<Mutex<BlockingResult<T>>>);
+
+#[cfg(not(test))]
+impl<T> Future for BlockingFuture<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<T> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = state.value.take() {
+            Poll::Ready(value)
+        } else {
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+#[cfg(not(test))]
+type PoolJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[cfg(not(test))]
+fn blocking_pool() -> &'static Sender<PoolJob> {
+    static POOL: OnceLock<Sender<PoolJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PoolJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..2 {
+            let rx = Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("droppy-subproc-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(f) => f(),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        tx
+    })
+}
+
+/// Run a blocking subprocess operation on a dedicated 2-thread worker pool
+/// without occupying GPUI's shared `background_executor` threads.
+/// Under `#[cfg(test)]`, executes inline so GPUI's deterministic `TestScheduler`
+/// never observes wakes from an external OS thread.
+#[cfg(not(test))]
+pub(crate) fn spawn_blocking<T, F>(f: F) -> impl Future<Output = T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let slot = Arc::new(Mutex::new(BlockingResult {
+        value: None,
+        waker: None,
+    }));
+    let slot_tx = Arc::clone(&slot);
+    let _ = blocking_pool().send(Box::new(move || {
+        let res = f();
+        let waker = {
+            let mut state = slot_tx.lock().unwrap_or_else(|e| e.into_inner());
+            state.value = Some(res);
+            state.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }));
+    BlockingFuture(slot)
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_blocking<T, F>(f: F) -> impl Future<Output = T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    std::future::ready(f())
+}
+
+const MAX_STDERR_BYTES: usize = 4096;
+
+struct ReapGroup(Child);
+impl Drop for ReapGroup {
+    fn drop(&mut self) {
+        if let Some(group) = Pid::from_raw(self.0.id() as i32) {
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn reaper_sender() -> Option<&'static Sender<Child>> {
+    static REAPER: OnceLock<Option<Sender<Child>>> = OnceLock::new();
+    REAPER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Child>();
+            std::thread::Builder::new()
+                .name("droppy-reap".into())
+                .spawn(move || {
+                    while let Ok(child) = rx.recv() {
+                        let guard = ReapGroup(child);
+                        std::thread::sleep(Duration::from_millis(40));
+                        drop(guard);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn set_nonblocking_fd<Fd: rustix::fd::AsFd>(fd: &Fd) -> Result<()> {
+    let flags = fcntl_getfl(fd)?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+fn detach_child(child: Child) {
+    let guard = ReapGroup(child);
+    if let Some(group) = Pid::from_raw(guard.0.id() as i32) {
+        let _ = kill_process_group(group, Signal::TERM);
+    }
+    if let Some(tx) = reaper_sender() {
+        let guard = std::mem::ManuallyDrop::new(guard);
+        let child = unsafe { std::ptr::read(&guard.0) };
+        if let Err(err) = tx.send(child) {
+            drop(ReapGroup(err.0));
+        }
+    } else {
+        drop(guard);
+    }
+}
+
+fn drain_stderr(stderr: &mut Option<ChildStderr>, buf: &mut Vec<u8>) {
+    let Some(pipe) = stderr.as_mut() else {
+        return;
+    };
+    let mut chunk = [0u8; 1024];
+    for _ in 0..8 {
+        match pipe.read(&mut chunk) {
+            Ok(0) => {
+                *stderr = None;
+                break;
+            }
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > MAX_STDERR_BYTES {
+                    buf.drain(..buf.len() - MAX_STDERR_BYTES);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => {
+                *stderr = None;
+                break;
+            }
+        }
+    }
 }
 
 fn drain_stdout(
@@ -77,17 +253,18 @@ pub(crate) fn run_bounded(
     detach_after_stdin: bool,
     owner: Option<std::sync::Weak<()>>,
 ) -> Result<(Option<ExitStatus>, Vec<u8>)> {
-    cmd.stdin(if stdin_data.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(if max_stdout.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stderr(Stdio::null());
+    cmd.process_group(0)
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(if max_stdout.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(Stdio::piped());
     let cancelled = || {
         owner
             .as_ref()
@@ -99,17 +276,22 @@ pub(crate) fn run_bounded(
     let mut child = cmd.spawn().context("Failed to launch command")?;
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let mut err_buf = Vec::new();
     if let Some(ref pipe) = stdin
-        && let Err(e) = fcntl_setfl(pipe, OFlags::NONBLOCK)
+        && let Err(e) = set_nonblocking_fd(pipe)
     {
         detach_child(child);
-        return Err(e.into());
+        return Err(e);
     }
     if let Some(ref pipe) = stdout
-        && let Err(e) = fcntl_setfl(pipe, OFlags::NONBLOCK)
+        && let Err(e) = set_nonblocking_fd(pipe)
     {
         detach_child(child);
-        return Err(e.into());
+        return Err(e);
+    }
+    if let Some(ref pipe) = stderr {
+        let _ = set_nonblocking_fd(pipe);
     }
     let pidfd =
         Pid::from_raw(child.id() as i32).and_then(|pid| pidfd_open(pid, PidfdFlags::empty()).ok());
@@ -133,6 +315,7 @@ pub(crate) fn run_bounded(
     }
     let mut detached = false;
     let result: Result<()> = loop {
+        drain_stderr(&mut stderr, &mut err_buf);
         if cancelled() {
             break Err(anyhow::anyhow!("Command cancelled"));
         }
@@ -142,6 +325,7 @@ pub(crate) fn run_bounded(
             status = Some(exit);
         }
         if let Some(exit) = status {
+            drain_stderr(&mut stderr, &mut err_buf);
             if let Err(err) = drain_stdout(&mut stdout, &mut out, max_stdout) {
                 break Err(err);
             }
@@ -320,5 +504,37 @@ mod tests {
         .unwrap();
         assert_eq!(out, b"hello stdin");
         assert!(status.unwrap().success());
+    }
+
+    #[test]
+    fn timeout_kills_grandchild_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("sleep 30 & echo $! > '{}' && wait", pid_file.display()),
+        ]);
+        let err = run_bounded(
+            cmd,
+            None,
+            None,
+            Duration::from_millis(150),
+            "Command timed out",
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        std::thread::sleep(Duration::from_millis(120));
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<i32>()
+            && let Some(p) = Pid::from_raw(pid)
+        {
+            assert!(
+                rustix::process::test_kill_process(p).is_err(),
+                "grandchild {pid} still alive after timeout"
+            );
+        }
     }
 }

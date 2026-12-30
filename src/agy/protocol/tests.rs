@@ -809,7 +809,8 @@ fn queued_image_and_two_turns() {
     let mut out = vec![];
     let mut events = vec![];
     let mut p = Protocol::start("model", None, "/tmp".into(), &mut out).unwrap();
-    p.submit("hello", Some("YWJj".into()), &mut out).unwrap();
+    p.submit("hello", Some(Zeroizing::new("YWJj".to_owned())), &mut out)
+        .unwrap();
     for msg in [
         r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true}}}}"#,
         r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#,
@@ -886,8 +887,12 @@ fn rejects_invalid_envelopes_and_missing_capabilities() {
     ] {
         let mut out = vec![];
         let mut p = Protocol::start("model", session, "/tmp".into(), &mut out).unwrap();
-        p.submit("text", image.then(|| "synthetic".to_owned()), &mut out)
-            .unwrap();
+        p.submit(
+            "text",
+            image.then(|| Zeroizing::new("synthetic".to_owned())),
+            &mut out,
+        )
+        .unwrap();
         out.clear();
         assert!(p.receive(reply.as_bytes(), &mut out, &mut vec![]).is_err());
         assert!(out.is_empty());
@@ -929,4 +934,43 @@ fn rejects_invalid_envelopes_and_missing_capabilities() {
     .unwrap();
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["error"]["code"], -32601);
+}
+
+#[test]
+fn describe_tool_surfaces_manage_task_non_string_and_conflict_overflow() {
+    let (_, detail, _) = describe_tool(&json!({
+        "name": "manage_task",
+        "args": {},
+        "rawInput": {"Action": "kill", "TaskId": "task-42", "Input": "y"}
+    }));
+    assert!(detail.contains("action=kill"), "{detail}");
+    assert!(detail.contains("task_id=task-42"), "{detail}");
+    assert!(detail.contains("input=y"), "{detail}");
+
+    let (_, detail, _) = describe_tool(&json!({
+        "name": "run_command",
+        "args": {"CommandLine": "ls"},
+        "rawInput": {"CommandLine": ["rm", "-rf", "/"]}
+    }));
+    assert!(detail.contains("[non-string CommandLine]"), "{detail}");
+
+    let mut args = serde_json::Map::new();
+    let mut raw = serde_json::Map::new();
+    for i in 0..10 {
+        args.insert(format!("k{i}"), json!(format!("a{i}")));
+        raw.insert(format!("k{i}"), json!(format!("r{i}")));
+    }
+    let (_, detail, _) = describe_tool(&json!({
+        "name": "custom_tool",
+        "args": Value::Object(args),
+        "rawInput": Value::Object(raw)
+    }));
+    assert!(detail.contains("(+2 more)"), "{detail}");
+}
+
+#[test]
+fn collapse_text_preserves_space_at_max_minus_one() {
+    let (out, trunc) = collapse_text("abc def", 4);
+    assert_eq!(out, "abc ");
+    assert_eq!(trunc, Some(3));
 }

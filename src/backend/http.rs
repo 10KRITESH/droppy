@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{OFlags, fcntl_setfl},
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -25,6 +25,29 @@ const MAX_REPLY_BYTES: usize = 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 4096;
 const MAX_ERROR_BODY_BYTES: usize = 8192;
 const MAX_META_BYTES: usize = 256 * 1024;
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+fn set_nonblocking_fd<Fd: rustix::fd::AsFd>(fd: &Fd) -> Result<()> {
+    let flags = fcntl_getfl(fd)?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+fn push_curl_quoted(out: &mut Zeroizing<String>, val: &str) -> Result<()> {
+    if val.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        bail!("Invalid control character in curl configuration value");
+    }
+    out.push('"');
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    Ok(())
+}
 
 fn make_status_marker() -> String {
     use std::sync::atomic::AtomicU64;
@@ -47,13 +70,6 @@ fn make_status_marker() -> String {
         .map_or(0, |d| d.as_nanos());
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("__DROPPY_HTTP_{:x}_{}_{seq}__:", nanos, std::process::id())
-}
-
-fn redact_secret(text: &str, secret: Option<&str>) -> String {
-    match secret.filter(|s| !s.is_empty()) {
-        Some(key) if text.contains(key) => text.replace(key, "[redacted]"),
-        _ => text.to_owned(),
-    }
 }
 
 /// Quote a value safely for `curl -K -` config syntax.
@@ -103,12 +119,9 @@ fn build_curl_command(
 ) -> Command {
     let proto = proto_for_endpoint(endpoint);
     let mut cmd = Command::new("curl");
-    crate::agy::filter_env(&mut cmd);
-    // `-q` must be the first argument to disable ~/.curlrc.
-    cmd.args(["-q", "-g", "-K", "-", "-sS"]);
-    if proto == "=http" {
-        cmd.args(["--noproxy", "*"]);
-    }
+    crate::policy::filter_backend_env(&mut cmd);
+    // `-q` must be the first argument to disable ~/.curlrc; loopback HTTP and HTTPS bypass proxies.
+    cmd.args(crate::policy::curl_hardening_args(endpoint));
     if streaming {
         cmd.args(["-N", "--no-buffer"]);
     }
@@ -174,13 +187,25 @@ fn extract_error_message_redacted(body: &str, secret: Option<&str>) -> Option<St
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
-            return Some(redact_secret(&sanitize_error_text(msg), secret));
+            return Some(crate::policy::redact_and_sanitize_error(
+                msg,
+                secret,
+                crate::policy::MAX_ERROR_CHARS,
+            ));
         }
         if let Some(msg) = val.get("error").and_then(Value::as_str) {
-            return Some(redact_secret(&sanitize_error_text(msg), secret));
+            return Some(crate::policy::redact_and_sanitize_error(
+                msg,
+                secret,
+                crate::policy::MAX_ERROR_CHARS,
+            ));
         }
         if let Some(msg) = val.get("message").and_then(Value::as_str) {
-            return Some(redact_secret(&sanitize_error_text(msg), secret));
+            return Some(crate::policy::redact_and_sanitize_error(
+                msg,
+                secret,
+                crate::policy::MAX_ERROR_CHARS,
+            ));
         }
     }
     None
@@ -190,26 +215,23 @@ fn extract_error_message(body: &str) -> Option<String> {
     extract_error_message_redacted(body, None)
 }
 
-fn sanitize_error_text(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(240)
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
-
 fn run_curl_get(
     url: &str,
     headers: &[Zeroizing<String>],
     timeout_secs: u32,
     limit: usize,
+    secret: Option<&str>,
 ) -> Result<(u16, String)> {
     let validated = validate_endpoint_url(url).map_err(|e| anyhow::anyhow!(e))?;
-    let mut cfg = Zeroizing::new(String::new());
-    cfg.push_str(&format!("url = {}\n", curl_quote(&validated)?));
+    let extra_cap = headers.iter().map(|h| h.len() + 16).sum::<usize>();
+    let mut cfg = Zeroizing::new(String::with_capacity(validated.len() + 16 + extra_cap));
+    cfg.push_str("url = ");
+    push_curl_quoted(&mut cfg, &validated)?;
+    cfg.push('\n');
     for h in headers {
-        cfg.push_str(&format!("header = {}\n", curl_quote(h)?));
+        cfg.push_str("header = ");
+        push_curl_quoted(&mut cfg, h)?;
+        cfg.push('\n');
     }
 
     let status_marker = make_status_marker();
@@ -240,12 +262,12 @@ fn run_curl_get(
         }
     };
     let mut stderr = child.stderr.take();
-    if let Err(e) = fcntl_setfl(&stdout, OFlags::NONBLOCK) {
+    if let Err(e) = set_nonblocking_fd(&stdout) {
         crate::agy::terminate_group(child, true);
-        return Err(e.into());
+        return Err(e);
     }
     if let Some(ref e) = stderr {
-        let _ = fcntl_setfl(e, OFlags::NONBLOCK);
+        let _ = set_nonblocking_fd(e);
     }
 
     let mut out = Vec::new();
@@ -289,7 +311,11 @@ fn run_curl_get(
                     let text = String::from_utf8_lossy(&out);
                     let (body, code) = split_status_footer(&text, &status_marker);
                     if !status.success() {
-                        let msg = sanitize_error_text(&String::from_utf8_lossy(&err_buf));
+                        let msg = crate::policy::redact_and_sanitize_error(
+                            &String::from_utf8_lossy(&err_buf),
+                            secret,
+                            crate::policy::MAX_ERROR_CHARS,
+                        );
                         bail!(
                             "{}",
                             if msg.is_empty() {
@@ -326,8 +352,19 @@ struct CurlJson<'a>(&'a mut Vec<u8>);
 impl Write for CurlJson<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let extra = bytes.iter().filter(|&&b| matches!(b, b'"' | b'\\')).count();
-        let needed = self.0.len() + bytes.len() + extra + 2; // closing quote and LF
-        crate::agy::grow_zeroized(self.0, needed, usize::MAX);
+        let needed = self
+            .0
+            .len()
+            .checked_add(bytes.len())
+            .and_then(|n| n.checked_add(extra))
+            .and_then(|n| n.checked_add(2))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "request size overflow"))?;
+        if !crate::agy::grow_zeroized(self.0, needed, MAX_REQUEST_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "request exceeds size limit",
+            ));
+        }
         if extra == 0 {
             self.0.extend_from_slice(bytes);
         } else {
@@ -452,7 +489,7 @@ pub(crate) enum SseOutcome {
     Error(String),
 }
 
-pub(crate) fn parse_openai_sse_data(data: &str) -> SseOutcome {
+pub(crate) fn parse_openai_sse_data_redacted(data: &str, secret: Option<&str>) -> SseOutcome {
     let trimmed = data.trim();
     if trimmed.is_empty() {
         return SseOutcome::Ignore;
@@ -464,10 +501,18 @@ pub(crate) fn parse_openai_sse_data(data: &str) -> SseOutcome {
         return SseOutcome::Error("Malformed provider event".into());
     };
     if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
-        return SseOutcome::Error(sanitize_error_text(msg));
+        return SseOutcome::Error(crate::policy::redact_and_sanitize_error(
+            msg,
+            secret,
+            crate::policy::MAX_ERROR_CHARS,
+        ));
     }
     if let Some(msg) = val.get("error").and_then(Value::as_str) {
-        return SseOutcome::Error(sanitize_error_text(msg));
+        return SseOutcome::Error(crate::policy::redact_and_sanitize_error(
+            msg,
+            secret,
+            crate::policy::MAX_ERROR_CHARS,
+        ));
     }
     if let Some(text) = val
         .pointer("/choices/0/delta/content")
@@ -479,7 +524,16 @@ pub(crate) fn parse_openai_sse_data(data: &str) -> SseOutcome {
     SseOutcome::Ignore
 }
 
-pub(crate) fn parse_anthropic_sse_data(event_name: &str, data: &str) -> SseOutcome {
+#[cfg(test)]
+pub(crate) fn parse_openai_sse_data(data: &str) -> SseOutcome {
+    parse_openai_sse_data_redacted(data, None)
+}
+
+pub(crate) fn parse_anthropic_sse_data_redacted(
+    event_name: &str,
+    data: &str,
+    secret: Option<&str>,
+) -> SseOutcome {
     let trimmed = data.trim();
     if trimmed.is_empty() {
         return SseOutcome::Ignore;
@@ -508,10 +562,19 @@ pub(crate) fn parse_anthropic_sse_data(event_name: &str, data: &str) -> SseOutco
                 .and_then(Value::as_str)
                 .or_else(|| val.get("message").and_then(Value::as_str))
                 .unwrap_or("Anthropic stream error");
-            SseOutcome::Error(sanitize_error_text(msg))
+            SseOutcome::Error(crate::policy::redact_and_sanitize_error(
+                msg,
+                secret,
+                crate::policy::MAX_ERROR_CHARS,
+            ))
         }
         _ => SseOutcome::Ignore,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn parse_anthropic_sse_data(event_name: &str, data: &str) -> SseOutcome {
+    parse_anthropic_sse_data_redacted(event_name, data, None)
 }
 
 #[derive(Default)]
@@ -528,11 +591,11 @@ impl SseEvent {
         self.data.push('\n');
         SseOutcome::Ignore
     }
-    fn dispatch(&mut self, anthropic: bool) -> SseOutcome {
+    fn dispatch(&mut self, anthropic: bool, secret: Option<&str>) -> SseOutcome {
         let outcome = if anthropic {
-            parse_anthropic_sse_data(&self.name, &self.data)
+            parse_anthropic_sse_data_redacted(&self.name, &self.data, secret)
         } else {
-            parse_openai_sse_data(&self.data)
+            parse_openai_sse_data_redacted(&self.data, secret)
         };
         self.name.clear();
         self.data.clear();
@@ -546,6 +609,7 @@ impl SseEvent {
 struct SseState {
     is_anthropic: bool,
     status_marker: String,
+    secret: Option<Zeroizing<String>>,
     event: SseEvent,
     non_sse_buf: String,
     http_code: Option<u16>,
@@ -555,10 +619,18 @@ struct SseState {
 }
 
 impl SseState {
+    #[cfg(test)]
     fn new(is_anthropic: bool, status_marker: String) -> Self {
+        Self::new_redacted(is_anthropic, status_marker, None)
+    }
+
+    fn new_redacted(is_anthropic: bool, status_marker: String, secret: Option<&str>) -> Self {
         Self {
             is_anthropic,
             status_marker,
+            secret: secret
+                .filter(|s| !s.is_empty())
+                .map(|s| Zeroizing::new(s.to_owned())),
             event: SseEvent::default(),
             non_sse_buf: String::new(),
             http_code: None,
@@ -596,7 +668,8 @@ impl SseState {
         if self.event.data.is_empty() {
             return true;
         }
-        let outcome = self.event.dispatch(self.is_anthropic);
+        let secret = self.secret.as_deref().map(String::as_str);
+        let outcome = self.event.dispatch(self.is_anthropic, secret);
         self.apply_outcome(outcome, emit)
     }
 
@@ -615,7 +688,8 @@ impl SseState {
         }
         if line.is_empty() || line == "data" || line.starts_with("data:") {
             let outcome = if line.is_empty() {
-                self.event.dispatch(self.is_anthropic)
+                let secret = self.secret.as_deref().map(String::as_str);
+                self.event.dispatch(self.is_anthropic, secret)
             } else {
                 let field = line.strip_prefix("data:").unwrap_or("");
                 self.event.push(field.strip_prefix(' ').unwrap_or(field))
@@ -653,7 +727,11 @@ impl SseState {
             return Some(Event::Failed(format!("HTTP {code}: {detail}")));
         }
         if !curl_status_ok {
-            let err = redact_secret(&sanitize_error_text(stderr), secret);
+            let err = crate::policy::redact_and_sanitize_error(
+                stderr,
+                secret,
+                crate::policy::MAX_ERROR_CHARS,
+            );
             return Some(Event::Failed(if err.is_empty() {
                 "HTTP request failed".into()
             } else {
@@ -771,21 +849,32 @@ pub(crate) fn stream_turn(
         }
     };
     let mut stderr = child.stderr.take();
-    if let Err(e) = fcntl_setfl(&stdout, OFlags::NONBLOCK) {
+    if let Err(e) = set_nonblocking_fd(&stdout) {
         crate::agy::terminate_group(child, true);
-        return Err(e.into());
+        return Err(e);
     }
     if let Some(ref e) = stderr {
-        let _ = fcntl_setfl(e, OFlags::NONBLOCK);
+        let _ = set_nonblocking_fd(e);
     }
 
     let mut line_buf = Vec::new();
     let mut err_buf = Vec::new();
-    let mut sse = SseState::new(is_anthropic, status_marker);
+    let secret = api_key.as_deref().map(String::as_str);
+    let mut sse = SseState::new_redacted(is_anthropic, status_marker, secret);
     let mut chunk = [0u8; 8192];
 
-    let mut handle_line =
-        |raw_line: &str| -> bool { sse.feed_line(raw_line, &mut |ev| tx.send(ev)) };
+    let mut emit_redacted = |ev: Event| -> bool {
+        let ev = match ev {
+            Event::Failed(msg) => Event::Failed(crate::policy::redact_and_sanitize_error(
+                &msg,
+                secret,
+                crate::policy::MAX_ERROR_CHARS,
+            )),
+            other => other,
+        };
+        tx.send(ev)
+    };
+    let mut handle_line = |raw_line: &str| -> bool { sse.feed_line(raw_line, &mut emit_redacted) };
 
     loop {
         crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, true);
@@ -822,7 +911,7 @@ pub(crate) fn stream_turn(
                             return Ok(());
                         }
                     }
-                    if !sse.flush_pending(&mut |ev| tx.send(ev)) {
+                    if !sse.flush_pending(&mut emit_redacted) {
                         crate::agy::terminate_group(child, true);
                         return Ok(());
                     }
@@ -852,9 +941,9 @@ pub(crate) fn stream_turn(
                     if let Some(ev) = sse.finalize_event(
                         status.success(),
                         &String::from_utf8_lossy(&err_buf),
-                        api_key.as_deref().map(String::as_str),
+                        secret,
                     ) {
-                        tx.send(ev);
+                        emit_redacted(ev);
                     }
                     return Ok(());
                 }
@@ -916,7 +1005,7 @@ pub fn list_ollama_models(endpoint: Option<&str>) -> Result<Vec<String>> {
         .unwrap_or("http://127.0.0.1:11434");
     let base = validate_endpoint_url(raw).map_err(|e| anyhow::anyhow!(e))?;
     let url = join_endpoint(&base, "/api/tags");
-    let (code, body) = run_curl_get(&url, &[], 3, MAX_META_BYTES)?;
+    let (code, body) = run_curl_get(&url, &[], 3, MAX_META_BYTES, None)?;
     if !(200..300).contains(&code) {
         let detail = extract_error_message(&body).unwrap_or_else(|| format!("HTTP {code}"));
         bail!("Ollama returned {detail}");
@@ -985,7 +1074,13 @@ pub fn test_connection(provider: &ProviderConfig) -> Result<String> {
                     k.as_str()
                 )));
             }
-            let (code, body) = run_curl_get(&url, &headers, 5, MAX_META_BYTES)?;
+            let (code, body) = run_curl_get(
+                &url,
+                &headers,
+                5,
+                MAX_META_BYTES,
+                key.as_deref().map(String::as_str),
+            )?;
             if !(200..300).contains(&code) {
                 let detail =
                     extract_error_message_redacted(&body, key.as_deref().map(String::as_str))
@@ -1354,11 +1449,58 @@ mod tests {
             SseOutcome::Ignore
         );
         assert!(event.data.capacity() > 64 * 1024);
-        assert_eq!(event.dispatch(false), SseOutcome::Delta("hi".into()));
+        assert_eq!(event.dispatch(false, None), SseOutcome::Delta("hi".into()));
         assert!(event.name.is_empty());
         assert!(event.data.is_empty());
         assert!(event.data.capacity() < 64 * 1024);
         assert!(event.data.capacity() <= 4096);
+    }
+
+    #[test]
+    fn redacts_secret_straddling_limit_across_json_and_sse() {
+        let key = "sk-boundary-secret-0123456789-XYZ";
+        let pad = "x".repeat(crate::policy::MAX_ERROR_CHARS - 8);
+        let body = serde_json::json!({ "error": { "message": format!("{pad}{key}") } }).to_string();
+        let redacted = extract_error_message_redacted(&body, Some(key)).unwrap();
+        assert!(!redacted.contains("sk-boundary"), "{redacted}");
+
+        let openai_sse = parse_openai_sse_data_redacted(&body, Some(key));
+        assert!(matches!(openai_sse, SseOutcome::Error(ref m) if !m.contains("sk-boundary")));
+
+        let anth_sse = parse_anthropic_sse_data_redacted("error", &body, Some(key));
+        assert!(matches!(anth_sse, SseOutcome::Error(ref m) if !m.contains("sk-boundary")));
+
+        let mut sse = SseState::new_redacted(false, "__M__:".into(), Some(key));
+        let mut events = Vec::new();
+        sse.feed_line(&format!("data: {body}"), &mut |e| {
+            events.push(e);
+            true
+        });
+        sse.feed_line("", &mut |e| {
+            events.push(e);
+            true
+        });
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Failed(msg)] if !msg.contains("sk-boundary")
+        ));
+
+        let stderr = format!("{pad}{key}");
+        let finalized = sse.finalize_event(false, &stderr, Some(key));
+        assert!(finalized.is_none()); // saw_error already emitted redacted event
+        let fresh_sse = SseState::new_redacted(false, "__M__:".into(), Some(key));
+        assert!(matches!(
+            fresh_sse.finalize_event(false, &stderr, Some(key)),
+            Some(Event::Failed(msg)) if !msg.contains("sk-boundary")
+        ));
+    }
+
+    #[test]
+    fn curl_json_enforces_size_limit() {
+        let mut buf = Vec::new();
+        let mut w = CurlJson(&mut buf);
+        let err = w.write(&vec![b'a'; MAX_REQUEST_BYTES + 1]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

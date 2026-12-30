@@ -6,6 +6,8 @@ use tiny_skia::{Pixmap, PremultipliedColorU8};
 struct OrbKey {
     phase_q: i32,
     alpha_q: u32,
+    ink: Rgb,
+    surface: Rgb,
     blue: Rgb,
     lilac: Rgb,
 }
@@ -30,6 +32,8 @@ pub fn draw(
     let key = OrbKey {
         phase_q: (phase * 120.).round() as i32,
         alpha_q: (alpha * 255.).round() as u32,
+        ink: s.ink,
+        surface: s.surface,
         blue: s.blue,
         lilac: s.lilac,
     };

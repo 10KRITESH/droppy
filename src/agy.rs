@@ -6,6 +6,10 @@ use rustix::{
     fs::{OFlags, fcntl_setfl},
     process::{Pid, Signal, kill_process_group},
 };
+use std::sync::{
+    Mutex, OnceLock,
+    mpsc::{self, Sender},
+};
 mod protocol;
 use protocol::Protocol;
 use std::{
@@ -54,6 +58,13 @@ pub(crate) fn app_dir() -> Result<PathBuf> {
         return workspace(Path::new(&dir));
     }
     let exe = std::env::current_exe()?;
+    if let Ok(dir) = resolve_app_dir(&exe) {
+        return Ok(dir);
+    }
+    #[cfg(test)]
+    if let Ok(dir) = workspace(Path::new(env!("CARGO_MANIFEST_DIR"))) {
+        return Ok(dir);
+    }
     resolve_app_dir(&exe)
 }
 
@@ -95,19 +106,67 @@ pub(crate) fn filter_env(cmd: &mut Command) {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+}
+
+fn help_advertises_sandbox(help: &str) -> bool {
+    help.split_whitespace().any(|tok| {
+        tok == "--sandbox"
+            || tok.starts_with("--sandbox=")
+            || tok.trim_matches(|c: char| matches!(c, ',' | ':' | '[' | ']' | '(' | ')'))
+                == "--sandbox"
+    })
+}
+
+fn verify_sandbox_capability(bin_path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    type SandboxCache = Option<(PathBuf, u64, i64, bool)>;
+    static CACHE: OnceLock<Mutex<SandboxCache>> = OnceLock::new();
+    let meta = std::fs::metadata(bin_path).ok();
+    let key = (
+        bin_path.to_path_buf(),
+        meta.as_ref().map_or(0, |m| m.len()),
+        meta.as_ref().map_or(0, |m| m.mtime()),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ref p, len, mtime, ok)) = *guard
+        && *p == key.0
+        && len == key.1
+        && mtime == key.2
+    {
+        return if ok {
+            Ok(())
+        } else {
+            bail!("AGY does not advertise --sandbox support; refusing to launch unsandboxed")
+        };
+    }
+    let mut cmd = Command::new(bin_path);
+    filter_env(&mut cmd);
+    cmd.args(["acp", "--help"]);
+    let out = run_stdout_bounded(cmd, 64 * 1024, Duration::from_secs(3))
+        .context("Failed to probe AGY sandbox capability (agy acp --help)")?;
+    let text = String::from_utf8_lossy(&out);
+    let ok = help_advertises_sandbox(&text);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key.0, key.1, key.2, ok));
+    }
+    if !ok {
+        bail!("AGY does not advertise --sandbox support; refusing to launch unsandboxed");
+    }
+    Ok(())
 }
 
 pub fn command() -> Result<Command> {
     let home = std::env::var_os("HOME").context("Missing HOME")?;
     let home_path = Path::new(&home);
     let local = home_path.join(".local/bin/agy");
-    let mut cmd = Command::new(if is_executable_file(&local) {
+    let bin = if is_executable_file(&local) {
         local
     } else {
         PathBuf::from("agy")
-    });
+    };
+    let mut cmd = Command::new(bin);
     filter_env(&mut cmd);
     cmd.current_dir(app_dir()?).env("NO_COLOR", "1");
     Ok(cmd)
@@ -115,7 +174,7 @@ pub fn command() -> Result<Command> {
 
 fn configure(cmd: &mut Command, auto_approve: bool, sandbox: bool) {
     cmd.args(["acp", "--agent", "droppy-chat"]);
-    if sandbox || auto_approve {
+    if crate::policy::requires_sandbox(crate::config::ProviderKind::Agy, sandbox, auto_approve) {
         cmd.arg("--sandbox");
     }
     if auto_approve {
@@ -167,22 +226,45 @@ impl Drop for Reap {
     }
 }
 
+fn reaper_sender() -> Option<&'static Sender<Child>> {
+    static REAPER: OnceLock<Option<Sender<Child>>> = OnceLock::new();
+    REAPER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Child>();
+            std::thread::Builder::new()
+                .name("droppy-reap".into())
+                .spawn(move || {
+                    while let Ok(child) = rx.recv() {
+                        let guard = Reap(child);
+                        std::thread::sleep(Duration::from_millis(40));
+                        drop(guard);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
 pub fn terminate_group(child: Child, wait_inline: bool) {
     let guard = Reap(child);
     if let Some(group) = Pid::from_raw(guard.0.id() as i32) {
         let _ = kill_process_group(group, Signal::TERM);
     }
-    let finish = move || {
+    if wait_inline {
         std::thread::sleep(Duration::from_millis(40));
         drop(guard);
-    };
-    if wait_inline {
-        finish();
+    } else if let Some(tx) = reaper_sender() {
+        // Move the unreaped child into the persistent reaper thread without
+        // spawning a new OS thread per kill or blocking Drop.
+        let guard = std::mem::ManuallyDrop::new(guard);
+        let child = unsafe { std::ptr::read(&guard.0) };
+        if let Err(err) = tx.send(child) {
+            let recovered = Reap(err.0);
+            drop(recovered);
+        }
     } else {
-        // Spawn failure drops the closure, which still kills and reaps the child.
-        let _ = std::thread::Builder::new()
-            .name("droppy-reap".into())
-            .spawn(finish);
+        drop(guard);
     }
 }
 
@@ -393,6 +475,10 @@ impl Job {
             bail!("Invalid model identifier");
         }
         let mut cmd = command()?;
+        if crate::policy::requires_sandbox(crate::config::ProviderKind::Agy, sandbox, auto_approve)
+        {
+            verify_sandbox_capability(Path::new(cmd.get_program()))?;
+        }
         configure(&mut cmd, auto_approve, sandbox);
         let dir = cmd
             .get_current_dir()
@@ -509,7 +595,11 @@ impl Job {
         self.protocol.submit(prompt, None, &mut self.unsent)?;
         self.flush()
     }
-    pub fn send_with_image(&mut self, prompt: &str, image: String) -> Result<()> {
+    pub fn send_with_image(
+        &mut self,
+        prompt: &str,
+        image: zeroize::Zeroizing<String>,
+    ) -> Result<()> {
         self.protocol
             .submit(prompt, Some(image), &mut self.unsent)?;
         self.flush()
@@ -754,7 +844,7 @@ mod tests {
             .unwrap();
         job.send_with_image(
             "List the three band colors from left to right. Use no tools.",
-            base64::engine::general_purpose::STANDARD.encode(jpg),
+            zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(jpg)),
         )
         .unwrap();
         let mut id = None;
@@ -893,6 +983,28 @@ mod tests {
         assert_eq!(
             resolved,
             tmp.path().join("share/droppy").canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn help_advertises_sandbox_parses_flag_tokens() {
+        assert!(help_advertises_sandbox("  --sandbox   Run in a sandbox\n"));
+        assert!(help_advertises_sandbox("Usage: agy [--sandbox]\n"));
+        assert!(!help_advertises_sandbox("  --sandbox-disabled  no\n"));
+        assert!(!help_advertises_sandbox("Usage: agy acp\n"));
+    }
+
+    #[test]
+    fn dropping_sleeping_agy_job_returns_quickly() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 10"]);
+        let job = Job::launch(cmd).unwrap();
+        let start = std::time::Instant::now();
+        drop(job);
+        assert!(
+            start.elapsed() < Duration::from_millis(15),
+            "Job::drop stalled for {:?}",
+            start.elapsed()
         );
     }
 }

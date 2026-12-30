@@ -400,6 +400,24 @@ fn paste_text(cancel: &AtomicBool) -> PasteOutcome {
     paste_with(cmd, cancel)
 }
 
+fn is_disallowed_url_char(c: char) -> bool {
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(
+            c,
+            '\\' | '"'
+                | '\''
+                | '`'
+                | '\u{00AD}'
+                | '\u{034F}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+        )
+        || crate::config::has_bidi_control(c)
+}
+
 pub fn is_safe_url(url: &str) -> bool {
     let Some(rest) = url
         .strip_prefix("https://")
@@ -408,9 +426,7 @@ pub fn is_safe_url(url: &str) -> bool {
         return false;
     };
     url.len() <= 2048
-        && !url.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || c == '\\' || crate::config::has_bidi_control(c)
-        })
+        && !url.chars().any(is_disallowed_url_char)
         && crate::config::web_host(rest.split(['/', '?', '#']).next().unwrap_or_default()).is_ok()
 }
 
@@ -544,6 +560,19 @@ mod tests {
         assert!(!is_safe_url("https://example.com/\tfoo"));
         assert!(!is_safe_url("https://example.com/\u{202E}gpj.exe"));
         assert!(!is_safe_url("https://example.com/\u{2066}foo\u{2069}"));
+        for bad in [
+            "https://example.com/a\u{200B}b",
+            "https://example.com/a\u{200C}b",
+            "https://example.com/a\u{200D}b",
+            "https://example.com/a\u{2060}b",
+            "https://example.com/a\u{FEFF}b",
+            "https://example.com/a\u{00AD}b",
+            "https://example.com/\"quoted\"",
+            "https://example.com/'quoted'",
+            "https://example.com/`cmd`",
+        ] {
+            assert!(!is_safe_url(bad), "expected reject for {bad:?}");
+        }
     }
     #[test]
     fn paste_distinguishes_error_outcomes() {

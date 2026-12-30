@@ -2,6 +2,8 @@ mod blocks;
 mod draft;
 mod measure;
 mod orb;
+#[cfg(test)]
+mod reference;
 mod shell;
 pub mod tokens;
 mod transcript;
@@ -185,33 +187,94 @@ pub fn format_secs(mut n: u64, buf: &mut [u8; 21]) -> &str {
     std::str::from_utf8(&buf[i..]).unwrap_or("0s")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clip {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl Clip {
+    pub const FULL: Self = Self {
+        x0: 0,
+        y0: 0,
+        x1: WIDTH as i32,
+        y1: HEIGHT as i32,
+    };
+
+    #[inline]
+    pub fn from_f32(x: f32, y: f32, w: f32, h: f32) -> Self {
+        let x0 = (x.floor() as i32).clamp(0, WIDTH as i32);
+        let y0 = (y.floor() as i32).clamp(0, HEIGHT as i32);
+        let x1 = ((x + w).ceil() as i32).clamp(x0, WIDTH as i32);
+        let y1 = ((y + h).ceil() as i32).clamp(y0, HEIGHT as i32);
+        Self { x0, y0, x1, y1 }
+    }
+}
+
 #[inline]
-pub fn blit_glyph(
+pub fn blit_glyph_clipped(
     p: &mut Pixmap,
     bm: &crate::font::GlyphBitmap,
     x: i32,
     y: i32,
     rgb: Rgb,
     src_a: u32,
+    clip: Clip,
 ) {
     if bm.w == 0 || bm.h == 0 || src_a == 0 {
         return;
     }
     let dst_x0 = x + bm.ox;
     let dst_y0 = y + bm.oy;
-    let pw = WIDTH as i32;
-    let ph = HEIGHT as i32;
-    let x_start = (-dst_x0).max(0) as usize;
-    let y_start = (-dst_y0).max(0) as usize;
-    let x_end = (pw - dst_x0).clamp(0, bm.w as i32) as usize;
-    let y_end = (ph - dst_y0).clamp(0, bm.h as i32) as usize;
+    let cx0 = clip.x0.max(0);
+    let cy0 = clip.y0.max(0);
+    let cx1 = clip.x1.min(WIDTH as i32);
+    let cy1 = clip.y1.min(HEIGHT as i32);
+    let x_start = (cx0 - dst_x0).max(0) as usize;
+    let y_start = (cy0 - dst_y0).max(0) as usize;
+    let x_end = (cx1 - dst_x0).clamp(0, bm.w as i32) as usize;
+    let y_end = (cy1 - dst_y0).clamp(0, bm.h as i32) as usize;
     if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    let pixels = p.pixels_mut();
+    if let Some(rgba) = bm.rgba.as_deref() {
+        for sy in y_start..y_end {
+            let s_off = (sy * bm.w + x_start) * 4;
+            let s_row = &rgba[s_off..s_off + (x_end - x_start) * 4];
+            let d_off =
+                (dst_y0 + sy as i32) as usize * WIDTH as usize + (dst_x0 + x_start as i32) as usize;
+            let d_row = &mut pixels[d_off..d_off + (x_end - x_start)];
+            for (src, dst) in s_row.as_chunks::<4>().0.iter().zip(d_row.iter_mut()) {
+                let ea = (src[3] as u32 * src_a + 127) / 255;
+                if ea == 0 {
+                    continue;
+                }
+                let er = (src[0] as u32 * src_a + 127) / 255;
+                let eg = (src[1] as u32 * src_a + 127) / 255;
+                let eb = (src[2] as u32 * src_a + 127) / 255;
+                let inv = 255 - ea;
+                let da = dst.alpha() as u32;
+                let out_a = (ea + (da * inv + 127) / 255).min(255);
+                let out_r = (er + (dst.red() as u32 * inv + 127) / 255).min(out_a);
+                let out_g = (eg + (dst.green() as u32 * inv + 127) / 255).min(out_a);
+                let out_b = (eb + (dst.blue() as u32 * inv + 127) / 255).min(out_a);
+                *dst = PremultipliedColorU8::from_rgba(
+                    out_r as u8,
+                    out_g as u8,
+                    out_b as u8,
+                    out_a as u8,
+                )
+                .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+            }
+        }
         return;
     }
     let sr = rgb[0] as u32;
     let sg = rgb[1] as u32;
     let sb = rgb[2] as u32;
-    let pixels = p.pixels_mut();
     for sy in y_start..y_end {
         let m_row = &bm.alpha[sy * bm.w + x_start..sy * bm.w + x_end];
         let d_off =
@@ -235,6 +298,25 @@ pub fn blit_glyph(
                 PremultipliedColorU8::from_rgba(out_r as u8, out_g as u8, out_b as u8, out_a as u8)
                     .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
+    }
+}
+
+#[inline]
+pub(super) fn rect_clipped(
+    p: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fill: &Paint,
+    clip: Clip,
+) {
+    let x0 = x.max(clip.x0 as f32);
+    let y0 = y.max(clip.y0 as f32);
+    let x1 = (x + w).min(clip.x1 as f32);
+    let y1 = (y + h).min(clip.y1 as f32);
+    if x1 > x0 && y1 > y0 {
+        rect(p, x0, y0, x1 - x0, y1 - y0, fill);
     }
 }
 
@@ -291,7 +373,26 @@ pub fn label_weight(
     label_kind(p, f, text, pos, size, weight.face(), brush);
 }
 
+/// Computes the origin X for centering a zero-advance combining mark over its base glyph.
+#[inline]
+pub(super) fn combining_mark_x(base_x: f32, base_adv: f32, bm: &crate::font::GlyphBitmap) -> i32 {
+    (base_x + (base_adv - bm.w as f32) * 0.5 - bm.ox as f32).round() as i32
+}
+
 pub fn label_kind(
+    p: &mut Pixmap,
+    f: &mut Font,
+    text: &str,
+    pos: (f32, f32),
+    size: f32,
+    kind: FaceKind,
+    brush: &Paint,
+) {
+    label_kind_clipped(p, f, text, pos, size, kind, brush, Clip::FULL);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn label_kind_clipped(
     p: &mut Pixmap,
     f: &mut Font,
     text: &str,
@@ -299,6 +400,7 @@ pub fn label_kind(
     size: f32,
     kind: FaceKind,
     brush: &Paint,
+    clip: Clip,
 ) {
     let (rgb, src_a) = paint_color(brush);
     if src_a == 0 {
@@ -306,17 +408,34 @@ pub fn label_kind(
     }
     let scale = size / f.em;
     let iy = y.round() as i32;
+    let mut last_base: Option<(f32, f32)> = None;
     for c in text.chars() {
+        if crate::font::is_zero_width(c) {
+            continue;
+        }
         if c == '\t' {
-            x += scale * f.advance_kind('\t', kind);
+            let adv = scale * f.advance_kind('\t', kind);
+            last_base = Some((x, adv));
+            x += adv;
             continue;
         }
         let (ix, sub) = subpixel_x(x);
         let bm = f.bitmap(c, size, sub, kind);
+        let adv = scale * bm.advance;
         if bm.w > 0 {
-            blit_glyph(p, bm, ix, iy, rgb, src_a);
+            let draw_x = if adv <= 0.01
+                && let Some((bx, badv)) = last_base
+            {
+                combining_mark_x(bx, badv, bm)
+            } else {
+                ix
+            };
+            blit_glyph_clipped(p, bm, draw_x, iy, rgb, src_a, clip);
         }
-        x += scale * bm.advance;
+        if adv > 0.01 {
+            last_base = Some((x, adv));
+            x += adv;
+        }
     }
 }
 
@@ -331,33 +450,41 @@ pub fn fitted_weight(
     weight: Weight,
     limit: f32,
 ) -> (String, f32) {
-    let mut result = String::new();
-    let mut width = 0.;
+    fitted_kind(f, text, size, weight.face(), limit)
+}
+
+/// Ellipsize on an extended grapheme boundary. Measure with the same face and
+/// advances as label_kind, including mono language tags and fallback glyphs.
+pub(super) fn fitted_kind(
+    f: &mut Font,
+    text: &str,
+    size: f32,
+    kind: FaceKind,
+    limit: f32,
+) -> (String, f32) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let limit = limit.max(0.);
     let scale = size / f.em;
-    let kind = weight.face();
     let ell = f.advance_kind('…', kind) * scale;
-    let mut truncated = false;
-    for c in text.chars() {
-        let step = f.advance_kind(c, kind) * scale;
-        if width + step > limit {
-            truncated = true;
-            break;
+    let mut width = 0.;
+    let mut prefix = (0, 0.);
+    for (at, g) in text.grapheme_indices(true) {
+        for ch in g.chars() {
+            width += f.advance_kind(ch, kind) * scale;
         }
-        result.push(c);
-        width += step;
-    }
-    if truncated {
-        while !result.is_empty() && width + ell > limit {
-            if let Some(last) = result.pop() {
-                width -= f.advance_kind(last, kind) * scale;
+        if width > limit {
+            if ell > limit {
+                return (String::new(), 0.);
             }
+            let mut out = text[..prefix.0].to_owned();
+            out.push('…');
+            return (out, prefix.1 + ell);
         }
-        if ell <= limit {
-            result.push('…');
-            width += ell;
+        if width + ell <= limit {
+            prefix = (at + g.len(), width);
         }
     }
-    (result, width)
+    (text.to_owned(), width)
 }
 
 #[cfg(test)]
@@ -410,19 +537,23 @@ pub fn wrap_bounded(
                     return (rows, longest.ceil(), true);
                 }
             }
-            for ch in word.chars() {
-                let w = f.advance(ch) * scale;
-                if used + w > width && !row.is_empty() {
+            for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(word, true) {
+                let gw: f32 = grapheme.chars().map(|ch| f.advance(ch) * scale).sum();
+                if used + gw > width && !row.is_empty() {
                     flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
                     if rows.len() >= max_rows {
                         return (rows, longest.ceil(), true);
                     }
+                    // Drop leading single-space wrap padding on wrapped lines.
+                    if grapheme == " " {
+                        continue;
+                    }
                 }
-                used += w;
-                if ch != ' ' {
+                used += gw;
+                if !grapheme.chars().all(|c| c == ' ') {
                     ink_used = used;
                 }
-                row.push(ch);
+                row.push_str(grapheme);
             }
         }
         flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
@@ -489,6 +620,7 @@ pub struct Layout {
     stops_width: f32,
     stops_base: Vec<(usize, f32, f32)>,
     stops_rows: usize,
+    stops_total_rows: usize,
     stops: Vec<(usize, f32, f32)>,
     resize: Option<Motion>,
     phase: f32,
@@ -526,6 +658,7 @@ impl Default for Layout {
             stops_width: 0.,
             stops_base: Vec::new(),
             stops_rows: 1,
+            stops_total_rows: 1,
             stops: Vec::new(),
             resize: None,
             phase: 0.,
@@ -582,22 +715,24 @@ impl Layout {
     }
     pub fn needs_measure(&self, ui: &Ui) -> bool {
         self.revision != ui.revision
-            || self.measured_panel_width != ui.style.panel_width.clamp(420., 580.).round() as u16
+            || self.measured_panel_width != tokens::panel_width(ui.style.panel_width) as u16
     }
     pub fn measure_due_at(&self) -> Option<Instant> {
         self.measure_due
     }
     pub fn measure_blocked(&self, ui: &Ui) -> bool {
         self.measure_due.is_some()
-            && self.measured_panel_width == ui.style.panel_width.clamp(420., 580.).round() as u16
+            && self.measured_panel_width == tokens::panel_width(ui.style.panel_width) as u16
     }
     pub fn draw(&mut self, p: &mut Pixmap, f: &mut Font, ui: &Ui, now: Instant) -> Bounds {
+        use tokens::{FIELD_H, MAX_EXTRA, PANEL_INSET, motion};
         self.caret = None;
         self.copy_targets.clear();
         self.link_targets.clear();
         let since = *self.since.get_or_insert(now);
         self.phase = if ui.chat.waiting && ui.style.speed > 0. {
-            (now.duration_since(since).as_secs_f64() * 5. % std::f64::consts::TAU) as f32
+            (now.duration_since(since).as_secs_f64() * motion::ORB_RADIANS_PER_SEC
+                % std::f64::consts::TAU) as f32
         } else {
             0.
         };
@@ -607,7 +742,7 @@ impl Layout {
             .started
             .map_or(0, |start| now.saturating_duration_since(start).as_secs());
         self.measure(f, ui, now);
-        let panel_w = ui.style.panel_width.clamp(420., 580.).round();
+        let panel_w = tokens::panel_width(ui.style.panel_width);
         if ui.chat.waiting
             && ui.chat.answer.is_empty()
             && let Some(blk) = self.blocks.last_mut()
@@ -636,7 +771,7 @@ impl Layout {
             && !ui.quick_prompts.is_empty()
             && ui.chat.approval.is_none();
         let chip_h = if !ui.picker.open && !quick_open && ui.attachment.visible() {
-            42.
+            tokens::ATTACHMENT_SLOT
         } else {
             0.
         };
@@ -655,7 +790,9 @@ impl Layout {
             self.approval_layout = None;
             0.
         };
-        let capacity = (216. - chip_h - approval_h - (rows - 1) as f32 * DRAFT_ROW_H).max(40.);
+        let capacity =
+            (MAX_EXTRA - tokens::SPACE_XL - chip_h - approval_h - (rows - 1) as f32 * DRAFT_ROW_H)
+                .max(40.);
         let view = self.total.min(capacity);
         let extra = if ui.picker.open {
             let count = ui
@@ -667,26 +804,35 @@ impl Layout {
             MENU_ROW_H * count as f32 - 11.
         } else if quick_open {
             let count = ui.quick_prompts.len().clamp(1, QUICK_VISIBLE);
-            (MENU_ROW_H * count as f32 + 6.).min(232.)
+            (MENU_ROW_H * count as f32 + 6.).min(MAX_EXTRA)
         } else if view > 0. {
-            view + 16.
+            view + tokens::SPACE_XL
         } else {
             0.
         };
         let resize = self.resize.get_or_insert_with(|| Motion::zero(now));
-        resize.go(now, extra / 232., RESIZE_MS * ui.style.speed);
+        resize.go(now, extra / MAX_EXTRA, RESIZE_MS * ui.style.speed);
         let mut b = Bounds::with_panel_width(show, e, panel_w);
         b.chip_h = chip_h;
         b.approval_h = approval_h;
         if !ui.picker.open && !quick_open {
-            b.field_h = 44. + (rows - 1) as f32 * DRAFT_ROW_H;
+            let target_field_h = FIELD_H + (rows - 1) as f32 * DRAFT_ROW_H;
+            b.field_h = target_field_h;
         }
-        let min_extra = b.field_h - 44. + chip_h + approval_h;
-        let max_transcript_extra = (232. - min_extra).max(0.);
-        let transcript_extra = (resize.at(now) * 232.).min(max_transcript_extra);
-        b.h += ((transcript_extra + min_extra).min(232.) * show * e).round();
-        b.menu = false;
-        b.quick_menu = false;
+        let min_extra = b.field_h - FIELD_H + chip_h + approval_h;
+        let max_transcript_extra = (MAX_EXTRA - min_extra).max(0.);
+        let transcript_extra = (resize.at(now) * MAX_EXTRA).min(max_transcript_extra);
+        b.h += ((transcript_extra + min_extra).min(MAX_EXTRA) * show * e).round();
+        // Never let multiline composer height push past the live animated panel bounds.
+        if !ui.picker.open && !quick_open {
+            b.field_h = b.field_h.min((b.h - 2. * PANEL_INSET).max(FIELD_H));
+        }
+        // Decide the active layer before caching the shell. Otherwise opening
+        // a picker can leave an empty composer well behind its final row.
+        let menu_ready =
+            b.chrome_visible && e > motion::CONTENT_START && b.w >= 380. && b.h >= 127.;
+        b.menu = ui.picker.open && menu_ready;
+        b.quick_menu = quick_open && menu_ready;
         b.header_busy = ui.notice.is_some() || ui.chat.approval.is_some() || ui.chat.waiting;
         b.auto_approve = ui.auto_approve;
         b.badge_visible &= ui.provider_kind.supports_approvals();
@@ -723,12 +869,13 @@ impl Layout {
             return b;
         }
         shell::draw(p, b, &ui.style, show, e, &mut self.shell_cache);
-        let a = ((show - 0.71) / 0.29).clamp(0., 1.);
-        if a == 0. || b.w < 300. {
+        let a =
+            ((show - motion::SHOW_CONTENT_START) / (1. - motion::SHOW_CONTENT_START)).clamp(0., 1.);
+        if !b.chrome_visible {
             return b;
         }
-        let x = b.x as i32 + 30;
-        let y = TOP as i32 + 30;
+        let x = b.x as i32 + tokens::HEADER_CY as i32;
+        let y = TOP as i32 + tokens::HEADER_CY as i32;
         if ui.chat.approval.is_some() {
             // Calm amber decision indicator while paused waiting for human approval.
             let warn = ui.style.warning();
@@ -764,8 +911,7 @@ impl Layout {
         }
         widgets::header(p, f, ui, &mut b, a, e, &mut self.header_cache);
         if ui.picker.open {
-            if e > 0.85 && b.w >= 380. && b.h >= 127. {
-                b.menu = true;
+            if b.menu {
                 b.family_count = ui
                     .picker
                     .groups
@@ -777,19 +923,18 @@ impl Layout {
                     .groups
                     .get(ui.picker.family)
                     .map_or(0, |g| g.len().min(crate::models::VISIBLE));
-                widgets::menu(p, f, ui, b, a * ((e - 0.85) / 0.15).min(1.));
+                widgets::menu(p, f, ui, b, a * motion::content_alpha(e));
             }
             return b;
         }
         if quick_open {
-            if e > 0.85 && b.w >= 380. && b.h >= 127. {
-                b.quick_menu = true;
-                widgets::quick_picker(p, f, ui, &mut b, a * ((e - 0.85) / 0.15).min(1.));
+            if b.quick_menu {
+                widgets::quick_picker(p, f, ui, &mut b, a * motion::content_alpha(e));
             }
             return b;
         }
         let chat_alpha =
-            a * ((e - 0.85) / 0.15).clamp(0., 1.) * ((b.w - (panel_w - 30.)) / 30.).clamp(0., 1.);
+            a * motion::content_alpha(e) * ((b.w - (panel_w - 30.)) / 30.).clamp(0., 1.);
         if chat_alpha > 0. {
             transcript::draw_grouped(
                 p,
@@ -817,6 +962,7 @@ impl Layout {
         if let Some(layout) = &self.approval_layout {
             widgets::approval(p, f, ui, &mut b, chat_alpha, layout);
         }
+        b.composer_visible = e > motion::DRAFT_HANDOFF && b.w >= 300. && b.h > 96.;
         self.draft(p, f, ui, b, a, e);
         b
     }
@@ -1018,8 +1164,9 @@ mod tests {
         ui.set_approval_prompt("Run command".into(), "df -h".into(), None);
         let b = layout.draw(&mut p, &mut f, &ui, now);
         assert_eq!(header_alpha(&p), before);
-        let (x, y, _, h) = b.approval_text_rect.unwrap();
+        let (x, y, _, h) = b.approve_rect.unwrap();
         assert_eq!(p.pixel(x as u32, (y + h / 2.) as u32).unwrap().alpha(), 255);
+        assert!(b.approval_text_rect.is_none()); // single-line approval is non-expandable
         ui.chat.approval = None;
         layout.draw(&mut p, &mut f, &ui, now);
         assert_eq!(header_alpha(&p), before);
@@ -1054,7 +1201,8 @@ mod tests {
         let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
         let mut layout = Layout::default();
         let now = Instant::now();
-        let style = Style::load();
+        // Isolate from host ryoku/shell.json motion.reduce setting.
+        let style = Style::test_default();
         let mut ui = Ui::new(style, now);
         ui.insert(now, "check disk space");
         ui.submitted(now);
@@ -1320,5 +1468,104 @@ mod tests {
         let mut top_px = Pixmap::new(WIDTH, HEIGHT).unwrap();
         layout.draw(&mut top_px, &mut f, &ui, now);
         assert_ne!(tail_px.data(), top_px.data());
+    }
+
+    #[test]
+    fn wcag_contrast_passes_for_opaque_themes_and_buttons() {
+        use crate::config::{Appearance, Material};
+        use crate::ui::{contrast_ratio, ensure_contrast};
+        let cases = [
+            (Material::Smoke, false),
+            (Material::Solid, false),
+            (Material::Frost, false),
+            (Material::Frost, true),
+            (Material::Opal, false),
+            (Material::Opal, true),
+        ];
+        for (material, high_contrast) in cases {
+            let prefs = Appearance {
+                material,
+                opacity: 100,
+                high_contrast,
+                ..Default::default()
+            };
+            let s = Style::test_default().with_appearance(&prefs);
+            // Primary ink and ALPHA_DIM secondary text on surface
+            assert!(
+                contrast_ratio(s.ink, s.surface) >= 4.5,
+                "{material:?} hc={high_contrast} ink"
+            );
+            let dim_fg = mix(s.surface, s.ink, tokens::ALPHA_DIM);
+            assert!(
+                contrast_ratio(dim_fg, s.surface) >= 4.5,
+                "{material:?} hc={high_contrast} dim={}",
+                contrast_ratio(dim_fg, s.surface)
+            );
+            // Approval Always allow foreground at full alpha
+            let pill_bg = mix(s.surface, s.ink, 0.085);
+            for tint in [
+                mix(pill_bg, s.ink, tokens::ALPHA_HOVER),
+                mix(pill_bg, s.blue, tokens::ALPHA_PRESSED),
+                mix(pill_bg, s.blue, 0.28),
+            ] {
+                let fg = ensure_contrast(s.blue, tint, s.ink, 4.5);
+                assert!(
+                    contrast_ratio(fg, tint) >= 4.5,
+                    "{material:?} hc={high_contrast} always={}",
+                    contrast_ratio(fg, tint)
+                );
+            }
+            // Allow button rest, hover, and pressed
+            for (hot, mix_amt) in [(false, 0.), (true, 0.14), (true, 0.24)] {
+                let (bg, fg) = widgets::accent_button(s.blue, hot, mix_amt);
+                assert!(
+                    contrast_ratio(fg, bg) >= 4.5,
+                    "{material:?} hc={high_contrast} allow hot={hot}"
+                );
+            }
+            // Warning marker at full alpha on pill background
+            assert!(
+                contrast_ratio(s.warning(), pill_bg) >= 4.5,
+                "{material:?} hc={high_contrast} warn={}",
+                contrast_ratio(s.warning(), pill_bg)
+            );
+        }
+    }
+
+    #[test]
+    fn inline_code_stays_within_max_width_and_short_approval_not_clickable() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let spans = vec![crate::format::StyledSpan {
+            text: "one two three four five six seven eight nine ten".into(),
+            style: crate::format::SpanStyle::Code,
+            url: None,
+        }];
+        let max_w = 180.;
+        let (rows, _, _, _, _) = blocks::styled_rows(&mut f, &spans, max_w, 256);
+        for row in &rows {
+            for piece in row {
+                assert!(
+                    piece.x + piece.w + tokens::CODE_PAD <= max_w + 0.5,
+                    "inline code overflow: {} + {} + {} > {max_w}",
+                    piece.x,
+                    piece.w,
+                    tokens::CODE_PAD
+                );
+            }
+        }
+        // Short single-line approval must not expose Hit::ApprovalDetail.
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::test_default();
+        style.speed = 0.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "hi");
+        ui.submitted(now);
+        ui.set_approval_prompt("Run command".into(), "ls".into(), None);
+        let b = layout.draw(&mut p, &mut f, &ui, now);
+        assert_eq!(b.approval_pages, 0);
+        assert!(b.approval_text_rect.is_none());
     }
 }

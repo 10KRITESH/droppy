@@ -54,7 +54,7 @@ pub(crate) fn build_pi_command(provider: &ProviderConfig, bin_path: &Path) -> Re
         validate_provider_model(m).map_err(|e| anyhow::anyhow!(e))?;
     }
     let mut cmd = Command::new(bin_path);
-    crate::agy::filter_env(&mut cmd);
+    crate::policy::filter_backend_env(&mut cmd);
     if provider.env_fallback
         && let Some(var) = provider.active.env_var_name()
         && let Some(val) = std::env::var_os(var)
@@ -63,21 +63,10 @@ pub(crate) fn build_pi_command(provider: &ProviderConfig, bin_path: &Path) -> Re
         cmd.env(var, val);
     }
     cmd.current_dir("/");
-    cmd.args([
-        "--mode",
-        "rpc",
-        "--no-session",
-        "--no-tools",
-        "--no-extensions",
-        "--no-mcp",
-        "--no-skills",
-        "--no-prompt-templates",
-        "--no-themes",
-        "--no-context-files",
-        "--no-approve",
-        "--system-prompt",
-        PI_SYSTEM_PROMPT,
-    ]);
+    cmd.args(crate::policy::cli_isolation_args(
+        crate::config::ProviderKind::Pi,
+    ));
+    cmd.args(["--system-prompt", PI_SYSTEM_PROMPT]);
     if let Some(m) = model {
         cmd.args(["--model", m]);
     }
@@ -197,36 +186,51 @@ pub(crate) fn parse_pi_line(
     out
 }
 
+#[derive(serde::Serialize)]
+struct PiImage<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    data: &'a str,
+    #[serde(rename = "mimeType")]
+    mime_type: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct PiPromptPayload<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    images: Option<[PiImage<'a>; 1]>,
+}
+
 fn format_pi_prompt(
     req_id: u64,
     prompt: &str,
     image_b64: Option<Zeroizing<String>>,
 ) -> Result<Zeroizing<String>> {
     let id = format!("droppy-{req_id}");
-    let body = match image_b64 {
-        Some(img) => {
-            let value = serde_json::json!({
-                "id": id,
-                "type": "prompt",
-                "message": prompt,
-                "images": [{
-                    "type": "image",
-                    "data": img.as_str(),
-                    "mimeType": "image/jpeg"
-                }]
-            });
-            drop(img);
-            value
-        }
-        None => serde_json::json!({
-            "id": id,
-            "type": "prompt",
-            "message": prompt
+    let extra = image_b64.as_deref().map_or(0, String::len);
+    // Pre-allocate to avoid unzeroized intermediate reallocations when images are attached.
+    let mut raw = Zeroizing::new(Vec::with_capacity(id.len() + prompt.len() + extra + 128));
+    let payload = PiPromptPayload {
+        id: &id,
+        kind: "prompt",
+        message: prompt,
+        images: image_b64.as_deref().map(|img| {
+            [PiImage {
+                kind: "image",
+                data: img,
+                mime_type: "image/jpeg",
+            }]
         }),
     };
-    let mut payload = Zeroizing::new(serde_json::to_string(&body)?);
-    payload.push('\n');
-    Ok(payload)
+    serde_json::to_writer(&mut *raw, &payload)?;
+    drop(image_b64);
+    raw.push(b'\n');
+    let text = String::from_utf8(std::mem::take(&mut *raw))?;
+    Ok(Zeroizing::new(text))
 }
 
 /// Persistent `pi --mode rpc --no-session` session keeping real multi-turn
@@ -533,10 +537,12 @@ impl PiJob {
             bail!("Pi session is closed");
         }
         self.req_seq = self.req_seq.wrapping_add(1);
-        let payload = format_pi_prompt(self.req_seq, prompt, image_b64)?;
+        let mut payload = format_pi_prompt(self.req_seq, prompt, image_b64)?;
         self.clear_unsent();
-        self.unsent.extend_from_slice(payload.as_bytes());
-        drop(payload);
+        // Move bytes directly into `self.unsent` to avoid copying/reallocating sensitive image data.
+        let owned = std::mem::take(&mut *payload);
+        self.unsent = Zeroizing::new(owned.into_bytes());
+        self.offset = 0;
         self.expected_seq.store(self.req_seq, Ordering::Release);
         self.write_deadline = Some(Instant::now() + Duration::from_secs(30));
         self.flush()?;
@@ -936,5 +942,78 @@ mod tests {
         assert_eq!(img_val["images"][0]["type"], "image");
         assert_eq!(img_val["images"][0]["data"], "aGVsbG8=");
         assert_eq!(img_val["images"][0]["mimeType"], "image/jpeg");
+    }
+
+    #[test]
+    fn send_inner_over_1mib_non_reading_peer_returns_immediately() {
+        use std::os::fd::OwnedFd;
+        let (sender, _receiver) = UnixStream::pair().unwrap();
+        rustix::net::sockopt::set_socket_send_buffer_size(&sender, 8192).unwrap();
+        sender.set_nonblocking(true).unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (wakeup, _w) = UnixStream::pair().unwrap();
+        let mut job = PiJob {
+            wakeup,
+            stdin: Some(ChildStdin::from(OwnedFd::from(sender))),
+            child: None,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            reader: None,
+            active: false,
+            turn_deadline: None,
+            req_seq: 0,
+            expected_seq: Arc::new(AtomicU64::new(0)),
+            unsent: Zeroizing::new(Vec::new()),
+            offset: 0,
+            write_deadline: None,
+        };
+        let huge = "A".repeat(1_200_000);
+        let start = Instant::now();
+        job.send_inner(&huge, None).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "send_inner blocked for {elapsed:?}"
+        );
+        assert!(job.pending_send());
+        assert!(job.write_deadline.is_some());
+        assert!(job.unsent.len() > 500_000);
+    }
+
+    #[test]
+    fn dropping_sleeping_pi_job_returns_quickly() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 10"]);
+        let child = cmd
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (wakeup, _w) = UnixStream::pair().unwrap();
+        let job = PiJob {
+            wakeup,
+            stdin: None,
+            child: Some(child),
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            reader: None,
+            active: false,
+            turn_deadline: None,
+            req_seq: 0,
+            expected_seq: Arc::new(AtomicU64::new(0)),
+            unsent: Zeroizing::new(Vec::new()),
+            offset: 0,
+            write_deadline: None,
+        };
+        let start = Instant::now();
+        drop(job);
+        assert!(
+            start.elapsed() < Duration::from_millis(15),
+            "PiJob::drop stalled for {:?}",
+            start.elapsed()
+        );
     }
 }

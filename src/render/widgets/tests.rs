@@ -183,11 +183,40 @@ fn approval_text_keeps_truncation_marker_visible() {
     assert!(u.marker.is_some());
     assert_eq!(u.lines.len(), 2);
     assert!(
-        u.lines[1].contains("… [truncated]"),
+        u.lines[1].contains("… [more]"),
         "missing marker in {:?}",
         u.lines[1]
     );
     assert!(text_width(&mut f, &u.lines[1], 12.5) <= limit + 0.01);
+}
+
+#[test]
+fn multiline_approval_review_preserves_line_boundaries() {
+    let data = crate::font::load().unwrap();
+    let mut f = Font::new(&data).unwrap();
+    let req = Approval {
+        id: 9,
+        title: "Run command".into(),
+        detail: "echo first\necho second\necho third".into(),
+        truncated_chars: None,
+    };
+    let layout = ApprovalLayout::new(&mut f, &req, 520.);
+    assert!(layout.review.len() >= 3, "review={:?}", layout.review);
+    assert!(
+        layout.review[0].contains("echo first"),
+        "{:?}",
+        layout.review
+    );
+    assert!(
+        layout.review.iter().any(|l| l == "echo second"),
+        "{:?}",
+        layout.review
+    );
+    assert!(
+        layout.review.iter().any(|l| l == "echo third"),
+        "{:?}",
+        layout.review
+    );
 }
 
 #[test]
@@ -226,4 +255,35 @@ fn formats_attachment_size_compactly() {
         format_attachment_size((1920, 1080), 2 * 1024 * 1024),
         "1920×1080 · 2.0 MB"
     );
+}
+
+#[test]
+fn accent_actions_keep_aa_across_midtones_and_press_states() {
+    for c in 0..=255 {
+        for mix in [0., 0.14, 0.16, 0.24] {
+            let (bg, fg) = accent_button([c; 3], mix != 0., mix);
+            assert!(crate::ui::contrast_ratio(bg, fg) >= 4.5, "{c} at {mix}");
+        }
+    }
+}
+
+#[test]
+fn sandbox_consequence_fits_the_narrowest_header() {
+    let data = crate::font::load().unwrap();
+    let mut f = Font::new(&data).unwrap();
+    let mut ui = Ui::new(crate::ui::Style::test_default(), std::time::Instant::now());
+    for (auto, sandbox) in [(true, true), (false, true), (false, false)] {
+        ui.auto_approve = auto;
+        ui.sandbox = sandbox;
+        for width in [420., 520., 580.] {
+            let mut b = Bounds::with_panel_width(1., 1., width);
+            b.auto_approve = auto;
+            let available = width - 56. - 92. - b.badge_width() - 38. - 10.;
+            let hint = super::sandbox_hint(&ui, available);
+            assert!(
+                text_width(&mut f, hint, super::FONT_SMALL) <= available,
+                "{hint} in {available}"
+            );
+        }
+    }
 }

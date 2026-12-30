@@ -5,12 +5,29 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  security:
+    name: Advisories & Licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: Cargo.toml
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: settings/Cargo.toml
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
   linux-x86_64:
     name: Build & Package (x86_64-unknown-linux-gnu)
+    needs: security
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - name: Install system build dependencies
@@ -31,10 +48,21 @@ jobs:
           cargo clippy --manifest-path settings/Cargo.toml --locked --all-targets --features driver -- -D warnings
           XDG_CONFIG_HOME=/tmp/droppy-ci-cfg XDG_CACHE_HOME=/tmp/droppy-ci-cache XDG_STATE_HOME=/dev/null DROPPY_DIR="${{ github.workspace }}" cargo test --locked
           cargo test --manifest-path settings/Cargo.toml --locked --features driver
+      - name: Smoke-test offscreen preview rendering
+        run: |
+          cargo build --locked
+          SHOTS=$(mktemp -d)
+          XDG_CONFIG_HOME=/tmp/droppy-ci-cfg XDG_CACHE_HOME=/tmp/droppy-ci-cache XDG_STATE_HOME=/dev/null DROPPY_DIR="${{ github.workspace }}" ./target/debug/droppy --preview "$SHOTS"
+          test -s "$SHOTS/compact.png" && test -s "$SHOTS/expanded.png" && test -s "$SHOTS/approval.png"
+          rm -rf "$SHOTS"
       - name: Build release binaries
         run: |
           cargo build --release --locked
           cargo build --release --locked --manifest-path settings/Cargo.toml
+      - name: Verify settings binary is stripped
+        run: |
+          file settings/target/release/droppy-settings | grep -q 'stripped'
+          ! file settings/target/release/droppy-settings | grep -q 'not stripped'
       - name: Package tarball and SHA256SUMS
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -51,6 +79,16 @@ jobs:
           install -m 644 README.md "dist/${PKG}/README.md"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Smoke-test isolated tarball install
+        run: |
+          TMP=$(mktemp -d)
+          tar -C "$TMP" -xzf dist/*.tar.gz
+          PKG_DIR=$(find "$TMP" -mindepth 1 -maxdepth 1 -type d)
+          PREFIX="$TMP/prefix" bash "$PKG_DIR/scripts/install.sh"
+          test -f "$TMP/prefix/share/droppy/.agents/agents/droppy-chat.md"
+          PREFIX="$TMP/prefix" bash "$PKG_DIR/scripts/uninstall.sh"
+          test ! -e "$TMP/prefix/share/droppy/.agents/agents/droppy-chat.md"
+          rm -rf "$TMP"
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

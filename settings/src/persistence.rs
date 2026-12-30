@@ -203,10 +203,15 @@ fn match_tables(src: &[&dyn TableLike], next: &[&dyn TableLike]) -> Vec<Option<u
         }
     }
 
-    // 2. Fall back to index equality when lengths match.
+    // 2. Fall back to index equality when lengths match, EXCEPT for named
+    //    entries so replacing [A, B] with [A, C] never transfers B's comments to C.
     if old_count == new_count {
         for idx in 0..new_count {
-            if matches[idx].is_none() && !used[idx] {
+            if matches[idx].is_none()
+                && !used[idx]
+                && table_name(next[idx]).is_none()
+                && table_name(src[idx]).is_none()
+            {
                 matches[idx] = Some(idx);
                 used[idx] = true;
             }
@@ -567,6 +572,49 @@ material = 'smoke' # beta note
         assert!(beta_pos < alpha_pos);
         assert!(saved.contains("# beta note"));
         assert!(saved.contains("# alpha note"));
+        assert_eq!(Config::load_from(&path).unwrap(), after);
+    }
+
+    #[test]
+    fn replacing_named_table_entry_does_not_transfer_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let text = "\
+# alpha header
+[[presets]]
+name = \"Alpha\"
+[presets.appearance]
+material = 'clear'
+
+# beta secret comment
+[[presets]]
+name = \"Beta\"
+[presets.appearance]
+material = 'smoke'
+";
+        fs::write(&path, text).unwrap();
+        let before = Config::load_from(&path).unwrap();
+        let mut after = before.clone();
+        after.presets = vec![
+            AppearancePreset {
+                name: "Alpha".into(),
+                appearance: Appearance {
+                    material: Material::Clear,
+                    ..Appearance::default()
+                },
+            },
+            AppearancePreset {
+                name: "Gamma".into(),
+                appearance: Appearance {
+                    material: Material::Solid,
+                    ..Appearance::default()
+                },
+            },
+        ];
+        after.save_to(&before, &path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# alpha header"), "{saved}");
+        assert!(!saved.contains("# beta secret comment"), "{saved}");
         assert_eq!(Config::load_from(&path).unwrap(), after);
     }
 }

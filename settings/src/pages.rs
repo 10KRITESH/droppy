@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) fn divider(cx: &App) -> Div {
-    div().h(px(1.)).bg(cx.theme().border)
+    div().h(px(theme::HAIRLINE_PX)).bg(cx.theme().border)
 }
 
 fn label_block(cx: &App, label: impl Into<SharedString>, desc: Option<&str>) -> Div {
@@ -33,12 +33,7 @@ pub(crate) fn row_item(
     desc: Option<&str>,
     control: impl IntoElement,
 ) -> Div {
-    h_flex()
-        .justify_between()
-        .min_h_12()
-        .px_4()
-        .py_2p5()
-        .gap_4()
+    form_row()
         .child(label_block(cx, label, desc))
         .child(control)
 }
@@ -92,8 +87,9 @@ impl Settings {
                 Button::new((id, idx))
                     .xsmall()
                     .label(label)
-                    .when(active, |b| b.primary())
-                    .when(!active, |b| b.ghost())
+                    .ghost()
+                    .selected(active)
+                    .aria_selected(active)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         on_pick(s, value, cx);
                     })),
@@ -234,13 +230,13 @@ impl Settings {
             .outline()
             .small()
             .label("Reload from disk")
-            .disabled(self.draft != self.saved || self.saving)
+            .disabled((self.load_error.is_none() && self.draft != self.saved) || self.saving)
             .on_click(cx.listener(|s, _, window, cx| {
                 let (cfg, error) = Config::load_with_reason();
                 s.load_error = error;
                 if let Some(cfg) = cfg {
                     s.saved = cfg.clone();
-                    s.history.clear();
+                    s.clear_history();
                     s.message = "Reloaded from disk".into();
                     s.replace_draft(cfg, window, cx);
                 }
@@ -629,6 +625,13 @@ impl Settings {
                     .child(divider(cx))
                     .child(row_item(
                         cx,
+                        "Redo last change",
+                        None,
+                        Kbd::label("Ctrl + Shift + Z").outline(),
+                    ))
+                    .child(divider(cx))
+                    .child(row_item(
+                        cx,
                         "Clear search",
                         None,
                         Kbd::label("Esc").outline(),
@@ -771,18 +774,12 @@ impl Settings {
             ),
         ];
 
-        let ring = theme.ring;
         let selected = self.active_profile();
         let mut bar = h_flex().gap_2p5();
         for (name, desc, kind) in profiles {
             let is_active = selected == Some(kind);
             bar = bar.child(
-                v_flex()
-                    .id(("profile", kind as usize))
-                    .tab_index(0)
-                    .role(Role::Button)
-                    .aria_label(name)
-                    .focus_visible(move |d| d.border_color(ring))
+                choice(v_flex(), ("profile", kind as usize), name, is_active, cx)
                     .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
                         if group_key(event, kind as usize, profiles.len(), window, cx) {
                             cx.stop_propagation();
@@ -793,19 +790,6 @@ impl Settings {
                     .min_w_0()
                     .gap_1()
                     .p_3()
-                    .rounded(theme.radius)
-                    .bg(if is_active {
-                        theme.muted
-                    } else {
-                        theme.group_box
-                    })
-                    .border_1()
-                    .border_color(if is_active {
-                        theme.primary
-                    } else {
-                        theme.border
-                    })
-                    .hover(|d| d.bg(theme.muted))
                     .child(
                         h_flex()
                             .items_center()
@@ -893,12 +877,7 @@ impl Settings {
         let session_group =
             SurfaceGroup::new()
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .min_h_12()
-                        .px_4()
-                        .py_2p5()
-                        .gap_4()
+                    form_row()
                         .child(
                             v_flex()
                                 .gap_0p5()
@@ -956,12 +935,7 @@ impl Settings {
                 )
                 .child(divider(cx))
                 .child(
-                    h_flex()
-                        .justify_between()
-                        .min_h_12()
-                        .px_4()
-                        .py_2p5()
-                        .gap_4()
+                    form_row()
                         .child(
                             v_flex()
                                 .gap_0p5()

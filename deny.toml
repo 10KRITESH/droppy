@@ -5,7 +5,7 @@
 
 [advisories]
 version = 2
-yanked = "warn"
+yanked = "deny"
 
 [licenses]
 version = 2

@@ -69,6 +69,7 @@ struct State {
     pressed_approval: Option<(u64, Hit)>,
     scroll_accum: f64,
     saw_value120: bool,
+    pending_axis: Option<f64>,
     caret_timer: Instant,
     blink_pending: bool,
     capture_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -77,6 +78,7 @@ struct State {
     #[cfg(test)]
     last_permission_decision: Option<crate::agy::PermissionDecision>,
     keyboard: Option<xkb::State>,
+    compose: Option<xkb::compose::State>,
     repeat: Option<(u32, Instant)>,
     repeat_delay: Duration,
     period: Option<Duration>,
@@ -774,13 +776,14 @@ impl State {
             }
             Some(CopyOutcome::Done(Action::Block(idx, code))) => {
                 // The copied block may have moved or scrolled out of view.
-                let live = self
+                let (live, block_idx) = self
                     .layout
                     .copy_targets
                     .get(idx)
                     .filter(|t| t.text == code)
-                    .map_or(code, |t| t.text.clone());
+                    .map_or((code, None), |t| (t.text.clone(), t.block_idx));
                 self.app.ui.copied_block = Some(live);
+                self.app.ui.copied_block_idx = block_idx;
                 self.app.copied_at = Some(now);
                 self.app.dirty = true;
             }
@@ -835,6 +838,7 @@ impl State {
             pressed_approval: None,
             scroll_accum: 0.,
             saw_value120: false,
+            pending_axis: None,
             caret_timer: Instant::now(),
             blink_pending: false,
             capture_cancel: Default::default(),
@@ -843,6 +847,7 @@ impl State {
             #[cfg(test)]
             last_permission_decision: None,
             keyboard: None,
+            compose: None,
             repeat: None,
             repeat_delay: Duration::from_millis(400),
             period: None,

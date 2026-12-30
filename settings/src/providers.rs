@@ -396,10 +396,8 @@ impl Settings {
         let query_name = name.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { preview::key_status(&query_name) })
-                .await;
+            let result =
+                crate::subproc::spawn_blocking(move || preview::key_status(&query_name)).await;
             let _ = this.update(cx, |s, cx| {
                 s.providers.checking_key = false;
                 if s.draft.provider.effective_key_name() != Some(name.as_str()) {
@@ -450,53 +448,81 @@ impl Settings {
                 .to_string()
                 .into_bytes(),
         );
-        let trimmed =
-            zeroize::Zeroizing::new(String::from_utf8_lossy(&raw_bytes).trim().to_owned());
-        drop(raw_bytes);
-        if trimmed.is_empty() {
+        let trimmed_slice = raw_bytes.trim_ascii();
+        if trimmed_slice.is_empty() {
             return;
         }
+        let Ok(trimmed_str) = std::str::from_utf8(trimmed_slice) else {
+            self.providers.key_message = Some((false, "API key must be valid UTF-8".into()));
+            cx.notify();
+            return;
+        };
+        let mut trimmed_vec = zeroize::Zeroizing::new(Vec::with_capacity(trimmed_str.len()));
+        trimmed_vec.extend_from_slice(trimmed_str.as_bytes());
+        let trimmed = zeroize::Zeroizing::new(
+            String::from_utf8(std::mem::take(&mut *trimmed_vec)).expect("validated utf-8"),
+        );
+        drop(raw_bytes);
+        let submitted_secret = zeroize::Zeroizing::new((*trimmed).clone());
         self.providers.key_busy = true;
         self.providers.key_message = None;
         let store_name = key_name.clone();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { preview::key_store(&store_name, trimmed.as_str()) })
-                .await;
+            let result = crate::subproc::spawn_blocking(move || {
+                preview::key_store(&store_name, trimmed.as_str())
+            })
+            .await;
             let _ = this.update_in(cx, |s, window, cx| {
                 s.providers.key_busy = false;
+                let same_key = s.draft.provider.effective_key_name() == Some(key_name.as_str());
                 match result {
                     Ok((true, msg)) => {
-                        s.providers
-                            .api_key
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        if s.draft.provider.effective_key_name() == Some(key_name.as_str()) {
+                        let current_matches = {
+                            let cur = zeroize::Zeroizing::new(
+                                s.providers
+                                    .api_key
+                                    .read(cx)
+                                    .value()
+                                    .to_string()
+                                    .into_bytes(),
+                            );
+                            cur.trim_ascii() == submitted_secret.as_bytes()
+                        };
+                        if same_key && current_matches {
+                            s.providers
+                                .api_key
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                        if same_key {
                             s.providers.key_state = Some(preview::KeyState::Configured);
                             s.providers.key_status_for = Some(key_name);
+                            s.providers.key_message = Some((
+                                true,
+                                if msg.is_empty() {
+                                    "Saved to OS keyring".into()
+                                } else {
+                                    msg
+                                },
+                            ));
                         }
-                        s.providers.key_message = Some((
-                            true,
-                            if msg.is_empty() {
-                                "Saved to OS keyring".into()
-                            } else {
-                                msg
-                            },
-                        ));
                     }
                     Ok((false, msg)) => {
-                        s.providers.key_message = Some((
-                            false,
-                            if msg.is_empty() {
-                                "Couldn’t store key".into()
-                            } else {
-                                msg
-                            },
-                        ));
+                        if same_key {
+                            s.providers.key_message = Some((
+                                false,
+                                if msg.is_empty() {
+                                    "Couldn’t store key".into()
+                                } else {
+                                    msg
+                                },
+                            ));
+                        }
                     }
                     Err(err) => {
-                        s.providers.key_message = Some((false, err.to_string()));
+                        if same_key {
+                            s.providers.key_message = Some((false, err.to_string()));
+                        }
                     }
                 }
                 cx.notify();
@@ -522,39 +548,42 @@ impl Settings {
         let clear_name = key_name.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { preview::key_clear(&clear_name) })
-                .await;
+            let result =
+                crate::subproc::spawn_blocking(move || preview::key_clear(&clear_name)).await;
             let _ = this.update(cx, |s, cx| {
                 s.providers.key_busy = false;
+                let same_key = s.draft.provider.effective_key_name() == Some(key_name.as_str());
                 match result {
                     Ok((true, msg)) => {
-                        if s.draft.provider.effective_key_name() == Some(key_name.as_str()) {
+                        if same_key {
                             s.providers.key_state = Some(preview::KeyState::Absent);
                             s.providers.key_status_for = Some(key_name);
+                            s.providers.key_message = Some((
+                                true,
+                                if msg.is_empty() {
+                                    "Removed from OS keyring".into()
+                                } else {
+                                    msg
+                                },
+                            ));
                         }
-                        s.providers.key_message = Some((
-                            true,
-                            if msg.is_empty() {
-                                "Removed from OS keyring".into()
-                            } else {
-                                msg
-                            },
-                        ));
                     }
                     Ok((false, msg)) => {
-                        s.providers.key_message = Some((
-                            false,
-                            if msg.is_empty() {
-                                "Couldn’t clear key".into()
-                            } else {
-                                msg
-                            },
-                        ));
+                        if same_key {
+                            s.providers.key_message = Some((
+                                false,
+                                if msg.is_empty() {
+                                    "Couldn’t clear key".into()
+                                } else {
+                                    msg
+                                },
+                            ));
+                        }
                     }
                     Err(err) => {
-                        s.providers.key_message = Some((false, err.to_string()));
+                        if same_key {
+                            s.providers.key_message = Some((false, err.to_string()));
+                        }
                     }
                 }
                 cx.notify();
@@ -580,10 +609,9 @@ impl Settings {
         let endpoint_check = endpoint.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { preview::ollama_models(endpoint.as_deref()) })
-                .await;
+            let result =
+                crate::subproc::spawn_blocking(move || preview::ollama_models(endpoint.as_deref()))
+                    .await;
             let _ = this.update(cx, |s, cx| {
                 s.providers.detecting_models = false;
                 if s.draft.provider.active != ProviderKind::Ollama
@@ -634,10 +662,8 @@ impl Settings {
         self.providers.test_result = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { preview::test_provider(&snapshot) })
-                .await;
+            let result =
+                crate::subproc::spawn_blocking(move || preview::test_provider(&snapshot)).await;
             let _ = this.update(cx, |s, cx| {
                 s.providers.testing = false;
                 if s.draft.provider != snapshot_check {
@@ -687,37 +713,19 @@ impl Settings {
             .and_then(|k| validate_key_name(k).err());
 
         // 1. Provider picker
-        let ring = theme.ring;
         let mut picker = h_flex().gap_2().flex_wrap();
         for (idx, kind) in ProviderKind::ALL.into_iter().enumerate() {
             let selected = active == kind;
             picker = picker.child(
-                h_flex()
-                    .id(("provider-kind", idx))
-                    .tab_index(0)
-                    .role(Role::Button)
-                    .aria_label(kind.label())
+                choice(h_flex(), ("provider-kind", idx), kind.label(), selected, cx)
                     .gap_2()
                     .h_9()
                     .px_3()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .when(selected, |d| {
-                        d.bg(theme.accent)
-                            .border_color(theme.primary)
-                            .text_color(theme.foreground)
+                    .text_color(if selected {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
                     })
-                    .when(!selected, |d| {
-                        d.bg(theme.group_box)
-                            .border_color(theme.border)
-                            .text_color(theme.muted_foreground)
-                            .hover(|d| {
-                                d.bg(theme.muted)
-                                    .border_color(theme.foreground.opacity(0.25))
-                                    .text_color(theme.foreground)
-                            })
-                    })
-                    .focus_visible(move |s| s.border_color(ring))
                     .child(
                         div()
                             .text_sm()
@@ -772,12 +780,7 @@ impl Settings {
                     ))
             };
             conn = conn.child(
-                h_flex()
-                    .justify_between()
-                    .min_h_12()
-                    .px_4()
-                    .py_2p5()
-                    .gap_4()
+                form_row()
                     .child(
                         v_flex()
                             .gap_0p5()
@@ -943,7 +946,7 @@ impl Settings {
                         Button::new(row_id("ollama-model", name, 0))
                             .xsmall()
                             .label(name.clone())
-                            .when(chosen, |b| b.primary())
+                            .when(chosen, |b| b.secondary())
                             .when(!chosen, |b| b.outline())
                             .on_click(cx.listener(move |s, _, window, cx| {
                                 if s.draft.provider.model.as_deref() == Some(model_owned.as_str()) {
@@ -1005,7 +1008,7 @@ impl Settings {
                 let can_save = has_secret_input && effective_key_error.is_none() && !key_busy;
                 let can_clear = effective_key_error.is_none()
                     && !key_busy
-                    && self.providers.key_state != Some(preview::KeyState::Absent);
+                    && self.providers.key_state == Some(preview::KeyState::Configured);
 
                 card = card
                     .child(
@@ -1117,8 +1120,14 @@ impl Settings {
                                                 Button::new("confirm-clear-key")
                                                     .danger()
                                                     .small()
-                                                    .label("Confirm clear")
-                                                    .accessibility_label("Confirm clearing API key")
+                                                    .label(format!(
+                                                        "Delete key \"{}\"",
+                                                        self.draft
+                                                            .provider
+                                                            .effective_key_name()
+                                                            .unwrap_or("key")
+                                                    ))
+                                                    .accessibility_label("Confirm deleting API key")
                                                     .disabled(!can_clear)
                                                     .on_click(cx.listener(|s, _, _, cx| {
                                                         s.clear_key_confirm = false;
@@ -1172,12 +1181,7 @@ impl Settings {
                     )
                 };
                 card = card.child(
-                    h_flex()
-                        .justify_between()
-                        .min_h_12()
-                        .px_4()
-                        .py_2p5()
-                        .gap_4()
+                    form_row()
                         .child(
                             v_flex()
                                 .gap_0p5()
@@ -1293,7 +1297,12 @@ impl Settings {
         );
 
         // 5. Capabilities honest summary strip
-        let vsep = || div().w(px(1.)).self_stretch().bg(theme.border);
+        let vsep = || {
+            div()
+                .w(px(theme::HAIRLINE_PX))
+                .self_stretch()
+                .bg(theme.border)
+        };
         let caps = SurfaceGroup::new().child(
             h_flex()
                 .child(capability_cell(cx, "Tools", active.supports_tools()))

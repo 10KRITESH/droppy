@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{OFlags, fcntl_setfl},
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
 };
 use std::{
     io::{self, Read, Write},
@@ -16,6 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 const SERVICE_VALUE: &str = "droppy";
 const MAX_SECRET_BYTES: usize = 4096;
+const MAX_STDERR_BYTES: usize = 1024;
 const TIMEOUT: Duration = Duration::from_secs(3);
 const ALLOWED_ENV: &[&str] = &[
     "HOME",
@@ -59,12 +60,31 @@ impl std::fmt::Display for TimeoutError {
 
 impl std::error::Error for TimeoutError {}
 
-fn classify_exit_code(code: Option<i32>, has_secret: bool) -> KeyStatus {
+fn classify_exit_code(code: Option<i32>, has_secret: bool, stderr: &[u8]) -> KeyStatus {
     match code {
         Some(0) if has_secret => KeyStatus::Configured,
-        Some(0) | Some(1) => KeyStatus::Absent,
+        Some(0) => KeyStatus::Absent,
+        // `secret-tool lookup` returns exit 1 with empty stderr when no item matches,
+        // and exit 1 with a diagnostic on stderr when D-Bus / the keyring service is unreachable or locked.
+        Some(1) if stderr.iter().all(u8::is_ascii_whitespace) => KeyStatus::Absent,
         _ => KeyStatus::Unavailable,
     }
+}
+
+fn format_stderr(stderr: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(stderr);
+    crate::config::sanitize_label(&raw)
+        .chars()
+        .take(160)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn set_nonblocking_fd<Fd: rustix::fd::AsFd>(fd: &Fd) -> Result<()> {
+    let flags = fcntl_getfl(fd)?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
+    Ok(())
 }
 
 fn classify_lookup_error(err: &anyhow::Error) -> KeyStatus {
@@ -77,7 +97,7 @@ fn classify_lookup_error(err: &anyhow::Error) -> KeyStatus {
 
 enum LookupRaw {
     MissingTool,
-    Completed(Zeroizing<Vec<u8>>, std::process::ExitStatus),
+    Completed(Zeroizing<Vec<u8>>, Vec<u8>, std::process::ExitStatus),
 }
 
 fn validate_secret(secret: &str) -> Result<()> {
@@ -108,7 +128,7 @@ fn secret_tool_cmd() -> Command {
 
 fn write_stdin_bounded(child: &mut Child, data: &[u8], deadline: Instant) -> Result<()> {
     let mut stdin = child.stdin.take().context("Missing secret-tool stdin")?;
-    fcntl_setfl(&stdin, OFlags::NONBLOCK)?;
+    set_nonblocking_fd(&stdin)?;
     let mut offset = 0;
     while offset < data.len() {
         if Instant::now() >= deadline {
@@ -117,6 +137,7 @@ fn write_stdin_bounded(child: &mut Child, data: &[u8], deadline: Instant) -> Res
         match stdin.write(&data[offset..]) {
             Ok(0) => bail!("secret-tool closed stdin unexpectedly"),
             Ok(n) => offset += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -132,7 +153,7 @@ fn wait_with_stdout_zeroized(
     deadline: Instant,
     limit: usize,
     cancel: &AtomicBool,
-) -> Result<(Zeroizing<Vec<u8>>, std::process::ExitStatus)> {
+) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>, std::process::ExitStatus)> {
     let mut stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
@@ -140,11 +161,16 @@ fn wait_with_stdout_zeroized(
             bail!("Missing secret-tool stdout");
         }
     };
-    if let Err(e) = fcntl_setfl(&stdout, OFlags::NONBLOCK) {
+    let mut stderr = child.stderr.take();
+    if let Err(e) = set_nonblocking_fd(&stdout) {
         crate::agy::terminate_group(child, true);
-        return Err(e.into());
+        return Err(e);
+    }
+    if let Some(ref err_pipe) = stderr {
+        let _ = set_nonblocking_fd(err_pipe);
     }
     let mut out = Zeroizing::new(Vec::new());
+    let mut err_buf = Vec::new();
     let mut chunk = Zeroizing::new([0u8; 1024]);
     loop {
         let now = Instant::now();
@@ -156,6 +182,7 @@ fn wait_with_stdout_zeroized(
             crate::agy::terminate_group(child, true);
             return Err(TimeoutError("secret-tool timed out").into());
         }
+        crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, false);
         let rem = deadline.saturating_duration_since(now);
         let ts = Timespec::try_from(rem.min(Duration::from_millis(50))).ok();
         let mut fds = [PollFd::new(&stdout, PollFlags::IN)];
@@ -172,6 +199,7 @@ fn wait_with_stdout_zeroized(
             match stdout.read(chunk.as_mut_slice()) {
                 Ok(0) => {
                     let status = loop {
+                        crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, false);
                         match child.try_wait() {
                             Ok(Some(status)) => break status,
                             Ok(None)
@@ -190,7 +218,8 @@ fn wait_with_stdout_zeroized(
                             }
                         }
                     };
-                    return Ok((out, status));
+                    crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, false);
+                    return Ok((out, err_buf, status));
                 }
                 Ok(n) => {
                     let needed = out.len().saturating_add(n);
@@ -200,6 +229,7 @@ fn wait_with_stdout_zeroized(
                     }
                     out.extend_from_slice(&chunk[..n]);
                 }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => {
                     crate::agy::terminate_group(child, true);
@@ -210,10 +240,22 @@ fn wait_with_stdout_zeroized(
     }
 }
 
-fn wait_no_output(mut child: Child, deadline: Instant) -> Result<std::process::ExitStatus> {
+fn wait_no_output(
+    mut child: Child,
+    deadline: Instant,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    let mut stderr = child.stderr.take();
+    if let Some(ref err_pipe) = stderr {
+        let _ = set_nonblocking_fd(err_pipe);
+    }
+    let mut err_buf = Vec::new();
     loop {
+        crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, false);
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+            Ok(Some(status)) => {
+                crate::agy::drain_pipe(&mut stderr, &mut err_buf, MAX_STDERR_BYTES, false);
+                return Ok((status, err_buf));
+            }
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -267,27 +309,28 @@ fn run_lookup(key_name: &str, cancel: &AtomicBool) -> Result<LookupRaw> {
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LookupRaw::MissingTool),
         Err(e) => return Err(e).context("Failed to launch secret-tool"),
     };
     let deadline = Instant::now() + TIMEOUT;
-    let (raw, status) = wait_with_stdout_zeroized(child, deadline, MAX_SECRET_BYTES + 2, cancel)?;
-    Ok(LookupRaw::Completed(raw, status))
+    let (raw, stderr, status) =
+        wait_with_stdout_zeroized(child, deadline, MAX_SECRET_BYTES + 2, cancel)?;
+    Ok(LookupRaw::Completed(raw, stderr, status))
 }
 
 pub fn status(key_name: &str) -> KeyStatus {
     match run_lookup(key_name, &AtomicBool::new(false)) {
         Ok(LookupRaw::MissingTool) => KeyStatus::Unavailable,
-        Ok(LookupRaw::Completed(raw, exit)) => {
+        Ok(LookupRaw::Completed(raw, stderr, exit)) => {
             if !exit.success() {
-                return classify_exit_code(exit.code(), false);
+                return classify_exit_code(exit.code(), false, &stderr);
             }
             match parse_lookup_output(raw) {
-                Ok(Some(_)) => classify_exit_code(exit.code(), true),
-                Ok(None) => classify_exit_code(exit.code(), false),
+                Ok(Some(_)) => classify_exit_code(exit.code(), true, &stderr),
+                Ok(None) => classify_exit_code(exit.code(), false, &stderr),
                 Err(err) => classify_lookup_error(&err),
             }
         }
@@ -301,12 +344,16 @@ pub fn lookup_cancellable(
 ) -> Result<Option<Zeroizing<String>>> {
     match run_lookup(key_name, cancel)? {
         LookupRaw::MissingTool => Ok(None),
-        LookupRaw::Completed(raw, exit) => {
+        LookupRaw::Completed(raw, stderr, exit) => {
             if !exit.success() {
-                if exit.code() == Some(1) {
+                if classify_exit_code(exit.code(), false, &stderr) == KeyStatus::Absent {
                     return Ok(None);
                 }
-                bail!("secret-tool lookup failed ({exit})");
+                let detail = format_stderr(&stderr);
+                if detail.is_empty() {
+                    bail!("secret-tool lookup failed ({exit})");
+                }
+                bail!("secret-tool lookup failed: {detail}");
             }
             parse_lookup_output(raw)
         }
@@ -330,7 +377,7 @@ pub fn store(key_name: &str, secret: &str) -> Result<()> {
     .process_group(0)
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -343,9 +390,13 @@ pub fn store(key_name: &str, secret: &str) -> Result<()> {
         crate::agy::terminate_group(child, true);
         return Err(e);
     }
-    let status = wait_no_output(child, deadline)?;
+    let (status, stderr) = wait_no_output(child, deadline)?;
     if !status.success() {
-        bail!("secret-tool store failed ({status})");
+        let detail = format_stderr(&stderr);
+        if detail.is_empty() {
+            bail!("secret-tool store failed ({status})");
+        }
+        bail!("secret-tool store failed: {detail}");
     }
     Ok(())
 }
@@ -357,7 +408,7 @@ pub fn clear(key_name: &str) -> Result<()> {
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -366,9 +417,13 @@ pub fn clear(key_name: &str) -> Result<()> {
         Err(e) => return Err(e).context("Failed to launch secret-tool"),
     };
     let deadline = Instant::now() + TIMEOUT;
-    let status = wait_no_output(child, deadline)?;
+    let (status, stderr) = wait_no_output(child, deadline)?;
     if !status.success() {
-        bail!("secret-tool clear failed ({status})");
+        let detail = format_stderr(&stderr);
+        if detail.is_empty() {
+            bail!("secret-tool clear failed ({status})");
+        }
+        bail!("secret-tool clear failed: {detail}");
     }
     Ok(())
 }
@@ -436,11 +491,30 @@ mod tests {
 
     #[test]
     fn classifies_key_status_exit_codes_and_errors() {
-        assert_eq!(classify_exit_code(Some(0), true), KeyStatus::Configured);
-        assert_eq!(classify_exit_code(Some(0), false), KeyStatus::Absent);
-        assert_eq!(classify_exit_code(Some(1), false), KeyStatus::Absent);
-        assert_eq!(classify_exit_code(Some(2), false), KeyStatus::Unavailable);
-        assert_eq!(classify_exit_code(None, false), KeyStatus::Unavailable);
+        assert_eq!(
+            classify_exit_code(Some(0), true, b""),
+            KeyStatus::Configured
+        );
+        assert_eq!(classify_exit_code(Some(0), false, b""), KeyStatus::Absent);
+        assert_eq!(classify_exit_code(Some(1), false, b""), KeyStatus::Absent);
+        assert_eq!(
+            classify_exit_code(Some(1), false, b"  \n"),
+            KeyStatus::Absent
+        );
+        assert_eq!(
+            classify_exit_code(
+                Some(1),
+                false,
+                b"secret-tool: Could not connect: No such file or directory"
+            ),
+            KeyStatus::Unavailable
+        );
+        assert_eq!(
+            classify_exit_code(Some(2), false, b""),
+            KeyStatus::Unavailable
+        );
+        assert_eq!(classify_exit_code(None, false, b""), KeyStatus::Unavailable);
+        assert_eq!(format_stderr("err\u{202E}\nmsg".as_bytes()), "errmsg");
 
         let timeout_err: anyhow::Error = TimeoutError("secret-tool timed out").into();
         let other_err = anyhow::anyhow!("spawn failed");

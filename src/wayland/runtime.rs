@@ -3,19 +3,17 @@ use super::*;
 use crate::worker::Worker;
 use std::process::{Command, Stdio};
 
-const COPIED_HOLD: Duration = Duration::from_millis(1500);
+use crate::render::tokens::motion::{CARET_PERIOD, COPIED_HOLD};
 
 impl State {
     fn caret_blink_deadline(&self, now: Instant) -> Option<Instant> {
         (self.app.ui.style.speed > 0.
             && !self.app.ui.closing()
             && !self.app.ui.picker.open
+            && self.app.ui.approval_focus == Hit::None
             && !self.app.ui.quick_picker_open
             && self.app.ui.draft.range().is_empty())
-        .then(|| {
-            now + Duration::from_millis(530)
-                .saturating_sub(now.saturating_duration_since(self.caret_timer))
-        })
+        .then(|| now + CARET_PERIOD.saturating_sub(now.saturating_duration_since(self.caret_timer)))
     }
 
     pub(super) fn open_settings(&mut self, now: Instant) {
@@ -106,6 +104,7 @@ impl State {
         {
             self.app.copied_at = None;
             self.app.ui.copied_block = None;
+            self.app.ui.copied_block_idx = None;
             self.app.dirty = true;
         }
         if view_present
@@ -152,6 +151,7 @@ impl State {
             && !self.app.warmed
             && !self.app.ui.closing()
             && !self.app.ui.picker.open
+            && self.app.ui.approval_focus == Hit::None
             && !self.app.ui.quick_picker_open
         {
             self.app.prewarm();
@@ -433,9 +433,12 @@ impl State {
             ipc::Command::Reload => {
                 let (cfg, reason) = crate::config::Config::load_with_reason();
                 let Some(cfg) = cfg else {
+                    self.app.ui.style = configured_style(&crate::config::Config::default());
                     self.app.reload_live_config(None, reason);
                     self.sync_quick_prompts();
-                    return ipc::Reply::Busy;
+                    return ipc::Reply::Error {
+                        reason: reason.unwrap_or("Invalid configuration").into(),
+                    };
                 };
                 self.apply_live_settings(cfg);
                 ipc::Reply::Ok

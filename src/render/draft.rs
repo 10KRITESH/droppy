@@ -1,20 +1,23 @@
-use super::tokens::{ALPHA_HAIRLINE, DRAFT_ROW_H, FONT_COMPOSER};
+use super::tokens::{
+    ALPHA_HAIRLINE, ALPHA_SELECTION, DRAFT_ROW_H, FIELD_H, FIELD_LEFT, FIELD_RADIUS, FIELD_RIGHT,
+    FONT_COMPOSER, HEADER_CY, PANEL_INSET, RULE, SCROLLBAR_W,
+    motion::{DRAFT_HANDOFF, FIELD_READY},
+};
 use super::*;
+use unicode_segmentation::UnicodeSegmentation;
 
 // Keep the same text bounds for wrapping, cursor positions, and glyph clipping.
 // The camera and send controls reserve 56 and 66 px on their respective sides.
 fn expanded_text_width(panel_width: f32) -> f32 {
-    panel_width - 56. - 66.
+    panel_width - FIELD_LEFT - FIELD_RIGHT
 }
 
 // Split at header fade-in (0.44) so the collapsed pill disappears as the
 // header arrives and the expanded composer fades in continuously to 0.88.
-const DRAFT_HANDOFF: f32 = 0.45;
-
 fn draft_state(e: f32) -> (bool, f32) {
     let open = e > DRAFT_HANDOFF;
     let alpha = if open {
-        ((e - DRAFT_HANDOFF) / (0.88 - DRAFT_HANDOFF)).clamp(0., 1.)
+        ((e - DRAFT_HANDOFF) / (FIELD_READY - DRAFT_HANDOFF)).clamp(0., 1.)
     } else {
         ((DRAFT_HANDOFF - e) / DRAFT_HANDOFF).clamp(0., 1.)
     };
@@ -23,14 +26,14 @@ fn draft_state(e: f32) -> (bool, f32) {
 
 pub(super) fn draw_well(p: &mut Pixmap, b: Bounds, s: &Style, alpha: f32) {
     let well = round(
-        b.x + 12.,
-        TOP + b.h - 12. - b.field_h,
-        b.w - 24.,
+        b.x + PANEL_INSET,
+        TOP + b.h - PANEL_INSET - b.field_h,
+        b.w - 2. * PANEL_INSET,
         b.field_h,
-        22.,
+        FIELD_RADIUS,
     );
     fill(p, &well, &paint(s.ink, alpha * 0.055));
-    stroke(p, &well, &paint(s.ink, alpha * ALPHA_HAIRLINE), 1.);
+    stroke(p, &well, &paint(s.ink, alpha * ALPHA_HAIRLINE), RULE);
 }
 
 // The caret is the last layer. Save the pixels beneath it so a blink
@@ -38,6 +41,7 @@ pub(super) fn draw_well(p: &mut Pixmap, b: Bounds, s: &Style, alpha: f32) {
 pub(super) struct Caret {
     x: usize,
     y: f32,
+    h: f32,
     ink: Rgb,
     alpha: f32,
     background: [[PremultipliedColorU8; 2]; 21],
@@ -49,17 +53,20 @@ impl Layout {
             return false;
         };
         let y = caret.y.floor() as usize;
+        if y + 21 > HEIGHT as usize || caret.x + 2 > WIDTH as usize {
+            return false;
+        }
         for (i, row) in caret.background.iter().enumerate() {
             let at = (y + i) * WIDTH as usize + caret.x;
             canvas.pixels_mut()[at..at + 2].copy_from_slice(row);
         }
-        if visible {
+        if visible && caret.h > 0. {
             rect(
                 canvas,
                 caret.x as f32,
                 caret.y,
                 1.6,
-                19.5,
+                caret.h,
                 &paint(caret.ink, caret.alpha),
             );
         }
@@ -73,6 +80,31 @@ impl Layout {
     }
 }
 
+fn grapheme_width(f: &mut Font, g: &str, scale: f32) -> f32 {
+    g.chars().map(|ch| f.advance(ch) * scale).sum()
+}
+
+fn is_space_only(g: &str) -> bool {
+    !g.is_empty() && g.chars().all(|c| c == ' ')
+}
+
+/// Lay out draft text onto a single horizontal line for compact-pill display,
+/// preserving exact byte indices for cursor and selection operations.
+fn compact_stops(f: &mut Font, text: &str, scale: f32) -> Vec<(usize, f32, f32)> {
+    let mut stops = Vec::with_capacity(text.len() + 1);
+    let mut x = 0_f32;
+    for (i, ch) in text.char_indices() {
+        stops.push((i, x, 0.));
+        if ch == '\n' {
+            x += f.advance(' ') * scale;
+        } else {
+            x += f.advance(ch) * scale;
+        }
+    }
+    stops.push((text.len(), x, 0.));
+    stops
+}
+
 impl Layout {
     pub(super) fn prepare(&mut self, f: &mut Font, d: &Draft, panel_width: f32) -> usize {
         let width = expanded_text_width(panel_width) - 2.; // leave room for the caret
@@ -82,27 +114,72 @@ impl Layout {
         self.stops_width = width;
         self.stops_text.clone_from(&d.text);
         self.stops_base.clear();
-        let mut row = 0;
-        let mut x = 0.;
-        for (i, ch) in d.text.char_indices() {
-            let w = f.advance(ch) * FONT_COMPOSER / f.em;
-            if ch != '\n' && x + w > width {
-                row += 1;
-                x = 0.;
+        let scale = FONT_COMPOSER / f.em;
+        let mut row = 0usize;
+        let mut x = 0_f32;
+        let mut para_start = 0usize;
+
+        for para in d.text.split('\n') {
+            let mut word_offset = 0usize;
+            for word in para.split_inclusive(' ') {
+                let word_byte_base = para_start + word_offset;
+                let trimmed = word.trim_end_matches(' ');
+                let trimmed_w: f32 = trimmed.chars().map(|c| f.advance(c) * scale).sum();
+
+                // Wrap whole words before splitting them, ignoring trailing spaces so
+                // spaces at the end of a full line do not push the caret onto a blank row.
+                if !trimmed.is_empty() && x > 0. && trimmed_w <= width && x + trimmed_w > width {
+                    row += 1;
+                    x = 0.;
+                }
+
+                for (gi, g) in word.grapheme_indices(true) {
+                    let g_byte_base = word_byte_base + gi;
+                    let gw = grapheme_width(f, g, scale);
+                    let space = is_space_only(g);
+
+                    // Only break mid-grapheme-sequence when a single unbroken token overflows,
+                    // and keep trailing spaces clamped on the current line instead of creating
+                    // a phantom blank line with a floating caret.
+                    if !space && x > 0. && x + gw > width {
+                        row += 1;
+                        x = 0.;
+                    }
+
+                    let mut inner_x = x;
+                    for (ci, ch) in g.char_indices() {
+                        self.stops_base
+                            .push((g_byte_base + ci, inner_x, row as f32 * DRAFT_ROW_H));
+                        let cw = f.advance(ch) * scale;
+                        if space {
+                            // Keep trailing spaces anchored inside width so caret stays visible.
+                            inner_x = (inner_x + cw).min(width);
+                        } else {
+                            inner_x += cw;
+                        }
+                    }
+                    x = inner_x;
+                }
+                word_offset += word.len();
             }
-            self.stops_base.push((i, x, row as f32 * DRAFT_ROW_H));
-            if ch == '\n' {
+
+            // Record the stop at the paragraph boundary (`\n` or end of string).
+            let end_idx = para_start + para.len();
+            self.stops_base.push((end_idx, x, row as f32 * DRAFT_ROW_H));
+            para_start = end_idx + 1;
+            if end_idx < d.text.len() {
                 row += 1;
                 x = 0.;
-            } else {
-                x += w
             }
         }
-        self.stops_base
-            .push((d.text.len(), x, row as f32 * DRAFT_ROW_H));
-        self.stops_rows = (row + 1).min(3);
+        if self.stops_base.is_empty() {
+            self.stops_base.push((0, 0., 0.));
+        }
+        self.stops_total_rows = row + 1;
+        self.stops_rows = self.stops_total_rows.min(3);
         self.stops_rows
     }
+
     pub(super) fn draft(
         &mut self,
         p: &mut Pixmap,
@@ -115,9 +192,9 @@ impl Layout {
         let d = &ui.draft;
         let s = &ui.style;
         let (open, fade) = draft_state(e);
-        let cy = TOP + b.h - 12. - b.field_h + 22.;
         let alpha = a * fade;
-        let (x, y, limit, lines) = if open {
+        let (x, y, limit, lines, well_top, well_h) = if open {
+            let wt = TOP + b.h - PANEL_INSET - b.field_h;
             if !self
                 .shell_cache
                 .as_ref()
@@ -125,60 +202,179 @@ impl Layout {
             {
                 draw_well(p, b, s, alpha);
             }
+            let cy = wt + FIELD_RADIUS;
             widgets::capture_button(p, ui, b, cy, alpha);
             widgets::send(p, ui, b, alpha);
             (
-                b.x + 56.,
+                b.x + FIELD_LEFT,
                 cy,
                 expanded_text_width(b.w),
-                ((b.field_h - 44.) / DRAFT_ROW_H).round(),
+                ((b.field_h - FIELD_H) / DRAFT_ROW_H).round().max(0.),
+                wt,
+                b.field_h,
             )
         } else {
-            (b.x + 57., TOP + 30., b.w - 148., 0.)
+            (
+                b.x + 57.,
+                TOP + HEADER_CY,
+                (b.w - 148.).max(0.),
+                0.,
+                TOP + 8.,
+                FIELD_H,
+            )
         };
-        let (_, cx, caret) = self
-            .stops_base
+
+        let scale = FONT_COMPOSER / f.em;
+        let compact_line;
+        let active_stops: &[(usize, f32, f32)] = if open {
+            &self.stops_base
+        } else {
+            compact_line = compact_stops(f, &d.text, scale);
+            &compact_line
+        };
+
+        let (_, cx, caret_y_base) = active_stops
             .iter()
             .copied()
             .find(|s| s.0 == d.cursor)
-            .or_else(|| self.stops_base.last().copied())
+            .or_else(|| active_stops.last().copied())
             .unwrap_or((0, 0., 0.));
-        let dx = if open {
-            x
+
+        let lookahead = 16_f32.min(limit * 0.25);
+        let h_scroll = if open {
+            // Keep expanded lines anchored while animating width; pixel clipping
+            // prevents glyphs and the caret from overflowing or popping.
+            0.
         } else {
-            let lookahead = 16_f32.min(limit * 0.25);
-            x - (cx - (limit - lookahead)).max(0.)
+            (cx - (limit - lookahead)).max(0.)
         };
-        let dy = y - (caret - lines * DRAFT_ROW_H).max(0.);
+        let dx = x - h_scroll;
+        let max_v_scroll = if open {
+            ((self.stops_total_rows.saturating_sub(1) as f32) * DRAFT_ROW_H - lines * DRAFT_ROW_H)
+                .max(0.)
+        } else {
+            0.
+        };
+        let v_scroll = if open {
+            (caret_y_base - lines * DRAFT_ROW_H).clamp(0., max_v_scroll)
+        } else {
+            0.
+        };
+        let dy = y - v_scroll;
+
         self.stops.clear();
         self.stops.extend(
-            self.stops_base
+            active_stops
                 .iter()
                 .map(|&(i, px, py)| (i, px + dx, py + dy)),
         );
-        if alpha <= f32::EPSILON {
+        if alpha <= f32::EPSILON || limit <= 2. {
             return;
         }
+
+        // True pixel clip rect bound to both the text lane and the live panel interior.
+        let clip_x0 = x.max(b.x + PANEL_INSET);
+        let clip_x1 = (x + limit).min(b.x + b.w - 12.);
+        let clip_y0 = (y - 12.).max(well_top + 4.).max(TOP + 8.);
+        let clip_y1 = (y + lines * DRAFT_ROW_H + 12.)
+            .min(well_top + well_h - 4.)
+            .min(TOP + b.h - 4.);
+        let clip = Clip::from_f32(
+            clip_x0,
+            clip_y0,
+            (clip_x1 - clip_x0).max(0.),
+            (clip_y1 - clip_y0).max(0.),
+        );
+        if clip.x1 <= clip.x0 || clip.y1 <= clip.y0 {
+            return;
+        }
+
+        // Paint continuous, seam-free selection highlights (one rect per row).
+        let sel = d.range();
+        if !sel.is_empty() {
+            let selection = paint(s.blue, alpha * ALPHA_SELECTION);
+            let mut run: Option<(f32, f32, f32)> = None; // (x0, x1, py)
+            for ((i, ch), &(_, px, py)) in d.text.char_indices().zip(&self.stops) {
+                if py < y - DRAFT_ROW_H || py > y + (lines + 1.) * DRAFT_ROW_H {
+                    continue;
+                }
+                if !sel.contains(&i) {
+                    if let Some((rx0, rx1, rpy)) = run.take() {
+                        rect_clipped(p, rx0, rpy - 10., rx1 - rx0, 21., &selection, clip);
+                    }
+                    continue;
+                }
+                let adv = if ch == '\n' {
+                    if open { 6. } else { f.advance(' ') * scale }
+                } else {
+                    f.advance(ch) * scale
+                };
+                match &mut run {
+                    Some((rx0, rx1, rpy)) if (*rpy - py).abs() < 0.01 => {
+                        *rx0 = (*rx0).min(px);
+                        *rx1 = (*rx1).max(px + adv);
+                    }
+                    Some((rx0, rx1, rpy)) => {
+                        rect_clipped(p, *rx0, *rpy - 10., *rx1 - *rx0, 21., &selection, clip);
+                        *rx0 = px;
+                        *rx1 = px + adv;
+                        *rpy = py;
+                    }
+                    None => {
+                        run = Some((px, px + adv, py));
+                    }
+                }
+            }
+            if let Some((rx0, rx1, rpy)) = run {
+                rect_clipped(p, rx0, rpy - 10., rx1 - rx0, 21., &selection, clip);
+            }
+        }
+
         let ink_a = (alpha * 255.) as u32;
-        let selection = paint(s.blue, alpha * 0.28);
-        let scale = FONT_COMPOSER / f.em;
-        for ((i, ch), &(_, px, py)) in d.text.char_indices().zip(&self.stops) {
-            if py < y - 0.01 || py > y + lines * DRAFT_ROW_H + 0.01 || ch == '\n' || px < x {
+        let mut last_base: Option<(f32, f32, f32)> = None; // (x_start, adv, py)
+        for ((_, ch), &(_, px, py)) in d.text.char_indices().zip(&self.stops) {
+            if py < y - DRAFT_ROW_H || py > y + (lines + 1.) * DRAFT_ROW_H {
+                last_base = None;
+                continue;
+            }
+            if ch == '\n' {
+                if !open {
+                    last_base = Some((px, f.advance(' ') * scale, py));
+                } else {
+                    last_base = None;
+                }
+                continue;
+            }
+            if crate::font::is_zero_width(ch) {
                 continue;
             }
             let adv = f.advance(ch) * scale;
-            if px + adv > x + limit {
+            // Skip only glyphs fully outside the horizontal clip margin (keeps partial
+            // glyphs and wide overhangs pixel-clipped cleanly at both edges).
+            if px > clip.x1 as f32 + 24. || px + adv < clip.x0 as f32 - 24. {
+                if adv > 0.01 {
+                    last_base = Some((px, adv, py));
+                }
                 continue;
-            }
-            if d.range().contains(&i) {
-                rect(p, px, py - 10., adv, 21., &selection)
             }
             let (ix, sub) = subpixel_x(px);
             let bm = f.bitmap(ch, FONT_COMPOSER, sub, FaceKind::Regular);
             if bm.w > 0 {
-                blit_glyph(p, bm, ix, (py + 6.).round() as i32, s.ink, ink_a);
+                let draw_x = if adv <= 0.01
+                    && let Some((bx, badv, bpy)) = last_base
+                    && (bpy - py).abs() < 0.01
+                {
+                    combining_mark_x(bx, badv, bm)
+                } else {
+                    ix
+                };
+                blit_glyph_clipped(p, bm, draw_x, (py + 6.).round() as i32, s.ink, ink_a, clip);
+            }
+            if adv > 0.01 {
+                last_base = Some((px, adv, py));
             }
         }
+
         if d.text.is_empty() {
             let placeholder = if ui.retry() {
                 "Enter to review failed question…"
@@ -191,46 +387,65 @@ impl Layout {
             } else {
                 "Ask anything…"
             };
-            label(
+            label_kind_clipped(
                 p,
                 f,
                 placeholder,
-                x,
-                y + 5.5,
+                (x, y + 5.5),
                 FONT_COMPOSER,
-                &paint(
-                    s.ink,
-                    alpha
-                        * if s.contrast {
-                            0.85
-                        } else if s.material.is_some() {
-                            0.72
-                        } else {
-                            0.58
-                        },
-                ),
+                FaceKind::Regular,
+                &paint(s.muted(), alpha),
+                clip,
             );
         }
-        if d.range().is_empty() {
-            let x = (dx + cx).round();
-            let y = dy + caret - 9.5;
-            let ink = s.blue;
-            if x >= 0. && x + 2. <= WIDTH as f32 && y >= 0. && y + 21. <= HEIGHT as f32 {
-                let x = x as usize;
-                let background = std::array::from_fn(|i| {
-                    let at = (y.floor() as usize + i) * WIDTH as usize + x;
-                    [p.pixels()[at], p.pixels()[at + 1]]
-                });
-                self.caret = Some(Caret {
-                    x,
-                    y,
-                    ink,
-                    alpha,
-                    background,
-                });
-            }
-            if ui.caret_visible() {
-                rect(p, x, y, 1.6, 19.5, &paint(ink, alpha));
+
+        // Subtle vertical scrollbar inside expanded well when content overflows 3 lines.
+        if open && max_v_scroll > 0.5 && well_h >= 60. {
+            let visible_rows = (lines + 1.).max(1.);
+            let total_rows = self.stops_total_rows as f32;
+            let track_y = well_top + 14.;
+            let track_h = (well_h - 28.).max(16.);
+            let thumb_h = (track_h * (visible_rows / total_rows)).max(12.);
+            let thumb_y = track_y + (v_scroll / max_v_scroll).clamp(0., 1.) * (track_h - thumb_h);
+            let bar_x = (b.x + b.w - 60.).min(b.x + b.w - 16.);
+            fill(
+                p,
+                &round(bar_x, thumb_y, SCROLLBAR_W, thumb_h, SCROLLBAR_W / 2.),
+                &paint(s.ink, alpha * 0.28),
+            );
+        }
+
+        if sel.is_empty() && ui.approval_focus == Hit::None {
+            let raw_cx = (dx + cx).round();
+            let raw_cy = dy + caret_y_base - 9.5;
+            // Clamp visible caret strictly within the text viewport clip rect.
+            let cy0 = raw_cy.max(clip.y0 as f32);
+            let cy1 = (raw_cy + 19.5).min(clip.y1 as f32);
+            let ch = (cy1 - cy0).max(0.);
+            let inside_x = raw_cx >= clip.x0 as f32 - 1. && raw_cx + 1.6 <= clip.x1 as f32 + 2.;
+            if inside_x && ch >= 4. {
+                let ink = s.info();
+                let caret_x =
+                    raw_cx.clamp(clip.x0 as f32, (clip.x1 as f32 - 1.6).max(clip.x0 as f32));
+                let sy = cy0.floor() as usize;
+                if caret_x >= 0. && caret_x + 2. <= WIDTH as f32 && sy + 21 <= HEIGHT as usize {
+                    let sx = caret_x as usize;
+                    let background = std::array::from_fn(|i| {
+                        let at = (sy + i) * WIDTH as usize + sx;
+                        [p.pixels()[at], p.pixels()[at + 1]]
+                    });
+                    self.caret = Some(Caret {
+                        x: sx,
+                        y: cy0,
+                        h: ch,
+                        ink,
+                        alpha,
+                        background,
+                    });
+                }
+                if ui.caret_visible() {
+                    rect(p, caret_x, cy0, 1.6, ch, &paint(ink, alpha));
+                }
             }
         }
     }
@@ -281,6 +496,124 @@ mod tests {
                 } else {
                     baseline = Some(layout.stops.clone());
                 }
+            }
+        }
+    }
+
+
+    #[test]
+    fn word_wrap_avoids_splitting_words_and_leading_spaces() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::test_default();
+        style.panel_width = 520.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(
+            now,
+            "The quick brown fox jumps over the lazy dog near the corner",
+        );
+        let rows = layout.prepare(&mut f, &ui.draft, 520.);
+        assert_eq!(rows, 2);
+        // "near the corner": "the" wraps cleanly as a whole word to row 1 at x == 0.
+        let the_idx = ui.draft.text.rfind("the ").unwrap();
+        let the_stop = layout.stops_base.iter().find(|s| s.0 == the_idx).unwrap();
+        assert_eq!(the_stop.1, 0.);
+        assert_eq!(the_stop.2, DRAFT_ROW_H);
+        let corner_idx = ui.draft.text.find("corner").unwrap();
+        let corner_stop = layout
+            .stops_base
+            .iter()
+            .find(|s| s.0 == corner_idx)
+            .unwrap();
+        assert_eq!(corner_stop.2, DRAFT_ROW_H);
+    }
+
+    #[test]
+    fn trailing_spaces_stay_on_same_row_without_phantom_blank_line() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::test_default();
+        style.panel_width = 520.;
+        let mut ui = Ui::new(style, now);
+        let fill = "a".repeat((370. / (f.advance('a') * FONT_COMPOSER / f.em)).floor() as usize);
+        ui.insert(now, &format!("{fill}{}", " ".repeat(35)));
+        let rows = layout.prepare(&mut f, &ui.draft, 520.);
+        assert_eq!(rows, 1);
+        assert_eq!(layout.stops_total_rows, 1);
+    }
+
+    #[test]
+    fn compact_mode_keeps_single_line_and_scrolls_smoothly_past_wrap_boundary() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::test_default();
+        style.panel_width = 520.;
+        let mut ui = Ui::new(style, now);
+        ui.draft.text = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".into();
+        ui.draft.cursor = ui.draft.text.len();
+        ui.draft.anchor = ui.draft.cursor;
+        let b = Bounds::with_panel_width(1., 0., 520.);
+        layout.prepare(&mut f, &ui.draft, 520.);
+        layout.draft(&mut p, &mut f, &ui, b, 1., 0.);
+        // All stops must remain on row y == TOP + 30.
+        assert!(
+            layout
+                .stops
+                .iter()
+                .all(|s| (s.2 - (TOP + 30.)).abs() < 0.01)
+        );
+        // Caret must sit inside the compact text lane.
+        let caret = layout.caret.as_ref().unwrap();
+        assert!(caret.x as f32 >= b.x + 56. && (caret.x as f32) <= b.x + b.w - 90.);
+    }
+
+    #[test]
+    fn mid_expand_never_lets_caret_escape_panel_bounds() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::test_default();
+        style.speed = 1.;
+        style.panel_width = 520.;
+        let mut ui = Ui::new(style, now);
+        ui.show.go(now, 1., 0.);
+        ui.set_expanded(now, true);
+        ui.insert(
+            now,
+            "The quick brown fox jumps over the lazy dog near the corner AND MORE TEXT AT THE RIGHT EDGE",
+        );
+        for ms in [0, 50, 100, 140, 180, 220, 260, 360] {
+            let b = layout.draw(
+                &mut p,
+                &mut f,
+                &ui,
+                now + std::time::Duration::from_millis(ms),
+            );
+            if let Some(caret) = &layout.caret {
+                assert!(
+                    caret.x as f32 >= b.x + PANEL_INSET && (caret.x as f32 + 2.) <= b.x + b.w - 12.,
+                    "caret escaped panel at t={ms}ms: caret.x={} panel=[{}, {}]",
+                    caret.x,
+                    b.x,
+                    b.x + b.w
+                );
+            }
+            if b.h >= 68. {
+                assert!(
+                    b.field_h <= b.h - 24.,
+                    "field_h={} exceeded b.h={} at t={ms}ms",
+                    b.field_h,
+                    b.h
+                );
             }
         }
     }

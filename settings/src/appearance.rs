@@ -120,7 +120,7 @@ impl Settings {
         let mut preview_stage = div()
             .relative()
             .w_full()
-            .h(px(232.)) // Matches the 760x232 synthetic preview wallpaper raster.
+            .h(px(wallpaper::PREVIEW_HEIGHT as f32))
             .rounded(theme.radius)
             .overflow_hidden()
             .bg(theme.group_box)
@@ -141,6 +141,7 @@ impl Settings {
 
         let mode_row = h_flex()
             .gap_3()
+            .flex_wrap()
             .items_center()
             .child(self.segmented(
                 "preview-mode",
@@ -156,11 +157,12 @@ impl Settings {
             ))
             .child(self.segmented(
                 "preview-wallpaper",
-                &[("Dusk", 0usize), ("Ocean", 1usize), ("Warm", 2usize)],
+                &[("Silk", 0usize), ("Sunrise", 1usize), ("Graphite", 2usize)],
                 self.preview.wallpaper,
                 |s, val, cx| {
                     if s.preview.wallpaper != val {
                         s.preview.wallpaper = val;
+                        s.refresh_cards(cx);
                         s.refresh(cx);
                     }
                 },
@@ -171,27 +173,11 @@ impl Settings {
         for (idx, (material, name)) in MATERIALS.into_iter().enumerate() {
             let active = a.material == material;
             material_row = material_row.child(
-                v_flex()
-                    .id(("material", idx))
-                    .tab_index(0)
-                    .role(Role::Button)
-                    .aria_label(name)
+                choice(v_flex(), ("material", idx), name, active, cx)
                     .flex_1()
                     .min_w_0()
                     .gap_1p5()
                     .p_1p5()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .when(active, |d| {
-                        d.bg(theme.accent)
-                            .border_color(theme.foreground.opacity(0.45))
-                    })
-                    .when(!active, |d| {
-                        d.bg(theme.group_box)
-                            .border_color(theme.border)
-                            .hover(|d| d.bg(theme.muted))
-                    })
-                    .focus_visible(move |s| s.border_color(ring))
                     .child(
                         div()
                             .w_full()
@@ -247,19 +233,34 @@ impl Settings {
             );
         }
 
+        let accent_total = ACCENTS.len() + 1;
         let mut accent_row = h_flex().gap_2().child(
-            Button::new("accent-system")
-                .xsmall()
-                .label("System")
-                .when(a.accent.is_none(), |b| b.primary())
-                .when(a.accent.is_some(), |b| b.ghost())
-                .on_click(cx.listener(|s, _, _, cx| {
-                    if s.appearance_ref().accent.is_some() {
-                        s.push_undo();
-                        s.appearance().accent = None;
-                        s.refresh(cx);
+            div()
+                .id("accent-system-wrap")
+                .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                    if group_key(event, 0, accent_total, window, cx) {
+                        cx.stop_propagation();
+                        if s.appearance_ref().accent.is_some() {
+                            s.push_undo();
+                            s.appearance().accent = None;
+                            s.refresh(cx);
+                        }
                     }
-                })),
+                }))
+                .child(
+                    Button::new("accent-system")
+                        .xsmall()
+                        .label("System")
+                        .when(a.accent.is_none(), |b| b.secondary())
+                        .when(a.accent.is_some(), |b| b.ghost())
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if s.appearance_ref().accent.is_some() {
+                                s.push_undo();
+                                s.appearance().accent = None;
+                                s.refresh(cx);
+                            }
+                        })),
+                ),
         );
         for (idx, (name, hex, color)) in ACCENTS.into_iter().enumerate() {
             let active = a
@@ -272,6 +273,7 @@ impl Settings {
                     .tab_index(0)
                     .role(Role::Button)
                     .aria_label(name)
+                    .aria_toggled(active.into())
                     .size_6()
                     .rounded_full()
                     .flex()
@@ -283,11 +285,12 @@ impl Settings {
                         d.border_color(theme.group_box)
                             .hover(|d| d.border_color(theme.muted_foreground))
                     })
-                    .focus_visible(move |s| s.border_color(ring))
+                    .active(|s| s.bg(theme.secondary_active))
+                    .focus_visible(move |s| focus_ring(s, ring))
                     .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
                     .child(div().size_4().rounded_full().bg(rgb(color)))
                     .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
-                        if group_key(event, idx, ACCENTS.len(), window, cx) {
+                        if group_key(event, idx + 1, accent_total, window, cx) {
                             cx.stop_propagation();
                             if s.appearance_ref().accent.as_deref() != Some(hex) {
                                 s.push_undo();
@@ -332,30 +335,14 @@ impl Settings {
             let active = self.draft.appearance.as_ref() == Some(&look);
             let look_key = look.clone();
             starter_row = starter_row.child(
-                h_flex()
-                    .id(("starter-look", idx))
-                    .tab_index(0)
-                    .role(Role::Button)
-                    .aria_label(name)
+                choice(h_flex(), ("starter-look", idx), name, active, cx)
                     .gap_1p5()
                     .h_7()
                     .px_3()
                     .rounded_full()
-                    .border_1()
                     .text_xs()
-                    .when(active, |d| {
-                        d.bg(theme.accent)
-                            .border_color(theme.foreground.opacity(0.4))
-                            .text_color(theme.foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!active, |d| {
-                        d.bg(theme.muted.opacity(0.45))
-                            .border_color(theme.border)
-                            .text_color(theme.foreground)
-                            .hover(|d| d.bg(theme.muted))
-                    })
-                    .focus_visible(move |s| s.border_color(ring))
+                    .text_color(theme.foreground)
+                    .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                     .child(name)
                     .child(
                         div()
@@ -366,15 +353,19 @@ impl Settings {
                     .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
                         if group_key(event, idx, 3, window, cx) {
                             cx.stop_propagation();
-                            s.push_undo();
-                            s.draft.appearance = Some(look_key.clone());
-                            s.sync_controls(window, cx);
+                            if s.draft.appearance.as_ref() != Some(&look_key) {
+                                s.push_undo();
+                                s.draft.appearance = Some(look_key.clone());
+                                s.sync_controls(window, cx);
+                            }
                         }
                     }))
                     .on_click(cx.listener(move |s, _, window, cx| {
-                        s.push_undo();
-                        s.draft.appearance = Some(look.clone());
-                        s.sync_controls(window, cx);
+                        if s.draft.appearance.as_ref() != Some(&look) {
+                            s.push_undo();
+                            s.draft.appearance = Some(look.clone());
+                            s.sync_controls(window, cx);
+                        }
                     })),
             );
         }

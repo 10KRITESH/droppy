@@ -160,11 +160,9 @@ fn collapse_text(text: &str, max: usize) -> (String, Option<usize>) {
         }
         if pending_space {
             total += 1;
-            if kept + 1 < max {
+            if kept < max {
                 out.push(' ');
                 kept += 1;
-            } else {
-                kept = max;
             }
             pending_space = false;
         }
@@ -307,9 +305,9 @@ fn describe_tool(tool_call: &Value) -> (String, String, Option<usize>) {
                 extras.push(format!("cwd={}", clean_text(cwd, 120)));
             }
             for key in ["CommandLine", "commandLine", "command"] {
-                if let Some(val) = args.get(key).or_else(|| raw.get(key))
-                    && !val.is_string()
-                {
+                let bad_args = args.get(key).is_some_and(|v| !v.is_string());
+                let bad_raw = raw.get(key).is_some_and(|v| !v.is_string());
+                if bad_args || bad_raw {
                     extras.push(format!("[non-string {key}]"));
                     break;
                 }
@@ -353,6 +351,12 @@ fn describe_tool(tool_call: &Value) -> (String, String, Option<usize>) {
             }
         }
         "manage_task" => {
+            if let Some(action) = lookup(&[args, raw], &["Action", "action"]) {
+                extras.push(format!("action={}", clean_text(action, 40)));
+            }
+            if let Some(task_id) = lookup(&[args, raw], &["TaskId", "taskId", "task_id"]) {
+                extras.push(format!("task_id={}", clean_text(task_id, 60)));
+            }
             if let Some(input) = lookup(&[args, raw], &["Input", "input"]) {
                 extras.push(format!("input={}", clean_text(input, 120)));
             }
@@ -369,24 +373,29 @@ fn describe_tool(tool_call: &Value) -> (String, String, Option<usize>) {
         _ => {}
     }
     if let (Some(a), Some(r)) = (args.as_object(), raw.as_object()) {
-        let conflicts: Vec<String> = a
-            .iter()
-            .filter_map(|(k, v)| {
-                r.get(k).filter(|rv| *rv != v).map(|rv| {
+        let mut all_conflicts = Vec::new();
+        for (k, v) in a {
+            if let Some(rv) = r.get(k).filter(|rv| *rv != v) {
+                all_conflicts.push((k, rv));
+            }
+        }
+        if !all_conflicts.is_empty() {
+            let total = all_conflicts.len();
+            let mut previews: Vec<String> = all_conflicts
+                .into_iter()
+                .take(8)
+                .map(|(k, rv)| {
                     let preview = rv
                         .as_str()
                         .map(|s| clean_text(s, 60))
                         .unwrap_or_else(|| clean_text(&rv.to_string(), 60));
                     format!("{}={preview}", clean_text(k, 32))
                 })
-            })
-            .take(8)
-            .collect();
-        if !conflicts.is_empty() {
-            extras.push(format!(
-                "[args/rawInput conflict: {}]",
-                conflicts.join(", ")
-            ));
+                .collect();
+            if total > 8 {
+                previews.push(format!("(+{} more)", total - 8));
+            }
+            extras.push(format!("[args/rawInput conflict: {}]", previews.join(", ")));
         }
     }
     if !extras.is_empty() {
@@ -709,11 +718,16 @@ impl Protocol {
         };
         deadline.map(|d| d.saturating_duration_since(Instant::now()))
     }
-    pub fn submit(&mut self, text: &str, image: Option<String>, out: &mut Vec<u8>) -> Result<()> {
+    pub fn submit(
+        &mut self,
+        text: &str,
+        image: Option<Zeroizing<String>>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         if self.queued.is_some() || (self.next >= 4 && self.is_waiting()) {
             bail!("Turn already pending");
         }
-        self.queued = Some((text.into(), image.map(Zeroizing::new)));
+        self.queued = Some((text.into(), image));
         self.dispatch(out)
     }
     fn dispatch(&mut self, out: &mut Vec<u8>) -> Result<()> {

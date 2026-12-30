@@ -4,11 +4,7 @@ mod tests;
 
 pub use approval::*;
 
-use super::tokens::{
-    ALPHA_DIM, ALPHA_HAIRLINE, ALPHA_HOVER, ALPHA_PRESSED, ALPHA_SELECTED_FILL, ALPHA_WASH,
-    FONT_BADGE, FONT_CODE, FONT_META, FONT_PILL, FONT_SMALL, MENU_ROW_H, RADIUS_LG, RADIUS_MD,
-    RADIUS_PILL,
-};
+use super::tokens::*;
 use super::{
     Weight, fill, fitted, fitted_weight, label, label_weight, line, mix, paint, rect, round, stroke,
 };
@@ -29,19 +25,82 @@ pub struct HeaderCache {
     effort_w: f32,
 }
 
+/// A drag outside an armed target cancels its pressed appearance. Selection
+/// (persisted value) and keyboard focus (next action) remain independent.
+#[derive(Clone, Copy)]
+struct Feedback {
+    hot: bool,
+    down: bool,
+}
+
+impl Feedback {
+    fn for_hit(ui: &Ui, hit: Hit) -> Self {
+        let hot = ui.hover == hit;
+        Self {
+            hot,
+            down: hot && ui.pressed == hit,
+        }
+    }
+
+    fn alpha(self, rest: f32, hover: f32, pressed: f32) -> f32 {
+        if self.down {
+            pressed
+        } else if self.hot {
+            hover
+        } else {
+            rest
+        }
+    }
+}
+
+fn picker_row(
+    p: &mut Pixmap,
+    ui: &Ui,
+    hit: Hit,
+    rect: (f32, f32, f32),
+    selected: bool,
+    focused: bool,
+    a: f32,
+) {
+    let (x, y, w) = rect;
+    let pointer = Feedback::for_hit(ui, hit);
+    if !selected && !focused && !pointer.hot {
+        return;
+    }
+    let s = &ui.style;
+    let shape = round(x, y, w, MENU_ITEM_H, RADIUS_LG);
+    let (color, alpha) = if selected {
+        (s.selected_surface(), 1.)
+    } else {
+        (
+            s.ink,
+            pointer.alpha(
+                if focused { ALPHA_HOVER } else { 0. },
+                ALPHA_HOVER,
+                ALPHA_PRESSED,
+            ),
+        )
+    };
+    fill(p, &shape, &paint(color, a * alpha));
+    if focused || (selected && pointer.hot) {
+        let opacity = if focused || pointer.down { 1. } else { 0.5 };
+        stroke(p, &shape, &paint(s.info(), a * opacity), FOCUS_STROKE);
+    }
+}
+
 pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
     let m = &ui.picker;
     let s = &ui.style;
     let x = b.x;
-    let left = x + 16.;
-    let right = x + b.w - 16.;
+    let left = x + SPACE_XL;
+    let right = x + b.w - SPACE_XL;
     let divider = x + b.picker_divider();
     let family_end = divider - 11.;
     let level_start = divider + 11.;
-    let t = TOP + 87.;
-    let dim = paint(s.ink, a * ALPHA_DIM);
+    let t = TOP + MENU_TOP;
+    let dim = paint(s.muted(), a);
     let ink = paint(s.ink, a);
-    let accent = paint(s.blue, a);
+    let accent = paint(s.info(), a);
     label_weight(
         p,
         f,
@@ -89,6 +148,9 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
             &accent
         },
     );
+    if !ui.refreshing && Feedback::for_hit(ui, Hit::Refresh).down {
+        rect(p, refresh_x, t - 7., right - refresh_x, RULE, &accent);
+    }
     let Some(current) = m.groups.get(m.family) else {
         label(
             p,
@@ -100,12 +162,12 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
             },
             left + 9.,
             t + 25.,
-            14.,
-            &ink,
+            FONT_LABEL,
+            &paint(if m.failed { s.danger() } else { s.muted() }, a),
         );
         return;
     };
-    let bottom = TOP + b.h - 15.;
+    let bottom = TOP + b.h - MENU_BOTTOM;
     rect(
         p,
         divider,
@@ -122,33 +184,27 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
         .enumerate()
     {
         let y = t + MENU_ROW_H * i as f32;
-        if y + 33. > bottom {
+        if y + MENU_ITEM_H - RULE > bottom {
             break;
         }
         let selected = i + m.first == m.family;
-        let hot = ui.hover == Hit::Family(i);
-        if selected || hot {
-            fill(
-                p,
-                &round(left, y, family_end - left, 34., RADIUS_LG),
-                &paint(
-                    if selected { s.blue } else { s.ink },
-                    a * if selected {
-                        ALPHA_SELECTED_FILL
-                    } else {
-                        ALPHA_HOVER
-                    },
-                ),
-            );
-        }
-        let name = fitted(f, &g[0].family, 14.5, family_end - left - 38.).0;
+        picker_row(
+            p,
+            ui,
+            Hit::Family(i),
+            (left, y, family_end - left),
+            selected,
+            false,
+            a,
+        );
+        let name = fitted(f, &g[0].family, FONT_MENU, family_end - left - 38.).0;
         label(
             p,
             f,
             &name,
             left + 10.,
-            y + 22.,
-            14.5,
+            y + MENU_BASELINE,
+            FONT_MENU,
             if selected { &accent } else { &ink },
         );
         if g.len() > 1 {
@@ -171,7 +227,7 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
             p,
             divider - 7.,
             t + (212. - h) * pos,
-            2.,
+            SCROLLBAR_W,
             h,
             &paint(s.ink, a * 0.32),
         )
@@ -183,33 +239,35 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
         .enumerate()
     {
         let y = t + MENU_ROW_H * i as f32;
-        if y + 33. > bottom {
+        if y + MENU_ITEM_H - RULE > bottom {
             break;
         }
         let checked = choice.id == m.active.id
             || (choice.family == m.active.family && choice.effort == m.active.effort);
-        let hot = ui.hover == Hit::Level(i) || (m.right && i + m.first_level() == m.level);
-        if hot || checked {
-            fill(
-                p,
-                &round(level_start, y, right - level_start, 34., RADIUS_LG),
-                &paint(
-                    if checked { s.blue } else { s.ink },
-                    a * if checked { 0.14 } else { 0.08 },
-                ),
-            );
-        }
+        let focused = m.right && i + m.first_level() == m.level;
+        picker_row(
+            p,
+            ui,
+            Hit::Level(i),
+            (level_start, y, right - level_start),
+            checked,
+            focused,
+            a,
+        );
+        let effort = if choice.effort.is_empty() {
+            "Default"
+        } else {
+            &choice.effort
+        };
+        let limit = right - level_start - if checked { 42. } else { 24. };
+        let (effort, _) = fitted(f, effort, FONT_MENU, limit);
         label(
             p,
             f,
-            if choice.effort.is_empty() {
-                "Default"
-            } else {
-                &choice.effort
-            },
+            &effort,
             level_start + 10.,
-            y + 22.,
-            14.5,
+            y + MENU_BASELINE,
+            FONT_MENU,
             if checked { &accent } else { &ink },
         );
         if checked {
@@ -225,6 +283,18 @@ pub fn menu(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: Bounds, a: f32) {
             );
         }
     }
+    if current.len() > crate::models::VISIBLE {
+        let h = 212. * crate::models::VISIBLE as f32 / current.len() as f32;
+        let pos = m.first_level() as f32 / (current.len() - crate::models::VISIBLE) as f32;
+        rect(
+            p,
+            right - 4.,
+            t + (212. - h) * pos,
+            SCROLLBAR_W,
+            h,
+            &paint(s.ink, a * 0.32),
+        );
+    }
 }
 
 pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f32) {
@@ -234,15 +304,15 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f3
     }
     let s = &ui.style;
     let x = b.x;
-    let left = x + 16.;
-    let right = x + b.w - 16.;
-    let t = TOP + 87.;
-    let bottom = TOP + b.h - 15.;
+    let left = x + SPACE_XL;
+    let right = x + b.w - SPACE_XL;
+    let t = TOP + MENU_TOP;
+    let bottom = TOP + b.h - MENU_BOTTOM;
     let footer_y = bottom - 3.;
     let rows_bottom = bottom - 18.;
-    let dim = paint(s.ink, a * 0.60);
+    let dim = paint(s.muted(), a);
     let ink = paint(s.ink, a);
-    let accent = paint(s.blue, a);
+    let accent = paint(s.info(), a);
     label_weight(
         p,
         f,
@@ -261,7 +331,7 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f3
         0
     };
     let has_scroll = len > QUICK_VISIBLE;
-    let row_w = (b.w - 32. - if has_scroll { 8. } else { 0. }).max(120.);
+    let row_w = (b.w - 2. * SPACE_XL - if has_scroll { SPACE_MD } else { 0. }).max(120.);
     let mut name_buf = String::new();
     let mut body_buf = String::new();
 
@@ -274,22 +344,20 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f3
         .enumerate()
     {
         let y = t + MENU_ROW_H * slot as f32;
-        if y + 33. > rows_bottom {
+        if y + MENU_ITEM_H - RULE > rows_bottom {
             break;
         }
         b.quick_rows[slot] = Some((i, y, row_w));
         let selected = i == idx;
-        if selected || ui.hover == Hit::QuickPrompt(i) {
-            fill(
-                p,
-                &round(left, y, row_w, 34., RADIUS_LG),
-                &if selected {
-                    paint(s.blue, a * ALPHA_SELECTED_FILL)
-                } else {
-                    paint(s.ink, a * ALPHA_HOVER)
-                },
-            );
-        }
+        picker_row(
+            p,
+            ui,
+            Hit::QuickPrompt(i),
+            (left, y, row_w),
+            selected,
+            false,
+            a,
+        );
         let badge = match qp.attach {
             PromptAttach::None => None,
             PromptAttach::Full => Some("Full"),
@@ -303,20 +371,9 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f3
             fill(
                 p,
                 &round(bx, by, bw, 18., 6.),
-                &paint(
-                    if selected { s.blue } else { s.ink },
-                    a * if selected { ALPHA_SELECTED_FILL } else { 0.08 },
-                ),
+                &paint(s.ink, a * ALPHA_HOVER),
             );
-            label(
-                p,
-                f,
-                lbl,
-                bx + 6.,
-                by + 13.,
-                FONT_BADGE,
-                if selected { &accent } else { &dim },
-            );
+            label(p, f, lbl, bx + 6., by + 13., FONT_BADGE, &ink);
             bx - 10.
         } else {
             row_end - 2.
@@ -336,7 +393,7 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f3
             p,
             f,
             &clean_name,
-            (text_x, y + 22.),
+            (text_x, y + MENU_BASELINE),
             FONT_CODE,
             Weight::Bold,
             if selected { &accent } else { &ink },
@@ -356,7 +413,7 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f3
                 f,
                 &preview,
                 text_x + name_w + 10.,
-                y + 22.,
+                y + MENU_BASELINE,
                 FONT_SMALL,
                 &dim,
             );
@@ -371,7 +428,7 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f3
             p,
             right - 3.,
             t + (track_h - thumb_h) * pos,
-            2.,
+            SCROLLBAR_W,
             thumb_h,
             &paint(s.ink, a * 0.32),
         );
@@ -384,8 +441,21 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f3
         left + 9.,
         footer_y,
         FONT_BADGE,
-        &paint(s.ink, a * 0.68),
+        &dim,
     );
+}
+
+// Keep the consequence visible even in the narrow header. Disabled actions
+// can still be explained by their owner without changing permission policy.
+fn sandbox_hint(ui: &Ui, width: f32) -> &'static str {
+    match (ui.auto_approve, ui.sandbox, width < 205.) {
+        (true, _, true) => "Auto keeps it on",
+        (true, _, false) => "Turn off auto-approve first",
+        (false, true, true) => "Off = no isolation",
+        (false, true, false) => "Turn off sandbox · no OS isolation",
+        (false, false, true) => "Off · no isolation",
+        (false, false, false) => "No OS isolation · enable sandbox",
+    }
 }
 
 pub fn header(
@@ -398,15 +468,17 @@ pub fn header(
     cache: &mut Option<HeaderCache>,
 ) {
     let s = &ui.style;
-    let cy = TOP + 30.;
+    let cy = TOP + HEADER_CY;
     let right = b.x + b.w;
     b.model_end = Some(0.);
-    let target_w = s.panel_width.clamp(420., 580.).round();
-    let w_start = 374. + (target_w - 374.) * 0.38;
-    let w_span = ((target_w - 374.) * 0.48).max(1.);
-    let t = a * ((e - 0.44) / 0.56).clamp(0., 1.) * ((b.w - w_start) / w_span).clamp(0., 1.);
-    if ui.chat.approval.is_some() && e < 0.44 {
-        let dot_a = a * ((0.44 - e) / 0.44).clamp(0., 1.);
+    let target_w = panel_width(s.panel_width);
+    let w_start = COMPACT_W + (target_w - COMPACT_W) * 0.38;
+    let w_span = ((target_w - COMPACT_W) * 0.48).max(1.);
+    let t = a
+        * ((e - motion::HEADER_START) / (1. - motion::HEADER_START)).clamp(0., 1.)
+        * ((b.w - w_start) / w_span).clamp(0., 1.);
+    if ui.chat.approval.is_some() && e < motion::HEADER_START {
+        let dot_a = a * ((motion::HEADER_START - e) / motion::HEADER_START).clamp(0., 1.);
         let dx = right - 95.;
         if let Some(halo) = PathBuilder::from_circle(dx, cy, 8.) {
             fill(p, &halo, &paint(s.warning(), dot_a * 0.22));
@@ -420,8 +492,8 @@ pub fn header(
         let x = b.x + 56.;
         let supports_approvals = ui.provider_kind.supports_approvals();
         let badge_w = b.badge_width();
-        let badge_x = right - 92. - badge_w;
-        let sandbox_x = badge_x - 38.;
+        let (pill_x, pill_w, sandbox_x) = b.safety_geometry();
+        let badge_x = pill_x + SPACE_MD;
         let local_pill_w = if !supports_approvals && ui.provider_local {
             text_width(f, "Local", FONT_BADGE) + 14.
         } else {
@@ -440,8 +512,8 @@ pub fn header(
             (right_edge - x).max(80.)
         };
         if let Some((message, _)) = ui.notice {
-            let (text, _) = fitted(f, message, 13., notice_w);
-            label(p, f, &text, x, cy + 4., 13., &paint(s.blue, t));
+            let (text, _) = fitted(f, message, FONT_NOTICE, notice_w);
+            label(p, f, &text, x, cy + 4., FONT_NOTICE, &paint(s.info(), t));
         } else if ui.chat.approval.is_some() {
             let hint = if ui.hover == Hit::ApproveAlways || ui.approval_focus == Hit::ApproveAlways
             {
@@ -450,8 +522,18 @@ pub fn header(
                 } else {
                     "Exact command · this session only"
                 }
+            } else if ui.approval_focus == Hit::ApprovalDetail {
+                if ui.approval_expanded {
+                    "Enter to collapse"
+                } else {
+                    "Enter to review"
+                }
             } else if ui.approval_focus != Hit::None {
-                "Enter to confirm · Esc to edit"
+                if notice_w < 185. {
+                    "Enter to confirm"
+                } else {
+                    "Enter to confirm · Esc to edit"
+                }
             } else if notice_w < 185. {
                 "Approval · Tab"
             } else if b.approval_pages > 1 && !ui.approval_expanded && notice_w >= 240. {
@@ -462,21 +544,22 @@ pub fn header(
             let (text, _) = fitted(f, hint, FONT_SMALL, notice_w);
             label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(s.warning(), t));
         } else if ui.hover == Hit::Sandbox && ui.sandbox_available() {
-            let (msg, color) = if ui.sandbox {
-                ("Sandbox on · click to disable", s.blue)
+            let msg = sandbox_hint(ui, notice_w);
+            let color = if ui.sandbox && !ui.auto_approve {
+                s.info()
             } else {
-                ("Sandbox off · click to enable", s.warning())
+                s.warning()
             };
             let (text, _) = fitted(f, msg, FONT_SMALL, notice_w);
-            label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(color, t * 0.95));
+            label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(color, t));
         } else if ui.hover == Hit::AutoApprove && ui.approval_available() {
             let (msg, color) = if ui.auto_approve {
-                ("Auto-approve · click for safe mode", s.warning())
+                ("Use safe mode", s.warning())
             } else {
-                ("Safe mode · click to skip prompts", s.blue)
+                ("Skip approvals", s.warning())
             };
             let (text, _) = fitted(f, msg, FONT_SMALL, notice_w);
-            label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(color, t * 0.95));
+            label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(color, t));
         } else if ui.hover == Hit::AutoApprove && supports_approvals && !ui.approval_available() {
             let msg = if ui.chat.waiting {
                 "Unavailable while responding"
@@ -488,18 +571,10 @@ pub fn header(
                 "Safe mode unavailable"
             };
             let (text, _) = fitted(f, msg, FONT_SMALL, notice_w);
-            label(
-                p,
-                f,
-                &text,
-                x,
-                cy + 4.,
-                FONT_SMALL,
-                &paint(s.warning(), t * 0.95),
-            );
+            label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(s.warning(), t));
         } else if let Some(url) = &ui.hovered_url {
             let (text, _) = fitted(f, url, FONT_SMALL, notice_w);
-            label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(s.blue, t * 0.9));
+            label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(s.info(), t));
         } else if ui.provider_kind == crate::config::ProviderKind::Agy {
             // Reserve the chevron and the end of the hover background before fitting text.
             let text_budget = (right_edge - x - 31.).max(0.);
@@ -516,9 +591,14 @@ pub fn header(
                     format!("  {}", m.effort)
                 };
                 let (effort_label, effort_w) =
-                    fitted(f, &effort_src, 14., 62_f32.min(text_budget * 0.5));
-                let (name, name_w) =
-                    fitted_weight(f, m.title(), 15.5, Weight::Bold, text_budget - effort_w);
+                    fitted(f, &effort_src, FONT_LABEL, 62_f32.min(text_budget * 0.5));
+                let (name, name_w) = fitted_weight(
+                    f,
+                    m.title(),
+                    FONT_HEADER,
+                    Weight::Bold,
+                    text_budget - effort_w,
+                );
                 *cache = Some(HeaderCache {
                     text_budget,
                     id: m.id.clone(),
@@ -539,7 +619,14 @@ pub fn header(
                 fill(
                     p,
                     &round(x - 7., cy - 15., w + ew + 38., 30., RADIUS_LG),
-                    &paint(s.ink, t * 0.085),
+                    &paint(
+                        s.ink,
+                        t * Feedback::for_hit(ui, Hit::Model).alpha(
+                            ALPHA_HOVER,
+                            ALPHA_HOVER,
+                            ALPHA_PRESSED,
+                        ),
+                    ),
                 );
             }
             label_weight(
@@ -547,7 +634,7 @@ pub fn header(
                 f,
                 &hc.name,
                 (x, cy + 5.),
-                15.5,
+                FONT_HEADER,
                 Weight::Bold,
                 &paint(s.ink, t),
             );
@@ -557,8 +644,8 @@ pub fn header(
                 &hc.effort_label,
                 x + w,
                 cy + 5.,
-                14.,
-                &paint(s.ink, t * 0.68),
+                FONT_LABEL,
+                &paint(s.muted(), t),
             );
             let chevron = x + w + ew + 13.;
             let d = if ui.picker.open { -1.65 } else { 1.65 };
@@ -571,19 +658,24 @@ pub fn header(
                         (chevron + 3.5, cy - d),
                     ],
                     1.5,
-                    &paint(s.ink, t * 0.68),
+                    &paint(s.muted(), t),
                 );
             }
         } else {
             let max_w = (right_edge - x).max(60.);
-            let (provider_name, name_w) =
-                fitted_weight(f, ui.provider_kind.label(), 15.5, Weight::Bold, max_w);
+            let (provider_name, name_w) = fitted_weight(
+                f,
+                ui.provider_kind.label(),
+                FONT_HEADER,
+                Weight::Bold,
+                max_w,
+            );
             label_weight(
                 p,
                 f,
                 &provider_name,
                 (x, cy + 5.),
-                15.5,
+                FONT_HEADER,
                 Weight::Bold,
                 &paint(s.ink, t),
             );
@@ -600,7 +692,7 @@ pub fn header(
                         x + name_w,
                         cy + 5.,
                         FONT_CODE,
-                        &paint(s.ink, t * ALPHA_DIM),
+                        &paint(s.muted(), t),
                     );
                     end += model_w;
                 }
@@ -615,7 +707,7 @@ pub fn header(
                              enabled: bool,
                              hot: bool,
                              down: bool| {
-                let r = round(rect_x, cy - 13., rect_w, 26., RADIUS_PILL);
+                let r = round(rect_x, cy - CHIP_H / 2., rect_w, CHIP_H, RADIUS_PILL);
                 let (rgb, fill_a, rim_a) = if elevated {
                     let fa = if down {
                         0.28
@@ -680,12 +772,20 @@ pub fn header(
             };
 
             // Compact sandbox padlock capsule sits immediately left of the approval pill.
-            let sb_enabled = ui.sandbox_available();
+            let sb_enabled = ui.sandbox_available() && !ui.auto_approve;
             let sb_hot = ui.hover == Hit::Sandbox && sb_enabled;
             let sb_down = sb_hot && ui.pressed == Hit::Sandbox;
-            draw_chip(p, sandbox_x, 26., !ui.sandbox, sb_enabled, sb_hot, sb_down);
+            draw_chip(
+                p,
+                sandbox_x,
+                CHIP_H,
+                !ui.sandbox,
+                sb_enabled,
+                sb_hot,
+                sb_down,
+            );
             let lock_alpha = if !sb_enabled {
-                0.42
+                ALPHA_DISABLED
             } else if sb_down || sb_hot {
                 0.98
             } else if ui.sandbox {
@@ -752,8 +852,6 @@ pub fn header(
             let ap_enabled = ui.approval_available();
             let ap_hot = ui.hover == Hit::AutoApprove && ap_enabled;
             let ap_down = ap_hot && ui.pressed == Hit::AutoApprove;
-            let pill_x = badge_x - 8.;
-            let pill_w = badge_w + 6.;
             draw_chip(
                 p,
                 pill_x,
@@ -792,7 +890,7 @@ pub fn header(
                 );
             } else {
                 let sa = if !ap_enabled {
-                    0.42
+                    ALPHA_DISABLED
                 } else if ap_down || ap_hot {
                     0.96
                 } else if s.material.is_some() {
@@ -870,31 +968,28 @@ pub fn header(
                 pill_x + 7.,
                 cy + 4.,
                 FONT_BADGE,
-                &paint(s.ink, t * 0.68),
+                &paint(s.muted(), t),
             );
         }
         // Subtle hairline divider separating the header from the transcript.
-        if e > 0.85 {
+        if e > motion::CONTENT_START {
             rect(
                 p,
                 b.x + 18.,
                 TOP + 56.,
                 b.w - 36.,
                 1.,
-                &paint(s.ink, t * ALPHA_HAIRLINE * ((e - 0.85) / 0.15).min(1.)),
+                &paint(s.ink, t * ALPHA_HAIRLINE * motion::content_alpha(e)),
             );
         }
     }
-    for (hit, x) in [(Hit::Expand, right - 65.), (Hit::Close, right - 30.)] {
-        let hot = ui.hover == hit;
-        let down = ui.pressed == hit && hot;
-        let v = if down {
-            ALPHA_PRESSED
-        } else if hot {
-            0.11
-        } else {
-            0.
-        };
+    for (hit, x) in [
+        (Hit::Expand, right - EXPAND_RIGHT),
+        (Hit::Close, right - CLOSE_RIGHT),
+    ] {
+        let pointer = Feedback::for_hit(ui, hit);
+        let hot = pointer.hot;
+        let v = pointer.alpha(0., ALPHA_ICON_HOVER, ALPHA_PRESSED);
         if v > 0.
             && let Some(circle) = PathBuilder::from_circle(x, cy, 14.)
         {
@@ -924,19 +1019,15 @@ pub fn header(
 
 pub fn capture_button(p: &mut Pixmap, ui: &Ui, b: Bounds, cy: f32, a: f32) {
     let s = &ui.style;
-    let cx = b.x + 32.;
-    let hot = ui.hover == Hit::Capture;
-    let down = hot && ui.pressed == Hit::Capture;
+    let cx = b.x + CAMERA_LEFT;
+    let pointer = Feedback::for_hit(ui, Hit::Capture);
+    let hot = pointer.hot;
     let active = ui.attachment.visible();
-    let v = if down {
-        ALPHA_PRESSED
-    } else if hot {
-        0.11
-    } else if active {
-        0.09
-    } else {
-        0.
-    };
+    let v = pointer.alpha(
+        if active { 0.09 } else { 0. },
+        ALPHA_ICON_HOVER,
+        ALPHA_PRESSED,
+    );
     if v > 0.
         && let Some(circle) = PathBuilder::from_circle(cx, cy, 14.)
     {
@@ -952,7 +1043,7 @@ pub fn capture_button(p: &mut Pixmap, ui: &Ui, b: Bounds, cy: f32, a: f32) {
         paint(s.ink, a * if hot { 0.95 } else { ALPHA_DIM })
     };
     let body = round(cx - 7.5, cy - 4., 15., 10.5, 2.8);
-    stroke(p, &body, &fg, 1.4);
+    stroke(p, &body, &fg, ICON_FINE);
     line(
         p,
         &[
@@ -961,11 +1052,11 @@ pub fn capture_button(p: &mut Pixmap, ui: &Ui, b: Bounds, cy: f32, a: f32) {
             (cx + 2.4, cy - 6.4),
             (cx + 3.2, cy - 4.),
         ],
-        1.4,
+        ICON_FINE,
         &fg,
     );
     if let Some(lens) = PathBuilder::from_circle(cx, cy + 1.1, 2.5) {
-        stroke(p, &lens, &fg, 1.4);
+        stroke(p, &lens, &fg, ICON_FINE);
     }
 }
 
@@ -974,13 +1065,30 @@ pub(super) fn accent_button(accent: [u8; 3], hot: bool, hover_mix: f32) -> ([u8;
     const LIGHT_FG: [u8; 3] = [255; 3];
     let bright =
         crate::ui::contrast_ratio(accent, DARK_FG) >= crate::ui::contrast_ratio(accent, LIGHT_FG);
-    let fg = if bright { DARK_FG } else { LIGHT_FG };
-    let bg = if hot {
+    let mut bg = if hot {
         mix(accent, if bright { [0; 3] } else { [255; 3] }, hover_mix)
     } else {
         accent
     };
-    (bg, fg)
+    let fg = if bright { DARK_FG } else { LIGHT_FG };
+    // Never let hover washout push the accent button below WCAG AA 4.5:1.
+    if hot && crate::ui::contrast_ratio(bg, fg) < 4.5 {
+        bg = mix(accent, if bright { [255; 3] } else { [0; 3] }, hover_mix);
+    }
+    let final_fg =
+        if crate::ui::contrast_ratio(bg, DARK_FG) >= crate::ui::contrast_ratio(bg, LIGHT_FG) {
+            DARK_FG
+        } else {
+            LIGHT_FG
+        };
+    // A narrow band of mid-tone accents fails against both charcoal and
+    // white. Pure black closes that gap without modifying the chosen color.
+    let ink = if crate::ui::contrast_ratio(bg, final_fg) < 4.5 {
+        [0; 3]
+    } else {
+        final_fg
+    };
+    (bg, ink)
 }
 
 pub(super) fn text_width(f: &mut Font, text: &str, size: f32) -> f32 {
@@ -989,10 +1097,10 @@ pub(super) fn text_width(f: &mut Font, text: &str, size: f32) -> f32 {
 }
 
 pub fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
-    let x = b.x + b.w - 34.;
-    let y = TOP + b.h - 34.;
-    let active = !ui.draft.text.trim().is_empty() || ui.chat.waiting || ui.retry();
-    let hot = ui.hover == Hit::Send;
+    let x = b.x + b.w - SEND_INSET;
+    let y = TOP + b.h - SEND_INSET;
+    let active = ui.send_enabled();
+    let hot = active && ui.hover == Hit::Send;
     let down = hot && ui.pressed == Hit::Send;
     let (shade, fg_rgb) = if active {
         accent_button(ui.style.blue, hot, 0.16)
@@ -1010,25 +1118,22 @@ pub fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
     if ui.chat.waiting {
         fill(p, &round(x - 5., y - 5., 10., 10., 2.3), &ink);
     } else if ui.retry() {
-        let mut arrow = PathBuilder::new();
-        arrow.move_to(x - 5.8, y - 1.5);
-        arrow.cubic_to(x - 4., y - 9., x + 6., y - 7., x + 6., y);
-        arrow.cubic_to(x + 6., y + 7., x - 3., y + 8., x - 5., y + 3.);
-        if let Some(path) = arrow.finish() {
-            stroke(p, &path, &ink, 1.9);
-        }
+        // Restore-to-draft icon (downward arrow into a composer bar) rather than
+        // a circular auto-retry glyph, since Enter restores the draft for review.
+        line(p, &[(x, y - 6.), (x, y + 1.5)], 1.9, &ink);
         line(
             p,
-            &[(x - 6.3, y - 6.), (x - 6., y - 1.), (x - 1.5, y - 2.)],
+            &[(x - 4.2, y - 2.2), (x, y + 2.), (x + 4.2, y - 2.2)],
             1.9,
             &ink,
         );
+        line(p, &[(x - 5.5, y + 5.5), (x + 5.5, y + 5.5)], 1.9, &ink);
     } else {
-        line(p, &[(x, y + 6.), (x, y - 6.)], 2., &ink);
+        line(p, &[(x, y + 6.), (x, y - 6.)], ICON_ACTION, &ink);
         line(
             p,
             &[(x - 5.5, y - 0.5), (x, y - 6.), (x + 5.5, y - 0.5)],
-            2.,
+            ICON_ACTION,
             &ink,
         );
     }
@@ -1061,12 +1166,13 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
         return;
     }
     let chip_x = b.x + 14.;
-    let chip_h = 26.;
+    let chip_h = CHIP_H;
     // Keep a clear 10px gap above the composer input well (and approval bar).
-    let chip_y = TOP + b.h - 12. - b.field_h - b.approval_h - 10. - chip_h;
+    let chip_y = TOP + b.h - PANEL_INSET - b.field_h - b.approval_h - 10. - chip_h;
     if chip_y < TOP + 58. {
         return;
     }
+    const CHIP_TEXT_INSET: f32 = 10.;
     let max_chip_w = (b.w - 28.).clamp(112., 360.);
     let (chip_w, text, meta, show_thumb) = match &ui.attachment {
         Attachment::None => return,
@@ -1078,7 +1184,7 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
                     + 12.
                     + text_width(f, base, FONT_SMALL)
                     + text_width(f, &meta, FONT_META)
-                    + 24.;
+                    + MIN_TARGET;
                 let min_w: f32 = if shot.window_label.is_some() {
                     232.
                 } else {
@@ -1103,8 +1209,17 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
                 )
             }
         }
-        Attachment::SkippedPrivate => (176., "Skipped · private window", None, false),
-        Attachment::Failed => (148., "Capture unavailable", None, false),
+        Attachment::SkippedPrivate | Attachment::Failed => {
+            let text = if matches!(ui.attachment, Attachment::SkippedPrivate) {
+                "Skipped · private window"
+            } else {
+                "Capture unavailable"
+            };
+            // Preserve the explanation and the full dismiss target together.
+            let needed =
+                CHIP_TEXT_INSET + text_width(f, text, FONT_SMALL).ceil() + MIN_TARGET + SPACE_SM;
+            (needed.min(max_chip_w), text, None, false)
+        }
     };
     let pill = round(chip_x, chip_y, chip_w, chip_h, RADIUS_MD);
     let s = &ui.style;
@@ -1126,7 +1241,7 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
         ),
         1.,
     );
-    let mut text_x = chip_x + 10.;
+    let mut text_x = chip_x + CHIP_TEXT_INSET;
     if show_thumb && let Attachment::Ready(shot) = &ui.attachment {
         let tx = (chip_x + 4.).round() as i32;
         let ty = (chip_y + 3.).round() as i32;
@@ -1157,7 +1272,7 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
         }
         text_x = chip_x + THUMB_W as f32 + 12.;
     }
-    let max_text_w = (chip_x + chip_w - 24. - text_x).max(20.);
+    let max_text_w = (chip_x + chip_w - MIN_TARGET - text_x).max(20.);
     if let Some(meta) = meta {
         let meta_w = text_width(f, &meta, FONT_META);
         let base_budget = (max_text_w - meta_w).max(24.);
@@ -1182,7 +1297,7 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
                 meta_x,
                 chip_y + 18.,
                 FONT_META,
-                &paint(s.ink, a * 0.56),
+                &paint(s.muted(), a),
             );
         }
     } else {
@@ -1199,6 +1314,13 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
     }
     let xx = chip_x + chip_w - 13.;
     let xy = chip_y + chip_h / 2.;
+    if Feedback::for_hit(ui, Hit::ClearAttachment).down {
+        fill(
+            p,
+            &round(xx - 9., xy - 9., 18., 18., 9.),
+            &paint(s.ink, a * ALPHA_PRESSED),
+        );
+    }
     let x_ink = paint(
         s.ink,
         a * if ui.hover == Hit::ClearAttachment {
@@ -1211,10 +1333,10 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
         line(
             p,
             &[(xx - 3.2 * sign, xy - 3.2), (xx + 3.2 * sign, xy + 3.2)],
-            1.4,
+            ICON_FINE,
             &x_ink,
         );
     }
     b.chip_rect = Some((chip_x, chip_y, chip_w, chip_h));
-    b.chip_clear_rect = Some((chip_x + chip_w - 24., chip_y, 24., chip_h));
+    b.chip_clear_rect = Some((chip_x + chip_w - MIN_TARGET, chip_y, MIN_TARGET, chip_h));
 }

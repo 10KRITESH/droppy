@@ -465,8 +465,10 @@ pub fn validate_endpoint_url(url: &str) -> Result<String, &'static str> {
         return Err("HTTP endpoints must use localhost, 127.0.0.1, or [::1]; use HTTPS remotely");
     }
     if let Some(p) = path
-        && p.bytes()
+        && (p
+            .bytes()
             .any(|b| !b.is_ascii_alphanumeric() && !b"/-_.~".contains(&b))
+            || p.split('/').any(|seg| seg == ".."))
     {
         return Err("Invalid endpoint path");
     }
@@ -699,11 +701,15 @@ impl Config {
         if !(2..=30).contains(&cfg.permission_timeout_mins) {
             return Err("permission_timeout_mins must be 2..=30; safe mode enabled");
         }
-        if cfg.presets.len() > MAX_PRESETS || cfg.presets.iter().any(|p| !p.valid()) {
+        if cfg.presets.len() > MAX_PRESETS
+            || cfg.presets.iter().any(|p| !p.valid())
+            || has_duplicate_names(cfg.presets.iter().map(|p| p.name.as_str()))
+        {
             return Err("Invalid appearance presets; safe mode enabled");
         }
         if cfg.quick_prompts.len() > MAX_QUICK_PROMPTS
             || cfg.quick_prompts.iter().any(|p| !p.valid())
+            || has_duplicate_names(cfg.quick_prompts.iter().map(|p| p.name.as_str()))
         {
             return Err("Invalid quick prompts; safe mode enabled");
         }
@@ -733,6 +739,18 @@ impl Config {
     pub fn is_ignored_window(&self, class: &str, title: &str) -> bool {
         self.matching_rule(class, title).is_some()
     }
+}
+
+fn has_duplicate_names<'a>(names: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen: Vec<String> = Vec::new();
+    for raw in names {
+        let lower = raw.trim().to_ascii_lowercase();
+        if seen.iter().any(|s| s == &lower) {
+            return true;
+        }
+        seen.push(lower);
+    }
+    false
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
@@ -947,6 +965,7 @@ mod tests {
             "[provider]\nendpoint='https://foo-.com'",
             "[provider]\nendpoint='https://foo..com'",
             "[provider]\nendpoint='https://.example.com'",
+            "[provider]\nendpoint='https://api.openai.com/v1/../admin'",
             "[provider]\nmodel='--dangerously-skip-permissions'",
             "[provider]\nmodel='../secret'",
             "[provider]\nmodel='bad model'",
@@ -1072,5 +1091,13 @@ mod tests {
         // sanitize_label strips all bidi controls (including U+061C/U+200E/U+200F) and controls.
         let label = "win\u{061C}\u{200E}\u{200F}\u{202E}\u{2066}\n!";
         assert_eq!(sanitize_label(label), "win!");
+    }
+
+    #[test]
+    fn rejects_duplicate_preset_and_quick_prompt_names() {
+        let dup_presets = "[[presets]]\nname='Focus'\n[presets.appearance]\nmaterial='clear'\n[[presets]]\nname=' focus '\n[presets.appearance]\nmaterial='smoke'\n";
+        assert!(Config::parse(dup_presets).is_err());
+        let dup_prompts = "[[quick_prompts]]\nname='Review'\nprompt='hi'\n[[quick_prompts]]\nname='review'\nprompt='bye'\n";
+        assert!(Config::parse(dup_prompts).is_err());
     }
 }

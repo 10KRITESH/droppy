@@ -24,8 +24,10 @@ impl Context {
     }
     pub fn complete(&mut self, question: &str, answer: &str) {
         self.pending = None;
-        self.turns += 1;
-        self.bytes += question.len() + answer.len();
+        self.turns = self.turns.saturating_add(1);
+        self.bytes = self
+            .bytes
+            .saturating_add(question.len().saturating_add(answer.len()));
         if self.recent.len() == 3 {
             self.recent.pop_front();
         }

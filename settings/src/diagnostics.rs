@@ -16,8 +16,12 @@ const MAX_USER_LUA_BYTES: usize = 256 * 1024;
 const MAX_LOG_TAIL_BYTES: usize = 4 * 1024;
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(1);
 
-const DEPS: [&str; 10] = [
+const DEPS: [&str; 14] = [
     "agy",
+    "pi",
+    "claude",
+    "codex",
+    "opencode",
     "hyprctl",
     "grim",
     "slurp",
@@ -61,10 +65,7 @@ pub(crate) struct DiagnosticsState {
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    meta.is_file() && (meta.mode() & 0o111 != 0)
+    path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
 pub(crate) fn resolve_executable(name: &str) -> Option<PathBuf> {
@@ -189,11 +190,96 @@ fn display_path(path: Option<PathBuf>, fallback: &str) -> String {
     path.display().to_string()
 }
 
-fn hypr_user_lua_path() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| Path::new(v).is_absolute()) {
+fn hypr_user_lua_path_from(
+    xdg: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg.filter(|v| Path::new(v).is_absolute()) {
         return Some(PathBuf::from(xdg).join("hypr/user.lua"));
     }
-    Some(PathBuf::from(std::env::var_os("HOME")?).join(".config/hypr/user.lua"))
+    let home = home.filter(|v| Path::new(v).is_absolute())?;
+    Some(PathBuf::from(home).join(".config/hypr/user.lua"))
+}
+
+fn hypr_user_lua_path() -> Option<PathBuf> {
+    hypr_user_lua_path_from(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn strip_lua_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            return &raw[..i];
+        }
+        i += 1;
+    }
+    raw
+}
+
+fn lua_has_key_bool(line: &str, key: &str, value: bool) -> bool {
+    let want = if value { "true" } else { "false" };
+    let mut search = line;
+    while let Some(pos) = search.find(key) {
+        let before_ok = pos == 0
+            || !search.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                && search.as_bytes()[pos - 1] != b'_';
+        let after = &search[pos + key.len()..];
+        let trimmed = after.trim_start();
+        if before_ok
+            && let Some(rhs) = trimmed.strip_prefix('=')
+            && let rhs = rhs.trim_start()
+            && let Some(rest) = rhs.strip_prefix(want)
+            && rest
+                .bytes()
+                .next()
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_')
+        {
+            return true;
+        }
+        search = &search[pos + key.len()..];
+    }
+    false
+}
+
+fn matches_droppy_namespace(line: &str) -> bool {
+    let mut search = line;
+    while let Some(pos) = search.find("droppy") {
+        let before_ok = pos == 0
+            || matches!(
+                search.as_bytes()[pos - 1],
+                b' ' | b'\t' | b'"' | b'\'' | b'^' | b',' | b'='
+            );
+        let after = search.as_bytes().get(pos + 6).copied();
+        let after_ok = matches!(
+            after,
+            None | Some(b' ' | b'\t' | b'"' | b'\'' | b'$' | b',' | b'}' | b'-')
+        );
+        // Reject prefixes like "not-droppy".
+        let prev = pos
+            .checked_sub(1)
+            .and_then(|i| search.as_bytes().get(i).copied());
+        if before_ok && prev != Some(b'-') && after_ok {
+            return true;
+        }
+        search = &search[pos + 6..];
+    }
+    false
 }
 
 fn detect_hypr_blur(content: &str) -> bool {
@@ -202,21 +288,17 @@ fn detect_hypr_blur(content: &str) -> bool {
     let mut rule_matches_droppy = false;
     let mut rule_enables_blur = false;
     for raw in content.lines() {
-        let line = raw
-            .split("--")
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
+        let line = strip_lua_comment(raw).trim().to_ascii_lowercase();
         if line.is_empty() {
             continue;
         }
-        // Classic Hyprland syntax: `layerrule = blur, droppy` (must not be `blur = false`).
+        // Classic Hyprland syntax: `layerrule = blur, droppy` (must not be `blur = false` or `no_blur = true`).
         if line.starts_with("layerrule") && line.contains('=') {
             let rhs = line.split_once('=').map_or("", |(_, r)| r);
-            if rhs.contains("droppy")
-                && (rhs.split(',').any(|p| p.trim() == "blur") || rhs.contains("blur = true"))
-                && !rhs.contains("blur = false")
+            if matches_droppy_namespace(rhs)
+                && (rhs.split(',').any(|p| p.trim() == "blur")
+                    || lua_has_key_bool(rhs, "blur", true))
+                && !lua_has_key_bool(rhs, "blur", false)
                 && !rhs.contains("no_blur")
             {
                 return true;
@@ -231,13 +313,13 @@ fn detect_hypr_blur(content: &str) -> bool {
             rule_enables_blur = false;
         }
         if in_rule {
-            if line.contains("droppy") {
+            if matches_droppy_namespace(&line) {
                 rule_matches_droppy = true;
             }
-            if line.contains("blur=true") || line.contains("blur = true") {
-                rule_enables_blur = true;
-            } else if line.contains("blur=false") || line.contains("blur = false") {
+            if lua_has_key_bool(&line, "no_blur", true) || lua_has_key_bool(&line, "blur", false) {
                 rule_enables_blur = false;
+            } else if lua_has_key_bool(&line, "blur", true) {
+                rule_enables_blur = true;
             }
             for ch in line.chars() {
                 if ch == '{' {
@@ -422,10 +504,7 @@ impl Settings {
         self.diag.refresh_pending = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let state = cx
-                .background_executor()
-                .spawn(async move { probe_diagnostics() })
-                .await;
+            let state = crate::subproc::spawn_blocking(probe_diagnostics).await;
             let _ = this.update(cx, |s, cx| {
                 let pending = s.diag.refresh_pending;
                 s.diag = state;
@@ -444,7 +523,7 @@ impl Settings {
         F: FnOnce() -> Result<String> + Send + 'static,
     {
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { work() }).await;
+            let result = crate::subproc::spawn_blocking(work).await;
             let _ = this.update(cx, |s, cx| {
                 match result {
                     Ok(msg) => s.message = msg,
@@ -561,12 +640,7 @@ impl Settings {
 
         let blur_group = SurfaceGroup::new()
             .child(
-                h_flex()
-                    .justify_between()
-                    .min_h_12()
-                    .px_4()
-                    .py_2p5()
-                    .gap_4()
+                form_row()
                     .child(
                         v_flex()
                             .gap_0p5()
@@ -905,5 +979,24 @@ mod tests {
         assert!(detect_hypr_blur(
             "hl.layer_rule({\n  match = { namespace = '^droppy$' },\n  blur = true,\n})"
         ));
+        // DRP-077: no_blur = true, '--' inside quoted strings, unrelated names, relative HOME.
+        assert!(!detect_hypr_blur(
+            "hl.layer_rule({ name = 'droppy-blur', match = { namespace = '^droppy$' }, no_blur = true })"
+        ));
+        assert!(!detect_hypr_blur("layerrule = no_blur = true, droppy"));
+        assert!(detect_hypr_blur(
+            r#"hl.layer_rule({ name = "droppy--test", match = { namespace = "^droppy$" }, blur = true })"#
+        ));
+        assert!(!detect_hypr_blur(
+            r#"hl.layer_rule({ name = "not-droppy", match = { namespace = "not-droppy" }, blur = true })"#
+        ));
+        assert!(
+            super::hypr_user_lua_path_from(None, Some(std::ffi::OsStr::new("relative/home")))
+                .is_none()
+        );
+        assert!(
+            super::hypr_user_lua_path_from(None, Some(std::ffi::OsStr::new("/home/test")))
+                .is_some()
+        );
     }
 }

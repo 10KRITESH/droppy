@@ -1,16 +1,18 @@
-use super::{accent_button, text_width};
+use super::{Feedback, accent_button, text_width};
 use crate::{
     font::Font,
     render::{
-        fill, fitted, label, mix, paint, round, stroke,
+        Clip, fill, fitted, label, label_kind_clipped, mix, paint, round, stroke,
         tokens::{
-            ALPHA_HOVER, ALPHA_PRESSED, APPROVAL_BAR_MIN_W_ALWAYS, APPROVAL_ROW_H, FONT_BADGE,
-            FONT_SMALL, RADIUS_BAR, RADIUS_LG, RADIUS_MD,
+            ALPHA_HOVER, ALPHA_PRESSED, APPROVAL_BAR_MIN_W_ALWAYS, APPROVAL_ROW_H, FOCUS_STROKE,
+            FONT_BADGE, FONT_SMALL, MIN_TARGET, PANEL_INSET, RADIUS_BAR, RADIUS_LG, RADIUS_MD,
+            RULE, SPACE_LG, SPACE_MD,
         },
     },
-    ui::{Approval, Bounds, Hit, Style, TOP, Ui},
+    ui::{Approval, Bounds, Hit, TOP, Ui},
 };
 use tiny_skia::Pixmap;
+use unicode_segmentation::UnicodeSegmentation;
 
 const APPROVAL_ALLOW_W: f32 = 58.;
 const APPROVAL_ALWAYS_W: f32 = 96.;
@@ -20,23 +22,38 @@ pub(super) const COMPACT_APPROVAL_LINES: usize = 2;
 // Leave the sixth row for page position and any upstream truncation warning.
 pub(super) const EXPANDED_APPROVAL_LINES: usize = 5;
 
-pub(super) fn approval_text_limit(bar_w: f32) -> f32 {
-    let w = bar_w - 24.;
-    let show_always = w >= APPROVAL_BAR_MIN_W_ALWAYS;
-    let allow_x = w - 8. - APPROVAL_ALLOW_W;
-    let always_x = allow_x - 6. - APPROVAL_ALWAYS_W;
-    let deny_x = if show_always {
-        always_x - 6. - APPROVAL_DENY_W
-    } else {
-        allow_x - 6. - APPROVAL_DENY_W
-    };
-    (deny_x - 10. - 12.).max(40.)
+/// Relative to the inner bar. Recompute at the live width for hit testing and
+/// clipping, while review lines stay wrapped at the settled width.
+struct Actions {
+    allow: f32,
+    always: Option<f32>,
+    deny: f32,
+    text_limit: f32,
+}
+impl Actions {
+    fn new(panel_w: f32) -> Self {
+        let w = panel_w - 2. * PANEL_INSET;
+        let allow = w - SPACE_MD - APPROVAL_ALLOW_W;
+        let always = (w >= APPROVAL_BAR_MIN_W_ALWAYS).then_some(allow - 6. - APPROVAL_ALWAYS_W);
+        let deny = always.unwrap_or(allow) - 6. - APPROVAL_DENY_W;
+        Self {
+            allow,
+            always,
+            deny,
+            text_limit: (deny - 10. - SPACE_LG).max(40.),
+        }
+    }
 }
 
-fn truncation_marker(truncated_chars: Option<usize>) -> String {
-    match truncated_chars {
-        Some(n) => format!("… [truncated {n} chars]"),
-        None => "… [truncated]".to_string(),
+pub(super) fn approval_text_limit(panel_w: f32) -> f32 {
+    Actions::new(panel_w).text_limit
+}
+
+fn compact_truncation_marker(overflowed: bool, truncated_chars: Option<usize>) -> String {
+    match (overflowed, truncated_chars) {
+        (_, Some(n)) => format!("… [truncated {n} chars]"),
+        (true, None) => "… [more]".to_string(),
+        (false, None) => String::new(),
     }
 }
 
@@ -55,12 +72,12 @@ fn fit_with_suffix(f: &mut Font, text: &str, size: f32, limit: f32, suffix: &str
     let prefix_limit = (limit - suffix_w - sep_w).max(0.);
     let mut prefix = String::new();
     let mut used = 0.;
-    for c in text.chars() {
-        let w = f.advance(c) * scale;
+    for g in text.graphemes(true) {
+        let w: f32 = g.chars().map(|c| f.advance(c) * scale).sum();
         if used + w > prefix_limit {
             break;
         }
-        prefix.push(c);
+        prefix.push_str(g);
         used += w;
     }
     let trimmed = prefix.trim_end();
@@ -76,14 +93,14 @@ fn take_line<'a>(f: &mut Font, text: &'a str, size: f32, limit: f32) -> (&'a str
     let mut used = 0.;
     let mut fit_end = 0;
     let mut last_space = None;
-    for (i, c) in text.char_indices() {
-        let w = f.advance(c) * scale;
+    for (i, g) in text.grapheme_indices(true) {
+        let w: f32 = g.chars().map(|c| f.advance(c) * scale).sum();
         if used + w > limit && i > 0 {
             break;
         }
         used += w;
-        fit_end = i + c.len_utf8();
-        if c == ' ' {
+        fit_end = i + g.len();
+        if g == " " {
             last_space = Some(i);
         }
     }
@@ -108,11 +125,12 @@ pub fn layout_approval_text(
     max_lines: usize,
 ) -> ApprovalLines {
     let max_lines = max_lines.max(1);
-    let full = if req.detail.is_empty() {
+    let raw_full = if req.detail.is_empty() {
         req.title.clone()
     } else {
         format!("{} · {}", req.title, req.detail)
     };
+    let full = raw_full.replace('\n', " ↵ ");
     let mut lines = Vec::new();
     let mut rest = full.as_str();
     let mut overflowed = false;
@@ -134,11 +152,13 @@ pub fn layout_approval_text(
             marker: None,
         };
     }
-    let raw_marker = truncation_marker(req.truncated_chars);
+    let raw_marker = compact_truncation_marker(overflowed, req.truncated_chars);
     let marker = if text_width(f, &raw_marker, FONT_SMALL) <= limit * 0.65 {
         raw_marker
+    } else if let Some(n) = req.truncated_chars {
+        format!("… [+{n}]")
     } else {
-        "… [truncated]".to_string()
+        "… [more]".to_string()
     };
     if !overflowed {
         let last = lines.last().map(String::as_str).unwrap_or("");
@@ -171,6 +191,9 @@ pub struct ApprovalLayout {
     id: u64,
     width: f32,
     compact: ApprovalLines,
+    #[cfg(test)]
+    pub(super) review: Vec<String>,
+    #[cfg(not(test))]
     review: Vec<String>,
 }
 
@@ -183,17 +206,25 @@ impl ApprovalLayout {
         let limit = approval_text_limit(width);
         let compact = layout_approval_text(f, req, limit, COMPACT_APPROVAL_LINES);
         let mut review = Vec::new();
-        if compact.marker.is_some() {
+        if compact.marker.is_some() || req.detail.contains('\n') {
             let full = if req.detail.is_empty() {
                 req.title.clone()
             } else {
                 format!("{} · {}", req.title, req.detail)
             };
-            let mut rest = full.as_str();
-            while !rest.is_empty() {
-                let (line, next) = take_line(f, rest, FONT_SMALL, limit);
-                review.push(line.trim_end().to_owned());
-                rest = next.trim_start();
+            // Preserve explicit command line boundaries in expanded review.
+            for raw_line in full.split('\n') {
+                let trimmed = raw_line.trim();
+                if trimmed.is_empty() {
+                    review.push(String::new());
+                    continue;
+                }
+                let mut rest = trimmed;
+                while !rest.is_empty() {
+                    let (line, next) = take_line(f, rest, FONT_SMALL, limit);
+                    review.push(line.trim_end().to_owned());
+                    rest = next.trim_start();
+                }
             }
         }
         Self {
@@ -218,46 +249,6 @@ impl ApprovalLayout {
     }
 }
 
-fn draw_approval_line(
-    p: &mut Pixmap,
-    f: &mut Font,
-    text: &str,
-    marker: Option<&str>,
-    pos: (f32, f32),
-    a: f32,
-    style: &Style,
-) {
-    let (x, y) = pos;
-    let ink_rgb = style.ink;
-    if let Some(m) = marker {
-        if let Some(prefix) = text.strip_suffix(m) {
-            label(p, f, prefix, x, y, FONT_SMALL, &paint(ink_rgb, a * 0.9));
-            let px = x + text_width(f, prefix, FONT_SMALL);
-            label(
-                p,
-                f,
-                m,
-                px,
-                y,
-                FONT_SMALL,
-                &paint(style.warning(), a * 0.95),
-            );
-        } else {
-            label(
-                p,
-                f,
-                text,
-                x,
-                y,
-                FONT_SMALL,
-                &paint(style.warning(), a * 0.95),
-            );
-        }
-    } else {
-        label(p, f, text, x, y, FONT_SMALL, &paint(ink_rgb, a * 0.9));
-    }
-}
-
 pub fn approval(
     p: &mut Pixmap,
     f: &mut Font,
@@ -277,22 +268,22 @@ pub fn approval(
         return;
     }
     let s = &ui.style;
-    let field_top = TOP + b.h - 12. - b.field_h;
-    let bar_h = (b.approval_h - 8.).max(34.);
-    let bar_y = field_top - 8. - bar_h;
-    let x = b.x + 12.;
-    let w = b.w - 24.;
+    let field_top = TOP + b.h - PANEL_INSET - b.field_h;
+    let bar_h = (b.approval_h - SPACE_MD).max(34.);
+    let bar_y = field_top - SPACE_MD - bar_h;
+    let x = b.x + PANEL_INSET;
+    let w = b.w - 2. * PANEL_INSET;
     if w < 200. || bar_y < TOP + 58. {
         return;
     }
     let pill = round(x, bar_y, w, bar_h, RADIUS_BAR);
     // Keep windows behind the overlay from showing through the decision itself.
     fill(p, &pill, &paint(mix(s.surface, s.ink, 0.085), a));
-    stroke(p, &pill, &paint(s.warning(), a * 0.30), 1.);
+    stroke(p, &pill, &paint(s.warning(), a * 0.30), RULE);
     let allow_w = APPROVAL_ALLOW_W;
     let always_w = APPROVAL_ALWAYS_W;
     let deny_w = APPROVAL_DENY_W;
-    let btn_h = 24.;
+    let btn_h = MIN_TARGET;
     b.approval_id = Some(req.id);
     b.approval_focus = ui.approval_focus;
     b.approval_pages = layout.review.len().div_ceil(EXPANDED_APPROVAL_LINES);
@@ -303,16 +294,11 @@ pub fn approval(
         bar_h
     };
     let btn_y = bar_y + (content_h - btn_h) / 2.;
-    let show_always = w >= APPROVAL_BAR_MIN_W_ALWAYS;
-    let allow_x = x + w - 8. - allow_w;
-    let always_x = allow_x - 6. - always_w;
-    let deny_x = if show_always {
-        always_x - 6. - deny_w
-    } else {
-        allow_x - 6. - deny_w
-    };
-    let text_x = x + 12.;
-    let limit = (deny_x - 10. - text_x).max(40.);
+    let actions = Actions::new(b.w);
+    let allow_x = x + actions.allow;
+    let deny_x = x + actions.deny;
+    let text_x = x + SPACE_LG;
+    let limit = actions.text_limit;
     let (lines, marker) = if reviewing {
         let page = ui.approval_page.min(b.approval_pages - 1);
         let start = page * EXPANDED_APPROVAL_LINES;
@@ -342,16 +328,53 @@ pub fn approval(
             layout.compact.marker.as_deref(),
         )
     };
+    // Reuse the glyph clip from the composer. No full-canvas mask or
+    // temporary RGBA layer is needed for a single rectangular text lane.
+    let clip = Clip::from_f32(text_x - 2., bar_y, limit + 4., bar_h);
     for (i, text) in lines.iter().enumerate() {
-        let line_marker = (i + 1 == lines.len()).then_some(marker).flatten();
-        let baseline = if bar_h < 46. {
-            21.
-        } else {
-            APPROVAL_ROW_H + i as f32 * APPROVAL_ROW_H
+        let y = bar_y
+            + if bar_h < 46. {
+                21.
+            } else {
+                (i + 1) as f32 * APPROVAL_ROW_H
+            };
+        let mut draw = |x, text: &str, color, alpha| {
+            label_kind_clipped(
+                p,
+                f,
+                text,
+                (x, y),
+                FONT_SMALL,
+                crate::font::FaceKind::Regular,
+                &paint(color, alpha),
+                clip,
+            );
         };
-        draw_approval_line(p, f, text, line_marker, (text_x, bar_y + baseline), a, s);
+        if i + 1 == lines.len()
+            && let Some(m) = marker
+        {
+            if let Some(prefix) = text.strip_suffix(m) {
+                draw(text_x, prefix, s.ink, a * 0.9);
+                let suffix_x = text_x + text_width(f, prefix, FONT_SMALL);
+                label_kind_clipped(
+                    p,
+                    f,
+                    m,
+                    (suffix_x, y),
+                    FONT_SMALL,
+                    crate::font::FaceKind::Regular,
+                    &paint(s.warning(), a),
+                    clip,
+                );
+            } else {
+                draw(text_x, text, s.warning(), a);
+            }
+        } else {
+            draw(text_x, text, s.ink, a * 0.9);
+        }
     }
-    b.approval_text_rect = Some((text_x - 4., bar_y + 2., limit + 8., bar_h - 4.));
+    b.approval_text_rect =
+        (b.approval_pages > 0).then_some((text_x - 4., bar_y + 2., limit + 8., bar_h - 4.));
     if b.approval_pages > 0 && ui.hover == Hit::ApprovalDetail {
         fill(
             p,
@@ -365,13 +388,7 @@ pub fn approval(
         &deny_path,
         &paint(
             s.ink,
-            a * if ui.pressed == Hit::Deny {
-                0.20
-            } else if ui.hover == Hit::Deny {
-                0.14
-            } else {
-                ALPHA_HOVER
-            },
+            a * Feedback::for_hit(ui, Hit::Deny).alpha(ALPHA_HOVER, 0.14, 0.20),
         ),
     );
     let (deny_label, deny_w_text) = fitted(f, "Deny", FONT_SMALL, deny_w - 10.);
@@ -384,10 +401,11 @@ pub fn approval(
         FONT_SMALL,
         &paint(s.ink, a * 0.86),
     );
-    if show_always {
+    if let Some(always) = actions.always {
+        let always_x = x + always;
         let always_path = round(always_x, btn_y, always_w, btn_h, RADIUS_MD);
         let pill_bg = mix(s.surface, s.ink, 0.085);
-        let (always_bg, always_tint) = if ui.pressed == Hit::ApproveAlways {
+        let (always_bg, always_tint) = if Feedback::for_hit(ui, Hit::ApproveAlways).down {
             (mix(pill_bg, s.blue, 0.28), paint(s.blue, a * 0.28))
         } else if ui.hover == Hit::ApproveAlways {
             (
@@ -410,11 +428,16 @@ pub fn approval(
             always_x + (always_w - always_w_text) / 2.,
             btn_y + 16.5,
             FONT_SMALL,
-            &paint(always_fg, a * 0.95),
+            &paint(always_fg, a),
         );
         b.approve_always_rect = Some((always_x, btn_y, always_w, btn_h));
     }
-    let (allow_bg, allow_fg) = accent_button(s.blue, ui.hover == Hit::Approve, 0.14);
+    let Feedback {
+        hot: allow_hot,
+        down: allow_pressed,
+    } = Feedback::for_hit(ui, Hit::Approve);
+    let (allow_bg, allow_fg) =
+        accent_button(s.blue, allow_hot, if allow_pressed { 0.24 } else { 0.14 });
     let allow_path = round(allow_x, btn_y, allow_w, btn_h, RADIUS_MD);
     fill(p, &allow_path, &paint(allow_bg, a));
     let (allow_label, allow_w_text) = fitted(f, "Allow", FONT_SMALL, allow_w - 10.);
@@ -441,7 +464,7 @@ pub fn approval(
             p,
             &round(x - 2., y - 2., w + 4., h + 4., RADIUS_LG),
             &paint(s.ink, a),
-            1.5,
+            FOCUS_STROKE,
         );
     }
 }

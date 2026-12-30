@@ -7,7 +7,18 @@ arch=('x86_64')
 url='https://github.com/10KRITESH/dropy'
 # Update once a LICENSE file is added to the repository.
 license=('custom:UNLICENSED')
-depends=('wayland' 'libxkbcommon' 'curl' 'wl-clipboard')
+depends=(
+  'wayland'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'libxcb'
+  'fontconfig'
+  'freetype2'
+  'vulkan-icd-loader'
+  'openssl'
+  'curl'
+  'wl-clipboard'
+)
 optdepends=(
   'grim: fallback screenshot capture'
   'slurp: region selection capture'
@@ -16,7 +27,10 @@ optdepends=(
   'xdg-utils: open links and config folder'
   'hyprland: focus-grab click-outside dismissal and private window checks'
 )
-makedepends=('cargo')
+makedepends=('cargo' 'pkgconf' 'vulkan-headers')
+# For clean-chroot / AUR builds from a tagged release, replace with:
+# source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# sha256sums=('SKIP')
 source=()
 
 build() {

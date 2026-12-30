@@ -1,3 +1,4 @@
+use super::blocks::metrics::{BLOCK_GAP, TURN_GAP};
 use super::*;
 
 fn append_reply_footer(
@@ -16,7 +17,7 @@ fn append_reply_footer(
         } else {
             "Stopped locally. The next message starts a new session."
         };
-        *total += 10.;
+        *total += BLOCK_GAP;
         let status = build_plain_block_with_width(f, Kind::Details, message, *total, prose_w);
         *total += status.height();
         blocks.push(status);
@@ -27,7 +28,7 @@ impl Layout {
     pub fn stream_deadline(&self, ui: &Ui) -> Option<Instant> {
         if !ui.chat.waiting
             || ui.chat.answer.len() <= 2048
-            || self.measured_panel_width != ui.style.panel_width.clamp(420., 580.).round() as u16
+            || self.measured_panel_width != tokens::panel_width(ui.style.panel_width) as u16
             || self.history_revision != Some(ui.turn)
         {
             return None;
@@ -37,7 +38,7 @@ impl Layout {
     }
 
     pub(super) fn measure(&mut self, f: &mut Font, ui: &Ui, now: Instant) {
-        let panel_w = ui.style.panel_width.clamp(420., 580.).round();
+        let panel_w = tokens::panel_width(ui.style.panel_width);
         let panel_w_key = panel_w as u16;
         if self.revision == ui.revision && self.measured_panel_width == panel_w_key {
             return;
@@ -94,7 +95,7 @@ impl Layout {
                 } else {
                     let mut group = Vec::new();
                     if !new_groups.is_empty() {
-                        total += 14.;
+                        total += TURN_GAP;
                     }
                     let q = build_plain_block_with_width(
                         f,
@@ -105,7 +106,7 @@ impl Layout {
                     );
                     total += q.height();
                     group.push(q);
-                    total += 14.;
+                    total += TURN_GAP;
                     let (ans_blocks, next_top) =
                         build_doc_blocks_with_width(f, &past.answer, total, prose_w, code_w);
                     total = next_top;
@@ -143,7 +144,7 @@ impl Layout {
             self.latest = if self.history_blocks.is_empty() {
                 0.
             } else {
-                total + 14.
+                total + TURN_GAP
             };
             if !c.question.is_empty() {
                 self.blocks.push(build_plain_block_with_width(
@@ -170,7 +171,7 @@ impl Layout {
             return;
         }
         if !self.blocks.is_empty() {
-            self.total += 14.;
+            self.total += TURN_GAP;
         }
         if c.waiting && c.answer.is_empty() {
             let blk = build_plain_block_with_width(
@@ -194,7 +195,7 @@ impl Layout {
             self.total += err_blk.height();
             self.blocks.push(err_blk);
             if ui.details {
-                self.total += 14.;
+                self.total += TURN_GAP;
                 let det =
                     build_plain_block_with_width(f, Kind::Details, &c.answer, self.total, prose_w);
                 self.total += det.height();

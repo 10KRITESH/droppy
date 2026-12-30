@@ -16,7 +16,7 @@ All notable changes to Droppy are documented in this file.
 - Fixed `ignore_windows` 64-entry validation to strip built-in protected rules first.
 
 ### Performance & Reliability
-- Reduced `droppy-settings` release binary from **66.9 MB** → **31.3 MiB (−50.8%)** via `opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` (app crate at `opt-level = 3`).
+- Reduced `droppy-settings` release binary from **63.8 MiB** → **31.4 MiB** via `opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, `strip = true` (app crate at `opt-level = 3`).
 - Improved overlay frame times with deadline-driven streaming throttling, partial buffer damage, composer caching, and independent caret/waiting layers.
 - Added bounded subprocess I/O and PNG dimension/memory limits in `droppy-settings`.
 - Fixed `refresh_diagnostics` and `check_key_status` dropped re-checks, empty quick-picker scroll trap, `read_log_tail` mid-UTF-8 seek, `detect_hypr_blur` false positives (with brace tracking), and duplicate Markdown truncation notices.
@@ -27,7 +27,7 @@ All notable changes to Droppy are documented in this file.
 - Raised reply/error copy targets to `24×24` with a 9px gap before `Details` and code `Copy` height to `24px`.
 - Added WCAG 2.1 `relative_luminance` / `contrast_ratio` / `ensure_contrast` helpers and raised muted placeholder/footer/elapsed alphas.
 - Added `ApprovalDetail` to the `Tab` focus cycle, hid inert `PgUp/PgDn` on single-page approvals, guarded `ctrl` shortcuts with `!alt && !logo`, and respected reduced motion for caret blinking.
-- Added `droppy-settings` preset/quick-prompt edit & reorder (`↑`/`↓`/`Edit`), `Redo` (`Ctrl+Shift+Z`/`Ctrl+Y`), `Enter` submit, wallpaper selector (`Dusk`/`Ocean`/`Warm`), `Fix in Providers` footer link, active profile card highlight, two-step confirmations (`Clear logs`/`Clear model`/`Clear key`), `config.toml.bak` backup, XDG-aware diagnostic paths, disambiguating accessible labels, and footer truncation.
+- Added `droppy-settings` preset/quick-prompt edit & reorder (`↑`/`↓`/`Edit`), `Redo` (`Ctrl+Shift+Z`/`Ctrl+Y`), `Enter` submit, wallpaper selector (`Silk`/`Sunrise`/`Graphite`), `Fix in Providers` footer link, active profile card highlight, two-step confirmations (`Clear logs`/`Clear model`/`Clear key`), `config.toml.bak` backup, XDG-aware diagnostic paths, disambiguating accessible labels, and footer truncation.
 
 ### Build, Testing & Packaging
 - Declared MSRVs (`1.91` root / `1.95` settings), added `rust-toolchain.toml`, `deny.toml`, CI `security` + offscreen `--preview` jobs, tag-triggered `release.yml`, `packaging/PKGBUILD`, validated `.desktop` entries, and `scripts/{install,uninstall}.sh`.

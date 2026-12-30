@@ -19,7 +19,7 @@ mod log {
     }
 }
 
-use components::{SectionHeader, SurfaceGroup};
+use components::{SectionHeader, SurfaceGroup, choice, focus_ring, form_row};
 use config::{
     Anchor, Appearance, AppearancePreset, CameraMode, Config, EscapeMode, Material, PromptAttach,
     QuickPrompt, ScreenMode,
@@ -27,7 +27,7 @@ use config::{
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme, Disableable, Icon, Sizable, WindowExt,
+        ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
         alert::Alert,
         button::*,
         input::{Input, InputEvent, InputState},
@@ -531,7 +531,7 @@ impl Settings {
         }
     }
 
-    fn start_background_work(&mut self, cx: &mut Context<Self>) {
+    fn refresh_cards(&mut self, cx: &mut Context<Self>) {
         let wallpaper = self.preview.wallpaper;
         cx.spawn(async move |this, cx| {
             let cards = cx
@@ -542,11 +542,19 @@ impl Settings {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
+                // Discard stale card batches if the user changed wallpaper again.
+                if s.preview.wallpaper != wallpaper {
+                    return;
+                }
                 s.preview.cards = cards.into();
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn start_background_work(&mut self, cx: &mut Context<Self>) {
+        self.refresh_cards(cx);
         self.refresh(cx);
         self.check_overlay(cx);
     }
@@ -559,6 +567,13 @@ impl Settings {
         self.draft
             .appearance
             .get_or_insert_with(Appearance::default)
+    }
+
+    pub(crate) fn clear_history(&mut self) {
+        self.history.clear();
+        self.redo_history.clear();
+        self.last_slider_undo = None;
+        self.providers.last_field_undo = None;
     }
 
     pub(crate) fn push_undo(&mut self) {
@@ -733,23 +748,17 @@ impl Settings {
                 s.message = match result {
                     Ok((next, Ok(IpcOutcome::Applied))) => {
                         s.saved = next;
-                        s.history.clear();
-                        s.last_slider_undo = None;
-                        s.providers.last_field_undo = None;
+                        s.clear_history();
                         "Saved and applied".into()
                     }
                     Ok((next, Ok(IpcOutcome::NotRunning))) => {
                         s.saved = next;
-                        s.history.clear();
-                        s.last_slider_undo = None;
-                        s.providers.last_field_undo = None;
+                        s.clear_history();
                         "Saved (overlay not running)".into()
                     }
                     Ok((next, Err(e))) => {
                         s.saved = next;
-                        s.history.clear();
-                        s.last_slider_undo = None;
-                        s.providers.last_field_undo = None;
+                        s.clear_history();
                         format!("Saved — restart droppy to apply ({e})")
                     }
                     Err(e) => format!("Couldn’t save · {e}"),
@@ -783,7 +792,12 @@ impl Settings {
         false
     }
 
-    fn select_page(&mut self, page: Page, _window: &mut Window, cx: &mut Context<Self>) {
+    fn select_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Providers && page != Page::Providers {
+            self.providers
+                .api_key
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
         self.page = page;
         self.reset_confirm = false;
         self.clear_logs_confirm = false;
@@ -833,7 +847,13 @@ impl Settings {
                 continue;
             }
             if !first_section {
-                nav = nav.child(div().mx_2().my_2().h(px(1.)).bg(theme.sidebar_border));
+                nav = nav.child(
+                    div()
+                        .mx_2()
+                        .my_2()
+                        .h(px(theme::HAIRLINE_PX))
+                        .bg(theme.sidebar_border),
+                );
             }
             first_section = false;
             any = true;
@@ -849,6 +869,7 @@ impl Settings {
                     .tab_index(0)
                     .role(Role::Button)
                     .aria_label(name)
+                    .aria_selected(active)
                     .gap_2p5()
                     .h_8()
                     .px_2p5()
@@ -865,7 +886,8 @@ impl Settings {
                         d.text_color(theme.sidebar_foreground)
                             .hover(|d| d.bg(theme.muted).text_color(theme.foreground))
                     })
-                    .focus_visible(move |s| s.border_color(ring))
+                    .active(|s| s.bg(theme.secondary_active))
+                    .focus_visible(move |s| focus_ring(s, ring))
                     .child(Icon::new(icon).small())
                     .child(div().flex_1().child(name))
                     .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
@@ -938,7 +960,7 @@ impl Settings {
         };
 
         v_flex()
-            .w(rems(13.5))
+            .w(rems(theme::SIDEBAR_REM))
             .flex_none()
             .h_full()
             .bg(theme.sidebar)
@@ -1073,7 +1095,11 @@ impl Render for Settings {
             self.message.clone()
         };
 
-        let mut body = v_flex().w_full().max_w(rems(45.)).mx_auto().gap_5();
+        let mut body = v_flex()
+            .w_full()
+            .max_w(rems(theme::CONTENT_REM))
+            .mx_auto()
+            .gap_5();
         if let Some(err) = self.load_error {
             body = body.child(
                 Alert::error("config-load-error", err)
@@ -1089,7 +1115,7 @@ impl Render for Settings {
         }
 
         let header = h_flex()
-            .h(rems(3.25))
+            .h(rems(theme::CHROME_REM))
             .flex_none()
             .px_6()
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
@@ -1118,7 +1144,7 @@ impl Render for Settings {
         let show_footer = dirty || self.saving || can_undo || can_redo || !status.is_empty();
         let footer = h_flex()
             .flex_none()
-            .h(rems(3.25))
+            .h(rems(theme::CHROME_REM))
             .gap_2()
             .px_6()
             .border_t_1()
@@ -1136,7 +1162,6 @@ impl Render for Settings {
                     } else {
                         theme.muted_foreground
                     })
-                    .truncate()
                     .child(status),
             )
             .when(
@@ -1285,10 +1310,12 @@ fn main() {
                 KeyBinding::new("ctrl-y", RedoChange, Some("DroppySettings")),
                 KeyBinding::new("escape", ClearSearch, Some("DroppySettings")),
             ]);
-            let bounds = Bounds::centered(None, size(px(1000.), px(660.)), cx);
+            let (width, height) = theme::DEFAULT_WINDOW;
+            let (min_width, min_height) = theme::MIN_WINDOW;
+            let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(760.), px(540.))),
+                window_min_size: Some(size(px(min_width), px(min_height))),
                 app_id: Some("droppy-settings".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("droppy settings".into()),
@@ -1439,6 +1466,14 @@ mod ui_tests {
                 s.push_undo();
                 s.draft.prewarm_session = false;
                 assert!(s.redo_history.is_empty());
+                // DRP-072: clear_history drops both undo and redo stacks plus coalescing state.
+                s.undo(window, cx);
+                assert!(!s.redo_history.is_empty());
+                s.last_slider_undo = Some(super::SliderId::Opacity);
+                s.clear_history();
+                assert!(s.history.is_empty());
+                assert!(s.redo_history.is_empty());
+                assert!(s.last_slider_undo.is_none());
             });
         })
         .unwrap();

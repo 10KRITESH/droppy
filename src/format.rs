@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub enum SpanStyle {
     Normal,
     Bold,
+    Italic,
     Code,
     Link,
 }
@@ -24,6 +25,10 @@ pub enum DocBlock {
     CodeBlock {
         code: Arc<str>,
         lang: Option<Arc<str>>,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
     },
 }
 
@@ -108,15 +113,17 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
     let mut spans: Vec<StyledSpan> = Vec::new();
     let mut list: Vec<Option<u64>> = Vec::new();
     let mut strong_depth = 0usize;
-    // Track emphasis separately from strong; both currently render as Bold because
-    // the renderer's exhaustive SpanStyle match has no Italic face yet.
     let mut emphasis_depth = 0usize;
     let mut heading_depth = 0usize;
     let mut active_link: Option<Arc<str>> = None;
     let mut code_block: Option<String> = None;
     let mut code_lang: Option<Arc<str>> = None;
-
-    let mut cell = 0;
+    let mut table_headers: Option<Vec<String>> = None;
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut table_row: Option<Vec<String>> = None;
+    let mut in_table_head = false;
+    let mut in_table = false;
+    let mut cell_buf = String::new();
     for event in Parser::new_ext(text, pulldown_cmark::Options::ENABLE_TABLES) {
         if let Some(ref mut code) = code_block {
             match event {
@@ -131,6 +138,54 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                         });
                     }
                     code_block = None;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if in_table {
+            match event {
+                Event::Start(Tag::TableHead) => {
+                    in_table_head = true;
+                    table_row = Some(Vec::new());
+                }
+                Event::End(TagEnd::TableHead) => {
+                    if let Some(r) = table_row.take() {
+                        table_headers = Some(r);
+                    }
+                    in_table_head = false;
+                }
+                Event::Start(Tag::TableRow) => {
+                    table_row = Some(Vec::new());
+                }
+                Event::End(TagEnd::TableRow) => {
+                    if let Some(r) = table_row.take() {
+                        if in_table_head && table_headers.is_none() {
+                            table_headers = Some(r);
+                        } else {
+                            table_rows.push(r);
+                        }
+                    }
+                }
+                Event::Start(Tag::TableCell) => {
+                    cell_buf.clear();
+                }
+                Event::End(TagEnd::TableCell) => {
+                    if let Some(ref mut r) = table_row {
+                        r.push(cell_buf.trim().to_owned());
+                    }
+                    cell_buf.clear();
+                }
+                Event::Text(s) | Event::Code(s) => cell_buf.push_str(&s),
+                Event::SoftBreak | Event::HardBreak => cell_buf.push(' '),
+                Event::End(TagEnd::Table) => {
+                    in_table = false;
+                    let headers = table_headers.take().unwrap_or_default();
+                    let rows = std::mem::take(&mut table_rows);
+                    if !headers.is_empty() || !rows.is_empty() {
+                        blocks.push(DocBlock::Table { headers, rows });
+                    }
                 }
                 _ => {}
             }
@@ -181,11 +236,22 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
             Event::End(TagEnd::Link) => {
                 active_link = None;
             }
+            Event::Start(Tag::Table(_)) => {
+                flush_prose(&mut blocks, &mut spans);
+                in_table = true;
+                table_headers = None;
+                table_rows.clear();
+                table_row = None;
+                in_table_head = false;
+                cell_buf.clear();
+            }
             Event::Text(s) => {
                 let (style, url) = if let Some(ref u) = active_link {
                     (SpanStyle::Link, Some(u))
-                } else if strong_depth > 0 || heading_depth > 0 || emphasis_depth > 0 {
+                } else if strong_depth > 0 || heading_depth > 0 {
                     (SpanStyle::Bold, None)
+                } else if emphasis_depth > 0 {
+                    (SpanStyle::Italic, None)
                 } else {
                     (SpanStyle::Normal, None)
                 };
@@ -209,23 +275,15 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                 " ",
                 if active_link.is_some() {
                     SpanStyle::Link
-                } else if strong_depth + heading_depth + emphasis_depth > 0 {
+                } else if strong_depth + heading_depth > 0 {
                     SpanStyle::Bold
+                } else if emphasis_depth > 0 {
+                    SpanStyle::Italic
                 } else {
                     SpanStyle::Normal
                 },
                 active_link.as_ref(),
             ),
-            Event::Start(Tag::TableCell) => {
-                if cell > 0 {
-                    push_span(&mut spans, " | ", SpanStyle::Normal, None);
-                }
-                cell += 1;
-            }
-            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
-                cell = 0;
-                push_span(&mut spans, "\n", SpanStyle::Normal, None);
-            }
             Event::Start(Tag::BlockQuote(_)) => {
                 push_span(&mut spans, "› ", SpanStyle::Normal, None)
             }
@@ -274,6 +332,13 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
             });
         }
     }
+    if in_table {
+        let headers = table_headers.take().unwrap_or_default();
+        let rows = std::mem::take(&mut table_rows);
+        if !headers.is_empty() || !rows.is_empty() {
+            blocks.push(DocBlock::Table { headers, rows });
+        }
+    }
     flush_prose(&mut blocks, &mut spans);
     blocks
 }
@@ -292,6 +357,13 @@ pub fn plain(text: &str) -> String {
                 }
             }
             DocBlock::CodeBlock { code, .. } => out.push_str(&code),
+            DocBlock::Table { headers, rows } => {
+                out.push_str(&headers.join(" | "));
+                for r in rows {
+                    out.push('\n');
+                    out.push_str(&r.join(" | "));
+                }
+            }
         }
     }
     out.trim_end().to_owned()
@@ -388,7 +460,7 @@ fn emphasis_is_tracked_and_parsed_without_markers() {
     assert!(
         spans
             .iter()
-            .any(|s| s.text == "italic" && s.style == SpanStyle::Bold)
+            .any(|s| s.text == "italic" && s.style == SpanStyle::Italic)
     );
     assert!(
         spans

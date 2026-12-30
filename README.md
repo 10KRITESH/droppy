@@ -35,7 +35,7 @@ Measured on Linux (`x86_64`, release build):
 ## Features
 
 - **Wayland overlay** — `zwlr_layer_shell_v1` panel with Hyprland focus-grab click-outside dismissal, pointer/keyboard input, and `Super + I` toggle.
-- **Multi-provider backends** — **AGY** (ACP stdio, default), **Pi** (isolated RPC), **OpenCode**, **Codex**, **Claude** (streaming CLI JSON), **Ollama**, **OpenAI-compatible**, and **Anthropic** (HTTP SSE via `curl`).
+- **Multi-provider backends** — **AGY** (ACP stdio, default, supports images & approvals), **Pi** (isolated RPC, supports images), **OpenCode**, **Codex**, **Claude** (streaming CLI JSON, text-only), **Ollama**, **OpenAI-compatible**, and **Anthropic** (HTTP SSE via `curl`, supports images).
 - **Companion settings app** — Standalone `droppy-settings` GUI (`Ctrl + ,` or `droppy --settings`) with live preview, provider setup, OS keyring UI, quick prompts, and diagnostics.
 - **Privacy-aware screen capture** — Manual by default (`screen_capture = "manual"`), with focused-output, window, or region capture (`zwlr_screencopy_manager_v1`, `grim`/`slurp` fallback), Hyprland private-window checks, and a removable thumbnail chip.
 - **Rich transcript** — Markdown rendering, fenced code blocks with **Copy**, clickable HTTPS links, error **Details**, prompt history, and draft undo/redo.
@@ -118,11 +118,11 @@ Invalid or unreadable configs fall back to safe mode (disabling automatic captur
 | `droppy --revoke-grants` | Revoke session-scoped **Always allow** grants |
 | `droppy --cancel-task` | Cancel the active turn |
 | `droppy --quit` | Stop the overlay and active backend process |
-| `droppy --key-status` | Check keyring entry (`{"ok", "configured", "status"}`) |
-| `droppy --key-store` / `--key-clear` | Save or remove an API key via `secret-tool` |
+| `droppy --key-status` | Check keyring entry (`{"ok", "configured", "status"}` or `{"ok": false, "configured": false, "status", "message"}`) |
+| `droppy --key-store` / `--key-clear` | Save or remove an API key via `secret-tool` (JSON on stdin, `{"ok", "message"}` on stdout) |
 | `droppy --ollama-models` / `--test-provider` | Probe Ollama models or test a provider config |
 
-*(Development builds and `--features devtools` also include `--preview <dir>` and `--bench`.)*
+*(Replies larger than 64 KiB / 1024 lines fall back to a plain preview without Markdown copy pills; replies exceeding 1 MiB abort the turn. Selected models persist in `~/.local/state/droppy/model.json`. Opt-in `env_fallback` reads only the active provider's standard API-key env var when keyring lookup is absent. Development builds and `--features devtools` also include `--preview <dir>` and `--bench`.)*
 
 ---
 
@@ -149,7 +149,8 @@ Invalid or unreadable configs fall back to safe mode (disabling automatic captur
 
 ## Security Notes
 
-- **Safe mode is default.** AGY receives `--sandbox` (enforced by the external `agy` binary) and never receives unsandboxed client `terminal/*` access. One-time **Allow** / **Deny** strictly send `allow_once` / `reject_once`; **Always allow** is scoped to the exact tool name and canonical input for the current session.
+- **Safe mode is default.** AGY verifies `--sandbox` availability via `agy acp --help` before launching with sandboxing and rejects client `terminal/*` RPC calls (`-32601`). Manual disabling of `--sandbox` is blocked whenever auto-approval is on, a screenshot is attached, or a conversation has already started. One-time **Allow** / **Deny** strictly send `allow_once` / `reject_once`; **Always allow** is scoped to the exact tool name and canonical input for the current session.
+- **Approval details** truncate upstream payloads with exact char counts, use `… [more]` for local expandable overflow (`Page Up`/`Page Down` when multi-page), and preserve multiline review boundaries.
 - **Pi** runs isolated (`--no-tools`, `--no-extensions`, `--no-mcp`, `--no-skills`, `--no-context-files`, `--no-approve`, `current_dir("/")`).
 - **OpenCode, Codex, and Claude** never receive auto-approve flags.
 - **Remote HTTP endpoints** must use `https://`; API keys are stored in the OS keyring via `secret-tool`.

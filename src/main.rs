@@ -13,6 +13,7 @@ mod ipc;
 mod keys;
 mod log;
 mod models;
+mod policy;
 mod render;
 mod ui;
 mod wayland;

@@ -1,7 +1,13 @@
-use super::{Damage, Rgb, mix};
+use super::{Damage, Rgb, mix, tokens};
 use crate::config::Material;
 use crate::ui::{Bounds, HEIGHT, Style, TOP, WIDTH};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
+
+// Shadow extent is in logical pixels. Keep these within Damage::from_bounds.
+const SHADOW_EXTENT: usize = 14;
+const SHADOW_OFFSET_Y: usize = 4;
+const SHADOW_ALPHA: f32 = 0.39;
+const EXPANDED_RADIUS_REDUCTION: f32 = tokens::SPACE_SM;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShellKey {
@@ -89,24 +95,20 @@ pub fn draw(
     for row in &mut rows[rect.y as usize..(rect.y + rect.h) as usize] {
         row[rect.x as usize..(rect.x + rect.w) as usize].fill(PremultipliedColorU8::TRANSPARENT);
     }
-    let r = (b.h / 2.).min(s.corner_radius - expand * 4.).max(10.);
+    let r = (b.h / 2.)
+        .min(s.corner_radius - expand * EXPANDED_RADIUS_REDUCTION)
+        .max(tokens::RADIUS_LG);
     let a = (show * 2.4).min(1.);
     let alpha_scale = key.opacity as f32 / 100.;
-    let first = (b.x as usize).saturating_sub(14);
-    let end = ((b.x + b.w) as usize + 14).min(WIDTH as usize);
-    let edge = r.ceil() as usize + 14;
+    let first = (b.x as usize).saturating_sub(SHADOW_EXTENT);
+    let end = ((b.x + b.w) as usize + SHADOW_EXTENT).min(WIDTH as usize);
+    let edge = r.ceil() as usize + SHADOW_EXTENT;
     let hy = b.h / 2. - r;
-    let h_end = ((TOP + b.h) as usize + 19).min(HEIGHT as usize);
+    let h_end = ((TOP + b.h) as usize + SHADOW_EXTENT + SHADOW_OFFSET_Y + 1).min(HEIGHT as usize);
     for (y, row) in rows.iter_mut().enumerate().take(h_end) {
         let v = y as f32 + 0.5 - TOP;
         let t = (v / b.h).clamp(0., 1.);
-        let base = match s.material {
-            Some(Material::Opal) => mix([202, 248, 252], s.surface, t),
-            Some(Material::Frost) => mix([249, 252, 255], s.surface, t),
-            Some(Material::Clear) => mix([255, 255, 255], s.surface, 0.90 + 0.08 * t),
-            Some(Material::Solid) => s.surface,
-            _ => mix(s.surface, s.ink, 0.052 * (1. - t).powi(2)),
-        };
+        let base = s.material_fill(t);
         let rim = mix(
             base,
             if matches!(s.material, Some(Material::Clear)) {
@@ -127,16 +129,17 @@ pub fn draw(
             },
         );
         let dy = ((v - b.h / 2.).abs() - hy).max(0.);
-        let sy = ((v - b.h / 2. - 4.).abs() - hy).max(0.);
+        let sy = ((v - b.h / 2. - SHADOW_OFFSET_Y as f32).abs() - hy).max(0.);
         let border_scale = s.border_opacity.clamp(0., 1.);
         let pixel = |dx: f32| {
             let d = (dx * dx + dy * dy).sqrt() - r;
             let cover = (0.5 - d).clamp(0., 1.);
-            let shade = (1. - ((dx * dx + sy * sy).sqrt() - r) / 14.).clamp(0., 1.);
-            let border = (1.5 + d).clamp(0., 1.) * border_scale;
+            let shade =
+                (1. - ((dx * dx + sy * sy).sqrt() - r) / SHADOW_EXTENT as f32).clamp(0., 1.);
+            let border = (tokens::RULE + 0.5 + d).clamp(0., 1.) * border_scale;
             let fill = cover * (alpha_scale + (1. - alpha_scale) * border);
             let opacity =
-                (a * (fill + (1. - cover) * 0.39 * s.shadow * shade * shade)).clamp(0., 1.);
+                (a * (fill + (1. - cover) * SHADOW_ALPHA * s.shadow * shade * shade)).clamp(0., 1.);
             let alpha = (opacity * 255.) as u8;
             let rgb = mix(base, rim, border);
             let ch = |k: usize| ((rgb[k] as f32 * fill * a) as u8).min(alpha);
@@ -148,7 +151,7 @@ pub fn draw(
         }
         for i in 0..edge {
             if first + i < WIDTH as usize && end > i {
-                let c = pixel((r + 13.5 - i as f32).max(0.));
+                let c = pixel((r + SHADOW_EXTENT as f32 - 0.5 - i as f32).max(0.));
                 row[first + i] = c;
                 row[end - 1 - i] = c;
             }
@@ -174,6 +177,109 @@ pub fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Appearance;
+    use crate::ui::{GLASS_TEXT_OPACITY, contrast_ratio};
+
+    // Source-over in the renderer’s premultiplied sRGB byte space. Measure
+    // actual shell pixels, including the composer fill, before drawing text.
+    fn over(pixel: PremultipliedColorU8, wallpaper: Rgb) -> Rgb {
+        let inv = 255 - u32::from(pixel.alpha());
+        let rgb = [pixel.red(), pixel.green(), pixel.blue()];
+        std::array::from_fn(|i| rgb[i] + ((u32::from(wallpaper[i]) * inv + 127) / 255) as u8)
+    }
+
+    #[test]
+    fn semantic_inks_on_composited_materials() {
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut cache = None;
+        let mut bounds = Bounds::new(1., 1.);
+        bounds.h = 314.;
+        for material in [
+            Material::Clear,
+            Material::Smoke,
+            Material::Opal,
+            Material::Frost,
+            Material::Solid,
+        ] {
+            for (opacity, high_contrast) in [
+                (65, false),
+                (GLASS_TEXT_OPACITY, false),
+                (100, false),
+                (0, true),
+            ] {
+                let mut primary = f32::INFINITY;
+                let mut secondary = f32::INFINITY;
+                let mut composer = f32::INFINITY;
+                let mut selected = f32::INFINITY;
+                for accent in [None, Some("#000000"), Some("#ffffff"), Some("#ff0080")] {
+                    let s = Style::test_default().with_appearance(&Appearance {
+                        material,
+                        opacity,
+                        high_contrast,
+                        accent: accent.map(str::to_owned),
+                        ..Default::default()
+                    });
+                    draw(&mut canvas, bounds, &s, 1., 1., &mut cache);
+                    let roles = [s.info(), s.muted(), s.danger(), s.success(), s.warning()];
+                    for fg in [s.info(), s.ink] {
+                        selected = selected.min(contrast_ratio(fg, s.selected_surface()));
+                    }
+                    // Code Copy confirmation is drawn over two opaque tints.
+                    let header = mix(s.surface, s.ink, tokens::CODE_HEADER_TINT);
+                    let copied = mix(header, s.success(), tokens::ALPHA_COPIED);
+                    assert!(contrast_ratio(s.success(), copied) >= 4.5);
+                    for row in [2, 30, 157, 248, 280] {
+                        let px = canvas.pixel(WIDTH / 2, TOP as u32 + row).unwrap();
+                        for wall in [[0; 3], [255; 3], [47, 74, 101], [255, 210, 10]] {
+                            let bg = over(px, wall);
+                            if row == 280 {
+                                composer = composer.min(contrast_ratio(s.ink, bg));
+                                continue;
+                            }
+                            primary = primary.min(contrast_ratio(s.ink, bg));
+                            for fg in roles {
+                                secondary = secondary.min(contrast_ratio(fg, bg));
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "{material:?} {opacity}% hc={high_contrast}: primary {primary:.3}, roles {secondary:.3}, composer {composer:.3}, selected {selected:.3}"
+                );
+                assert!(primary >= 4.5 && composer >= 4.5 && selected >= 4.5);
+                if opacity >= GLASS_TEXT_OPACITY || high_contrast || material == Material::Solid {
+                    assert!(secondary >= 4.5);
+                } else {
+                    assert!(secondary >= 3.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn airy_clear_keeps_requested_alpha_and_high_contrast_offers_opaque_fallback() {
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut cache = None;
+        for (opacity, high_contrast, expected) in [(0, false, 0), (40, false, 102), (40, true, 255)]
+        {
+            let s = Style::test_default().with_appearance(&Appearance {
+                material: Material::Clear,
+                opacity,
+                high_contrast,
+                ..Default::default()
+            });
+            draw(&mut canvas, Bounds::new(1., 1.), &s, 1., 1., &mut cache);
+            let px = canvas.pixel(WIDTH / 2, TOP as u32 + 30).unwrap();
+            assert_eq!(px.alpha(), expected);
+            assert!(contrast_ratio(s.ink, over(px, [0; 3])) >= 4.5);
+            let on_white = contrast_ratio(s.ink, over(px, [255; 3]));
+            eprintln!("Clear {opacity}% hc={high_contrast} white wallpaper: {on_white:.3}");
+            if high_contrast {
+                assert!(on_white >= 4.5);
+            }
+        }
+    }
+
     #[test]
     fn cached_shell_keeps_configured_opacity_during_approvals() {
         let mut style = Style::load();
