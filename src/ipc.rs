@@ -45,6 +45,8 @@ pub enum Reply {
         provider: crate::config::ProviderKind,
         model: String,
         auto_approve: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sandbox: Option<bool>,
         #[serde(default)]
         active_grants: usize,
     },
@@ -361,6 +363,7 @@ mod tests {
                     provider: crate::config::ProviderKind::Agy,
                     model: "gemini-helium-low".into(),
                     auto_approve: false,
+                    sandbox: Some(false),
                     active_grants: 0,
                 }
             });

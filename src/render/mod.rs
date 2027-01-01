@@ -4,6 +4,8 @@ mod measure;
 mod orb;
 #[cfg(test)]
 mod reference;
+mod selection;
+pub use selection::SelectionPoint;
 mod shell;
 pub mod tokens;
 mod transcript;
@@ -19,9 +21,51 @@ use tiny_skia::*;
 use blocks::{Block, Kind, build_doc_blocks_with_width, build_plain_block_with_width};
 use tokens::{DRAFT_ROW_H, FONT_BODY, MENU_ROW_H, RESIZE_MS, TRANSCRIPT_ROW_H};
 use transcript::TranscriptCache;
-pub use transcript::{CopyTarget, LinkTarget};
+pub use transcript::{CopyTarget, LinkTarget, StepsTarget};
 
 pub type Rgb = [u8; 3];
+
+thread_local! {
+    static FONT_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+#[inline]
+pub(super) fn font_scale() -> f32 {
+    FONT_SCALE.with(std::cell::Cell::get)
+}
+
+#[inline]
+pub(super) fn scaled_body() -> f32 {
+    tokens::FONT_BODY * font_scale()
+}
+
+#[inline]
+pub(super) fn scaled_code() -> f32 {
+    tokens::FONT_CODE * font_scale()
+}
+
+#[inline]
+pub(super) fn scaled_row_h() -> f32 {
+    (tokens::TRANSCRIPT_ROW_H * font_scale()).round()
+}
+
+#[inline]
+pub(super) fn scaled_code_row_h() -> f32 {
+    (tokens::CODE_ROW_H * font_scale()).round()
+}
+
+#[inline]
+pub(super) fn scaled_composer() -> f32 {
+    tokens::FONT_COMPOSER * font_scale()
+}
+
+pub(super) fn with_font_scale<R>(scale: f32, f: impl FnOnce() -> R) -> R {
+    let clamped = scale.clamp(0.9, 1.25);
+    let prev = FONT_SCALE.with(|c| c.replace(clamped));
+    let out = f();
+    FONT_SCALE.with(|c| c.set(prev));
+    out
+}
 
 #[inline]
 pub fn mix(a: Rgb, b: Rgb, f: f32) -> Rgb {
@@ -490,15 +534,19 @@ pub(super) fn fitted_kind(
 #[cfg(test)]
 pub fn wrap(f: &mut Font, text: &str, width: f32) -> (Vec<String>, f32) {
     let (rows, longest, _) = wrap_bounded(f, text, width, usize::MAX);
-    (rows, longest)
+    (rows.into_iter().map(|(s, _)| s).collect(), longest)
 }
 
-pub fn wrap_bounded(
+// A hard line break has no join. Soft wraps restore only whitespace
+// discarded by layout, including a space that itself did not fit.
+type WrappedLine = (String, Option<u32>);
+
+fn wrap_bounded(
     f: &mut Font,
     text: &str,
     width: f32,
     max_rows: usize,
-) -> (Vec<String>, f32, bool) {
+) -> (Vec<WrappedLine>, f32, bool) {
     if max_rows == 0 {
         return (Vec::new(), 0., !text.is_empty());
     }
@@ -506,14 +554,16 @@ pub fn wrap_bounded(
     let mut rows = Vec::new();
     let mut longest = 0_f32;
     let flush = |row: &mut String,
-                 rows: &mut Vec<String>,
+                 rows: &mut Vec<WrappedLine>,
                  longest: &mut f32,
                  used: &mut f32,
-                 ink_used: &mut f32| {
+                 ink_used: &mut f32,
+                 soft: Option<u32>| {
         let len = row.trim_end_matches(' ').len();
+        let join = soft.map(|extra| extra + (row.len() - len) as u32);
         row.truncate(len);
         *longest = (*longest).max(*ink_used);
-        rows.push(std::mem::take(row));
+        rows.push((std::mem::take(row), join));
         *used = 0.;
         *ink_used = 0.;
     };
@@ -532,7 +582,14 @@ pub fn wrap_bounded(
                 }
             }
             if used + word_w > width && !row.is_empty() {
-                flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
+                flush(
+                    &mut row,
+                    &mut rows,
+                    &mut longest,
+                    &mut used,
+                    &mut ink_used,
+                    Some(0),
+                );
                 if rows.len() >= max_rows {
                     return (rows, longest.ceil(), true);
                 }
@@ -540,7 +597,14 @@ pub fn wrap_bounded(
             for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(word, true) {
                 let gw: f32 = grapheme.chars().map(|ch| f.advance(ch) * scale).sum();
                 if used + gw > width && !row.is_empty() {
-                    flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
+                    flush(
+                        &mut row,
+                        &mut rows,
+                        &mut longest,
+                        &mut used,
+                        &mut ink_used,
+                        Some(u32::from(grapheme == " ")),
+                    );
                     if rows.len() >= max_rows {
                         return (rows, longest.ceil(), true);
                     }
@@ -556,7 +620,14 @@ pub fn wrap_bounded(
                 row.push_str(grapheme);
             }
         }
-        flush(&mut row, &mut rows, &mut longest, &mut used, &mut ink_used);
+        flush(
+            &mut row,
+            &mut rows,
+            &mut longest,
+            &mut used,
+            &mut ink_used,
+            None,
+        );
         if rows.len() >= max_rows {
             return (rows, longest.ceil(), paras.peek().is_some());
         }
@@ -598,6 +669,7 @@ pub struct Layout {
     pub last_damage: Damage,
     pub copy_targets: Vec<CopyTarget>,
     pub link_targets: Vec<LinkTarget>,
+    pub steps_targets: Vec<StepsTarget>,
     prev_damage: Damage,
     caret: Option<draft::Caret>,
     shell_cache: Option<shell::ShellCache>,
@@ -606,18 +678,22 @@ pub struct Layout {
     header_cache: Option<widgets::HeaderCache>,
     approval_layout: Option<widgets::ApprovalLayout>,
     transcript_cache: Option<TranscriptCache>,
+    transcript_visible: bool,
     last_stream_format: Option<Instant>,
     measure_due: Option<Instant>,
     history_seqs: Vec<u64>,
     history_blocks: Vec<Vec<Block>>,
+    history_steps_sig: u64,
     revision: u64,
     measured_panel_width: u16,
+    measured_font_scale: u16,
     history_revision: Option<u64>,
     blocks: Vec<Block>,
     total: f32,
     latest: f32,
     stops_text: String,
     stops_width: f32,
+    stops_scale: u16,
     stops_base: Vec<(usize, f32, f32)>,
     stops_rows: usize,
     stops_total_rows: usize,
@@ -636,6 +712,7 @@ impl Default for Layout {
             last_damage: Damage::FULL,
             copy_targets: Vec::new(),
             link_targets: Vec::new(),
+            steps_targets: Vec::new(),
             prev_damage: Damage::FULL,
             caret: None,
             shell_cache: None,
@@ -644,18 +721,22 @@ impl Default for Layout {
             header_cache: None,
             approval_layout: None,
             transcript_cache: None,
+            transcript_visible: false,
             last_stream_format: None,
             measure_due: None,
             history_seqs: Vec::new(),
             history_blocks: Vec::new(),
+            history_steps_sig: 0,
             revision: 0,
             measured_panel_width: 0,
+            measured_font_scale: 100,
             history_revision: None,
             blocks: Vec::new(),
             total: 0.,
             latest: 0.,
             stops_text: String::new(),
             stops_width: 0.,
+            stops_scale: 100,
             stops_base: Vec::new(),
             stops_rows: 1,
             stops_total_rows: 1,
@@ -714,8 +795,10 @@ impl Layout {
         })
     }
     pub fn needs_measure(&self, ui: &Ui) -> bool {
+        let fs_key = (ui.style.font_scale.clamp(0.9, 1.25) * 100.).round() as u16;
         self.revision != ui.revision
             || self.measured_panel_width != tokens::panel_width(ui.style.panel_width) as u16
+            || self.measured_font_scale != fs_key
     }
     pub fn measure_due_at(&self) -> Option<Instant> {
         self.measure_due
@@ -725,10 +808,17 @@ impl Layout {
             && self.measured_panel_width == tokens::panel_width(ui.style.panel_width) as u16
     }
     pub fn draw(&mut self, p: &mut Pixmap, f: &mut Font, ui: &Ui, now: Instant) -> Bounds {
-        use tokens::{FIELD_H, MAX_EXTRA, PANEL_INSET, motion};
+        let fs_key = ui.style.font_scale.clamp(0.9, 1.25);
+        with_font_scale(fs_key, || self.draw_inner(p, f, ui, now))
+    }
+
+    fn draw_inner(&mut self, p: &mut Pixmap, f: &mut Font, ui: &Ui, now: Instant) -> Bounds {
+        use tokens::{FIELD_H, PANEL_INSET, motion};
         self.caret = None;
+        self.transcript_visible = false;
         self.copy_targets.clear();
         self.link_targets.clear();
+        self.steps_targets.clear();
         let since = *self.since.get_or_insert(now);
         self.phase = if ui.chat.waiting && ui.style.speed > 0. {
             (now.duration_since(since).as_secs_f64() * motion::ORB_RADIANS_PER_SEC
@@ -770,8 +860,9 @@ impl Layout {
             && ui.quick_picker_open
             && !ui.quick_prompts.is_empty()
             && ui.chat.approval.is_none();
-        let chip_h = if !ui.picker.open && !quick_open && ui.attachment.visible() {
+        let chip_h = if !ui.picker.open && !quick_open {
             tokens::ATTACHMENT_SLOT
+                * (usize::from(ui.attachment.visible()) + usize::from(ui.quote.is_some())) as f32
         } else {
             0.
         };
@@ -790,8 +881,9 @@ impl Layout {
             self.approval_layout = None;
             0.
         };
+        let max_extra = ui.style.max_height.min(HEIGHT as f32 - 140.).max(160.);
         let capacity =
-            (MAX_EXTRA - tokens::SPACE_XL - chip_h - approval_h - (rows - 1) as f32 * DRAFT_ROW_H)
+            (max_extra - tokens::SPACE_XL - chip_h - approval_h - (rows - 1) as f32 * DRAFT_ROW_H)
                 .max(40.);
         let view = self.total.min(capacity);
         let extra = if ui.picker.open {
@@ -804,25 +896,32 @@ impl Layout {
             MENU_ROW_H * count as f32 - 11.
         } else if quick_open {
             let count = ui.quick_prompts.len().clamp(1, QUICK_VISIBLE);
-            (MENU_ROW_H * count as f32 + 6.).min(MAX_EXTRA)
+            (MENU_ROW_H * count as f32 + 6.).min(max_extra)
         } else if view > 0. {
             view + tokens::SPACE_XL
         } else {
             0.
         };
         let resize = self.resize.get_or_insert_with(|| Motion::zero(now));
-        resize.go(now, extra / MAX_EXTRA, RESIZE_MS * ui.style.speed);
+        resize.go(now, extra / max_extra, RESIZE_MS * ui.style.speed);
         let mut b = Bounds::with_panel_width(show, e, panel_w);
         b.chip_h = chip_h;
         b.approval_h = approval_h;
+        b.compact_safety_pill = ui.style.compact_safety_pill;
         if !ui.picker.open && !quick_open {
             let target_field_h = FIELD_H + (rows - 1) as f32 * DRAFT_ROW_H;
             b.field_h = target_field_h;
         }
         let min_extra = b.field_h - FIELD_H + chip_h + approval_h;
-        let max_transcript_extra = (MAX_EXTRA - min_extra).max(0.);
-        let transcript_extra = (resize.at(now) * MAX_EXTRA).min(max_transcript_extra);
-        b.h += ((transcript_extra + min_extra).min(MAX_EXTRA) * show * e).round();
+        let max_transcript_extra = (max_extra - min_extra).max(0.);
+        let transcript_extra = (resize.at(now) * max_extra).min(max_transcript_extra);
+        let density_pad = match ui.style.density {
+            crate::config::Density::Compact => -4.,
+            crate::config::Density::Balanced => 0.,
+            crate::config::Density::Airy => 6.,
+        };
+        b.h +=
+            ((transcript_extra + min_extra + density_pad).clamp(0., max_extra) * show * e).round();
         // Never let multiline composer height push past the live animated panel bounds.
         if !ui.picker.open && !quick_open {
             b.field_h = b.field_h.min((b.h - 2. * PANEL_INSET).max(FIELD_H));
@@ -837,9 +936,16 @@ impl Layout {
         b.auto_approve = ui.auto_approve;
         b.badge_visible &= ui.provider_kind.supports_approvals();
         b.refreshing = ui.refreshing;
-        let overflow = (self.total - view).max(0.);
-        self.min_scroll = -(self.latest.min(overflow) / TRANSCRIPT_ROW_H).ceil() as isize;
-        self.max_scroll = ((overflow - self.latest).max(0.) / TRANSCRIPT_ROW_H).ceil() as isize;
+        // Anchor the new turn at a stable position. Leave a few lines of
+        // previous context visible, even while the first words arrive.
+        let anchor = if ui.auto_scroll {
+            self.latest.min((self.total - view).max(0.))
+        } else {
+            (self.latest - 3. * TRANSCRIPT_ROW_H).max(0.)
+        };
+        let overflow = (self.total - view).max(anchor);
+        self.min_scroll = -(anchor / TRANSCRIPT_ROW_H).ceil() as isize;
+        self.max_scroll = ((overflow - anchor).max(0.) / TRANSCRIPT_ROW_H).ceil() as isize;
         let effective_scroll =
             if ui.auto_scroll && !ui.chat.manual_scroll && (ui.chat.waiting || ui.chat.follow_tail)
             {
@@ -897,6 +1003,14 @@ impl Layout {
                 &mut self.orb_cache,
             );
         } else if let Some(pip) = &self.pip {
+            if ui.style.is_liquid() && !ui.style.contrast && ui.style.show_mascot_glow {
+                if let Some(halo) = PathBuilder::from_circle(x as f32, y as f32, 16.) {
+                    fill(p, &halo, &paint([255, 255, 255], a * 0.08));
+                }
+                if let Some(core) = PathBuilder::from_circle(x as f32, y as f32, 13.) {
+                    fill(p, &core, &paint([255, 255, 255], a * 0.06));
+                }
+            }
             p.draw_pixmap(
                 x - pip.width() as i32 / 2,
                 y - pip.height() as i32 / 2,
@@ -936,7 +1050,7 @@ impl Layout {
         let chat_alpha =
             a * motion::content_alpha(e) * ((b.w - (panel_w - 30.)) / 30.).clamp(0., 1.);
         if chat_alpha > 0. {
-            transcript::draw_grouped(
+            self.transcript_visible = transcript::draw_grouped(
                 p,
                 f,
                 ui,
@@ -946,7 +1060,7 @@ impl Layout {
                     history_groups: &self.history_blocks,
                     blocks: &self.blocks,
                     total: self.total,
-                    latest: self.latest,
+                    latest: anchor,
                     revision: self.revision,
                     scroll: effective_scroll,
                     seconds: self.seconds,
@@ -954,6 +1068,7 @@ impl Layout {
                     cache: &mut self.transcript_cache,
                     copy_targets: &mut self.copy_targets,
                     link_targets: &mut self.link_targets,
+                    steps_targets: &mut self.steps_targets,
                 },
             );
         }
@@ -1453,6 +1568,7 @@ mod tests {
         let mut style = Style::load();
         style.speed = 0.;
         let mut ui = Ui::new(style, now);
+        ui.auto_scroll = true;
         ui.insert(now, "stream");
         ui.submitted(now);
         ui.chat.answer = "Line of streaming text.\n".repeat(30);

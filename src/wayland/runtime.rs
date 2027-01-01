@@ -6,10 +6,34 @@ use std::process::{Command, Stdio};
 use crate::render::tokens::motion::{CARET_PERIOD, COPIED_HOLD};
 
 impl State {
+    // Continue a pointer drag across the clipped viewport one row at a time.
+    // No timer runs at either boundary, on release or while a menu is open.
+    fn selection_scroll(&self) -> Option<isize> {
+        let ui = &self.app.ui;
+        if !matches!(ui.pressed, Hit::Text | Hit::Link(_))
+            || ui.selection.is_none()
+            || ui.closing()
+            || self.bounds.menu
+            || self.bounds.quick_menu
+            || ui.chat.approval.is_some()
+        {
+            return None;
+        }
+        let bottom = TOP + self.bounds.h - self.bounds.field_h - self.bounds.chip_h - 27.;
+        if self.pointer.1 < TOP + 61. && ui.chat.scroll > self.layout.min_scroll {
+            Some(-1)
+        } else if self.pointer.1 > bottom && ui.chat.scroll < self.layout.max_scroll {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
     fn caret_blink_deadline(&self, now: Instant) -> Option<Instant> {
         (self.app.ui.style.speed > 0.
             && !self.app.ui.closing()
             && !self.app.ui.picker.open
+            && self.app.ui.selection.is_none()
             && self.app.ui.approval_focus == Hit::None
             && !self.app.ui.quick_picker_open
             && self.app.ui.draft.range().is_empty())
@@ -95,6 +119,13 @@ impl State {
                 PasteOutcome::Changed => self.app.ui.notify("Draft changed; paste discarded"),
             }
             self.app.dirty = true;
+        }
+        if view_present
+            && now >= self.selection_scroll_at
+            && let Some(step) = self.selection_scroll()
+        {
+            self.scroll(step);
+            self.selection_scroll_at = now + Duration::from_millis(85);
         }
         let action = CopyJob::finish(&mut self.app.copy);
         self.finish_copy(action, now);
@@ -277,6 +308,7 @@ impl State {
         }
         self.bounds = b;
         self.app.dirty = false;
+        self.extend_selection();
         let hover_changed = !self.app.ui.closing() && self.pointer.0 >= 0. && self.sync_hover();
         buffers[i]
             .1
@@ -290,7 +322,20 @@ impl State {
                 copy_rect.h as i32,
             );
         }
-        self.frame = hover_changed
+        let waiting_anim = self.app.ui.chat.waiting
+            && self.app.ui.expanded()
+            && self.app.ui.style.speed > 0.
+            && (self.app.ui.chat.answer.is_empty()
+                || self
+                    .app
+                    .ui
+                    .chat
+                    .steps
+                    .iter()
+                    .any(|s| s.status == crate::ui::ToolStatus::Running));
+        self.frame = self.app.dirty
+            || hover_changed
+            || waiting_anim
             || self.app.ui.moving(now)
             || self.layout.animating(now)
             || (self.layout.needs_measure(&self.app.ui)
@@ -378,6 +423,9 @@ impl State {
                 .map(|(_, until)| until.saturating_duration_since(now_poll)),
             timeout,
             copied_due,
+            self.selection_scroll()
+                .filter(|_| view_present)
+                .map(|_| self.selection_scroll_at.saturating_duration_since(now_poll)),
             stream_due,
             background_due,
             self.app
@@ -417,7 +465,11 @@ impl State {
     }
 
     pub(super) fn apply_live_settings(&mut self, cfg: crate::config::Config) {
-        self.app.ui.style = configured_style(&cfg);
+        let style = configured_style(&cfg);
+        if self.app.ui.style.panel_width != style.panel_width {
+            self.app.ui.clear_selection();
+        }
+        self.app.ui.style = style;
         self.app.reload_live_config(Some(cfg), None);
         self.sync_quick_prompts();
         self.app.dirty = true;
@@ -475,6 +527,13 @@ impl State {
                         .to_owned()
                 },
                 auto_approve: self.app.ui.auto_approve,
+                sandbox: self
+                    .app
+                    .config
+                    .provider
+                    .active
+                    .supports_approvals()
+                    .then(|| self.app.ui.sandbox()),
                 active_grants: self.app.active_grant_count(),
             },
             ipc::Command::Toggle | ipc::Command::ToggleWithScreen | ipc::Command::ToggleRegion => {

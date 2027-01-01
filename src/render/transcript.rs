@@ -35,6 +35,15 @@ pub struct LinkTarget {
     pub url: Arc<str>,
 }
 
+#[derive(Clone)]
+pub struct StepsTarget {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub turn_index: usize,
+}
+
 // The transcript owns its text. Keep only the matching block ordinal in the
 // cache key, so expired copy feedback cannot pin another response allocation.
 fn copied_index(ctx: &DrawContext<'_>, ui: &Ui) -> Option<usize> {
@@ -60,9 +69,11 @@ fn copied_index(ctx: &DrawContext<'_>, ui: &Ui) -> Option<usize> {
 
 #[derive(PartialEq, Eq)]
 struct TranscriptKey {
+    selection: Option<(super::SelectionPoint, super::SelectionPoint)>,
     revision: u64,
     turn: u64,
     scroll: isize,
+    anchor: u32,
     bx: u32,
     bw: u32,
     bh: u32,
@@ -78,9 +89,13 @@ struct TranscriptKey {
     hover_details: bool,
     hover_copy: Option<usize>,
     hover_link: Option<usize>,
+    hover_steps: Option<usize>,
     copied_block: Option<usize>,
     surface: Rgb,
     opacity: u8,
+    border_opacity: u16,
+    border_width: u16,
+    font_scale: u16,
     material: Option<crate::config::Material>,
     ink: Rgb,
     blue: Rgb,
@@ -88,12 +103,15 @@ struct TranscriptKey {
 }
 
 pub struct TranscriptCache {
+    pub(super) geometry: super::selection::Geometry,
     key: TranscriptKey,
     waiting_at: Option<(f32, f32)>,
+    spinner_at: Option<(f32, f32)>,
     rect: Damage,
     details: Option<(f32, f32)>,
     copy_targets: Vec<CopyTarget>,
     link_targets: Vec<LinkTarget>,
+    steps_targets: Vec<StepsTarget>,
     pixels: Vec<PremultipliedColorU8>,
 }
 
@@ -109,6 +127,7 @@ pub struct DrawContext<'a> {
     pub cache: &'a mut Option<TranscriptCache>,
     pub copy_targets: &'a mut Vec<CopyTarget>,
     pub link_targets: &'a mut Vec<LinkTarget>,
+    pub steps_targets: &'a mut Vec<StepsTarget>,
 }
 
 fn restore_cached(
@@ -125,6 +144,7 @@ fn restore_cached(
         b.details = c.details;
         ctx.copy_targets.extend_from_slice(&c.copy_targets);
         ctx.link_targets.extend_from_slice(&c.link_targets);
+        ctx.steps_targets.extend_from_slice(&c.steps_targets);
         let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
         let w = clip_rect.w as usize;
         let x0 = clip_rect.x as usize;
@@ -145,20 +165,22 @@ pub fn draw_grouped(
     b: &mut Bounds,
     a: f32,
     mut ctx: DrawContext<'_>,
-) {
+) -> bool {
     if ctx.blocks.is_empty() || a <= 0. {
-        return;
+        return false;
     }
     let top = TOP + 61.;
-    let view = (b.h - b.field_h - b.chip_h - b.approval_h - 88.).min(ctx.total);
+    let view = (b.h - b.field_h - b.chip_h - b.approval_h - 97.).min(ctx.total);
     if view < CODE_ROW_H {
-        return;
+        return false;
     }
     let s = &ui.style;
     let cache_key = TranscriptKey {
+        selection: ui.selection,
         revision: ctx.revision,
         turn: ui.turn,
         scroll: ctx.scroll,
+        anchor: ctx.latest.to_bits(),
         bx: b.x as u32,
         bw: b.w as u32,
         bh: b.h as u32,
@@ -181,9 +203,16 @@ pub fn draw_grouped(
             Hit::Link(i) => Some(i),
             _ => None,
         },
+        hover_steps: match ui.hover {
+            Hit::ToggleSteps(i) => Some(i),
+            _ => None,
+        },
         copied_block: copied_index(&ctx, ui),
         surface: s.surface,
         opacity: s.opacity,
+        border_opacity: (s.inner_border_opacity.clamp(0., 1.) * 1000.).round() as u16,
+        border_width: (s.border_width * 10.).round() as u16,
+        font_scale: (s.font_scale.clamp(0.9, 1.25) * 100.).round() as u16,
         material: s.material,
         ink: s.ink,
         blue: s.blue,
@@ -209,20 +238,36 @@ pub fn draw_grouped(
     let right = b.x + b.w - 22.;
     if restore_cached(p, b, &mut ctx, &cache_key, clip_rect) {
         draw_waiting(p, f, ui, a, right, &ctx);
-        return;
+        return true;
     }
 
-    let overflow = (ctx.total - view).max(0.);
-    let offset =
-        (ctx.latest.min(overflow) + ctx.scroll as f32 * TRANSCRIPT_ROW_H).clamp(0., overflow);
+    let row_h = super::scaled_row_h();
+    let code_row_h = super::scaled_code_row_h();
+    let code_sz = super::scaled_code();
+    let inline_h = (INLINE_HEIGHT * super::font_scale()).round();
+    let inline_ascent = INLINE_ASCENT * super::font_scale();
+    let overflow = (ctx.total - view).max(ctx.latest);
+    let offset = (ctx.latest.min(overflow) + ctx.scroll as f32 * row_h).clamp(0., overflow);
     let left = b.x + 23.;
     let vp_clip = Clip::from_f32(left - 10., top, right - left + 20., view);
+    let mut geometry = ctx
+        .cache
+        .as_mut()
+        .map(|c| std::mem::take(&mut c.geometry))
+        .unwrap_or_default();
+    geometry.clear();
     let mut waiting_at = None;
+    let mut spinner_at = None;
     let code_bg_rgb = mix(s.surface, s.ink, 0.09);
     let code_bg = paint(code_bg_rgb, a);
     let code_header_rgb = mix(s.surface, s.ink, CODE_HEADER_TINT);
     let code_header_bg = paint(code_header_rgb, a);
     let inline_bg = paint(mix(s.surface, s.ink, 0.14), a);
+    let liquid = s.is_liquid() && !s.contrast;
+    let border_scale = s.inner_border_opacity.clamp(0., 1.);
+    let border_w = s.border_width.clamp(0.5, 2.0);
+    let liquid_inline_bg = paint(s.ink, a * 0.085);
+    let liquid_inline_rim = paint(s.ink, a * 0.11 * border_scale);
     let table_head_bg = paint(mix(s.surface, s.ink, 0.08), a);
     let table_rule = paint(s.ink, a * 0.12);
     let quote_rail = paint(s.ink, a * 0.28);
@@ -245,6 +290,376 @@ pub fn draw_grouped(
     {
         let y = top + block.top - offset;
         if y + block.height() < top || y > top + view {
+            continue;
+        }
+        if matches!(block.kind, Kind::Steps)
+            && let Some(meta) = &block.steps
+        {
+            let bw = (right - left).max(120.);
+            let target_idx = ctx.steps_targets.len();
+            let hot = ui.hover == Hit::ToggleSteps(target_idx);
+            let border_scale_inner = s.inner_border_opacity.clamp(0., 1.);
+            let border_w_inner = s.border_width.clamp(0.5, 2.0);
+            let format_dur = |ms: u64| -> String {
+                if ms < 10_000 {
+                    let tenths = ((ms + 50) / 100).max(1);
+                    if tenths.is_multiple_of(10) {
+                        format!("{}s", tenths / 10)
+                    } else {
+                        format!("{:.1}s", tenths as f32 / 10.)
+                    }
+                } else {
+                    format!("{}s", (ms + 500) / 1000)
+                }
+            };
+            if meta.expanded {
+                let bh = block.height();
+                let card = round(left - 2., y, bw + 4., bh, RADIUS_LG + 2.);
+                fill(p, &card, &paint(s.ink, a * 0.055));
+                if border_scale_inner > 0.005 {
+                    super::stroke(
+                        p,
+                        &card,
+                        &paint(s.ink, a * 0.14 * border_scale_inner),
+                        border_w_inner,
+                    );
+                }
+                let hdr_text = if meta.running {
+                    "Hide steps".to_owned()
+                } else {
+                    let count = meta.rows.len();
+                    format!(
+                        "{count} {} · {}",
+                        if count == 1 { "step" } else { "steps" },
+                        format_dur(meta.total_ms)
+                    )
+                };
+                let hdr_col = paint(
+                    if !meta.running && meta.has_failed {
+                        s.danger()
+                    } else {
+                        s.ink
+                    },
+                    a * if hot {
+                        0.95
+                    } else if !meta.running && meta.has_failed {
+                        0.90
+                    } else {
+                        ALPHA_DIM
+                    },
+                );
+                let hdr_x = if meta.running {
+                    right - super::widgets::text_width(f, &hdr_text, FONT_META) - 18.
+                } else {
+                    let ix = left + 15.;
+                    let iy = y + 14.;
+                    if meta.has_failed {
+                        let fc = paint(s.danger(), a);
+                        super::line(p, &[(ix - 3., iy - 3.), (ix + 3., iy + 3.)], 1.4, &fc);
+                        super::line(p, &[(ix + 3., iy - 3.), (ix - 3., iy + 3.)], 1.4, &fc);
+                    } else {
+                        let sc = paint(s.success(), a * 0.92);
+                        super::line(
+                            p,
+                            &[(ix - 3.5, iy), (ix - 1., iy + 2.5), (ix + 3.5, iy - 2.5)],
+                            1.4,
+                            &sc,
+                        );
+                    }
+                    left + 28.
+                };
+                label_kind_clipped(
+                    p,
+                    f,
+                    &hdr_text,
+                    (hdr_x, y + 18.),
+                    FONT_META,
+                    FaceKind::Regular,
+                    &hdr_col,
+                    vp_clip,
+                );
+                let cx = hdr_x + super::widgets::text_width(f, &hdr_text, FONT_META) + 9.;
+                super::line(
+                    p,
+                    &[(cx - 3., y + 12.5), (cx, y + 15.5), (cx + 3., y + 12.5)],
+                    1.3,
+                    &hdr_col,
+                );
+                // Vertical connector line between step icons.
+                if meta.rows.len() > 1 {
+                    let conn_x = left + 14.5;
+                    let cy0 = y + Block::STEPS_HEADER_H + 17.;
+                    let cy1 = y
+                        + Block::STEPS_HEADER_H
+                        + (meta.rows.len() - 1) as f32 * Block::STEPS_ROW_H
+                        + 6.;
+                    rect_clipped(
+                        p,
+                        conn_x,
+                        cy0,
+                        RULE,
+                        (cy1 - cy0).max(0.),
+                        &paint(s.ink, a * 0.14),
+                        vp_clip,
+                    );
+                }
+                for (ri, sr) in meta.rows.iter().enumerate() {
+                    let ry = y + Block::STEPS_HEADER_H + ri as f32 * Block::STEPS_ROW_H;
+                    let row_cy = ry + Block::STEPS_ROW_H * 0.5;
+                    if sr.running {
+                        let hl = round(left + 2., ry, bw - 4., Block::STEPS_ROW_H - 1., 6.);
+                        fill(p, &hl, &paint(s.ink, a * 0.08));
+                    } else if sr.failed {
+                        let hl = round(left + 2., ry, bw - 4., Block::STEPS_ROW_H - 1., 6.);
+                        fill(p, &hl, &paint(s.danger(), a * 0.14));
+                    }
+                    let ix = left + 15.;
+                    if sr.failed {
+                        let fc = paint(s.danger(), a);
+                        super::line(
+                            p,
+                            &[(ix - 3.5, row_cy - 3.5), (ix + 3.5, row_cy + 3.5)],
+                            1.5,
+                            &fc,
+                        );
+                        super::line(
+                            p,
+                            &[(ix + 3.5, row_cy - 3.5), (ix - 3.5, row_cy + 3.5)],
+                            1.5,
+                            &fc,
+                        );
+                    } else if sr.running {
+                        spinner_at = Some((ix, row_cy));
+                    } else {
+                        let sc = paint(s.success(), a * 0.95);
+                        super::line(
+                            p,
+                            &[
+                                (ix - 4., row_cy),
+                                (ix - 1.2, row_cy + 2.8),
+                                (ix + 4., row_cy - 3.),
+                            ],
+                            1.5,
+                            &sc,
+                        );
+                    }
+                    let dur_text = format_dur(sr.elapsed_ms);
+                    let dur_w = super::widgets::text_width(f, &dur_text, FONT_META);
+                    let dur_x = right - 10. - dur_w;
+                    let verb_col = if sr.failed {
+                        paint(s.danger(), a)
+                    } else {
+                        paint(s.muted(), a)
+                    };
+                    let vw = super::widgets::text_width(f, &sr.verb, FONT_NOTICE);
+                    label_kind_clipped(
+                        p,
+                        f,
+                        &sr.verb,
+                        (left + 28., row_cy + 4.5),
+                        FONT_NOTICE,
+                        FaceKind::Regular,
+                        &verb_col,
+                        vp_clip,
+                    );
+                    let target_x = left + 28. + vw + 7.;
+                    let target_w = (dur_x - target_x - 10.).max(20.);
+                    let (fitted_t, _) =
+                        fitted_kind(f, &sr.target, FONT_META, FaceKind::Mono, target_w);
+                    label_kind_clipped(
+                        p,
+                        f,
+                        &fitted_t,
+                        (target_x, row_cy + 4.),
+                        FONT_META,
+                        FaceKind::Mono,
+                        &paint(s.ink, a * if sr.running { 0.96 } else { 0.88 }),
+                        vp_clip,
+                    );
+                    label_kind_clipped(
+                        p,
+                        f,
+                        &dur_text,
+                        (dur_x, row_cy + 4.),
+                        FONT_META,
+                        FaceKind::Regular,
+                        &paint(s.muted(), a * 0.85),
+                        vp_clip,
+                    );
+                }
+                ctx.steps_targets.push(StepsTarget {
+                    x: left - 2.,
+                    y,
+                    w: bw + 4.,
+                    h: Block::STEPS_HEADER_H,
+                    turn_index: meta.turn_index,
+                });
+            } else if meta.running {
+                // Compact 1-line live activity ticker + clickable step count sub-line.
+                let active = meta
+                    .rows
+                    .iter()
+                    .rev()
+                    .find(|r| r.running)
+                    .or_else(|| meta.rows.last());
+                let row_cy = y + 12.;
+                spinner_at = Some((left + 7., row_cy));
+                if let Some(sr) = active {
+                    let dur_text = format_dur(sr.elapsed_ms);
+                    let dur_w = super::widgets::text_width(f, &dur_text, FONT_NOTICE);
+                    let dur_x = right - 24. - dur_w;
+                    let vw = super::widgets::text_width(f, &sr.verb, FONT_NOTICE);
+                    label_kind_clipped(
+                        p,
+                        f,
+                        &sr.verb,
+                        (left + 21., row_cy + 4.5),
+                        FONT_NOTICE,
+                        FaceKind::Regular,
+                        &paint(s.muted(), a),
+                        vp_clip,
+                    );
+                    let tx = left + 21. + vw + 7.;
+                    let tw = (dur_x - tx - 10.).max(20.);
+                    let (ft, _) = fitted_kind(f, &sr.target, FONT_META, FaceKind::Mono, tw);
+                    label_kind_clipped(
+                        p,
+                        f,
+                        &ft,
+                        (tx, row_cy + 4.),
+                        FONT_META,
+                        FaceKind::Mono,
+                        &paint(s.ink, a * 0.96),
+                        vp_clip,
+                    );
+                    label_kind_clipped(
+                        p,
+                        f,
+                        &dur_text,
+                        (dur_x, row_cy + 4.),
+                        FONT_NOTICE,
+                        FaceKind::Regular,
+                        &paint(s.muted(), a),
+                        vp_clip,
+                    );
+                    waiting_at = Some((right - 14., row_cy + 4.));
+                }
+                let total = meta.rows.len();
+                let done = meta.rows.iter().filter(|r| !r.running).count();
+                let sub = if total <= 1 {
+                    "Step 1 · Show steps".to_owned()
+                } else {
+                    format!("Step {total} · {done} completed")
+                };
+                let sub_col = paint(s.ink, a * if hot { 0.92 } else { 0.56 });
+                let sub_w = super::widgets::text_width(f, &sub, FONT_META);
+                label_kind_clipped(
+                    p,
+                    f,
+                    &sub,
+                    (left + 21., y + 34.),
+                    FONT_META,
+                    FaceKind::Regular,
+                    &sub_col,
+                    vp_clip,
+                );
+                let ax = left + 21. + sub_w + 7.;
+                super::line(
+                    p,
+                    &[(ax, y + 27.5), (ax + 3.2, y + 30.2), (ax, y + 32.9)],
+                    1.3,
+                    &sub_col,
+                );
+                ctx.steps_targets.push(StepsTarget {
+                    x: left,
+                    y,
+                    w: bw,
+                    h: Block::STEPS_COMPACT_H,
+                    turn_index: meta.turn_index,
+                });
+            } else {
+                // Finished collapsed summary pill (`✓ 3 steps · 6s ▸`).
+                let count = meta.rows.len();
+                let pill_text = format!(
+                    "{count} {} · {}",
+                    if count == 1 { "step" } else { "steps" },
+                    format_dur(meta.total_ms)
+                );
+                let tw = super::widgets::text_width(f, &pill_text, FONT_META);
+                let pw = 24. + tw + 16.;
+                let ph = Block::STEPS_PILL_H;
+                let pill = round(left, y, pw, ph, ph / 2.);
+                let base_rgb = if meta.has_failed { s.danger() } else { s.ink };
+                fill(
+                    p,
+                    &pill,
+                    &paint(
+                        base_rgb,
+                        a * if meta.has_failed {
+                            0.14
+                        } else if hot {
+                            0.11
+                        } else {
+                            0.065
+                        },
+                    ),
+                );
+                if border_scale_inner > 0.005 || meta.has_failed {
+                    super::stroke(
+                        p,
+                        &pill,
+                        &paint(
+                            base_rgb,
+                            a * if meta.has_failed {
+                                0.35
+                            } else {
+                                0.14 * border_scale_inner
+                            },
+                        ),
+                        border_w_inner,
+                    );
+                }
+                let iy = y + ph / 2.;
+                let ix = left + 12.;
+                if meta.has_failed {
+                    let fc = paint(s.danger(), a);
+                    super::line(p, &[(ix - 3., iy - 3.), (ix + 3., iy + 3.)], 1.4, &fc);
+                    super::line(p, &[(ix + 3., iy - 3.), (ix - 3., iy + 3.)], 1.4, &fc);
+                } else {
+                    let sc = paint(s.success(), a * 0.92);
+                    super::line(
+                        p,
+                        &[(ix - 3.5, iy), (ix - 1., iy + 2.5), (ix + 3.5, iy - 2.5)],
+                        1.4,
+                        &sc,
+                    );
+                }
+                let tc = paint(s.ink, a * if hot { 0.96 } else { ALPHA_DIM });
+                label_kind_clipped(
+                    p,
+                    f,
+                    &pill_text,
+                    (left + 22., iy + 4.),
+                    FONT_META,
+                    FaceKind::Regular,
+                    &tc,
+                    vp_clip,
+                );
+                let ax = left + 22. + tw + 6.;
+                super::line(
+                    p,
+                    &[(ax, iy - 2.5), (ax + 2.8, iy), (ax, iy + 2.5)],
+                    1.3,
+                    &tc,
+                );
+                ctx.steps_targets.push(StepsTarget {
+                    x: left,
+                    y,
+                    w: pw,
+                    h: ph,
+                    turn_index: meta.turn_index,
+                });
+            }
             continue;
         }
         if matches!(block.kind, Kind::CopyButton | Kind::Error) {
@@ -344,10 +759,10 @@ pub fn draw_grouped(
                 (block_bottom.min(top + view) - (header_y + Block::CODE_HEADER_H).max(top)).max(0.),
             );
             let code_ink = paint(mix(s.surface, s.ink, 0.92), a);
-            let start_row = ((top - (y + Block::CODE_HEADER_H)) / CODE_ROW_H)
+            let start_row = ((top - (y + Block::CODE_HEADER_H)) / code_row_h)
                 .floor()
                 .max(0.) as usize;
-            let visible_rows = ((view / CODE_ROW_H).ceil() as usize).saturating_add(3);
+            let visible_rows = ((view / code_row_h).ceil() as usize).saturating_add(3);
             if code_clip.y1 > code_clip.y0 {
                 for (i, range) in block
                     .code_lines
@@ -356,22 +771,30 @@ pub fn draw_grouped(
                     .skip(start_row)
                     .take(visible_rows)
                 {
-                    let base = y + Block::CODE_HEADER_H + CODE_BASE + i as f32 * CODE_ROW_H;
+                    let base = y + Block::CODE_HEADER_H + CODE_BASE + i as f32 * code_row_h;
                     // At scroll boundaries avoid stray descenders under the header.
                     // Keep partial rows in very short views so every line remains reachable.
-                    if view >= Block::CODE_HEADER_H + 2. * CODE_ROW_H + SPACE_XS
+                    if view >= Block::CODE_HEADER_H + 2. * code_row_h + SPACE_XS
                         && (base - CODE_BASE < code_clip.y0 as f32
-                            || base - CODE_BASE + CODE_ROW_H > code_clip.y1 as f32)
+                            || base - CODE_BASE + code_row_h > code_clip.y1 as f32)
                     {
                         continue;
                     }
                     if let Some(code) = &block.raw_text {
+                        geometry.start_row(block_idx, i, base - CODE_BASE, code_row_h, code_clip);
+                        geometry.span(
+                            f,
+                            left + SPACE_SM,
+                            &code[range.clone()],
+                            FaceKind::Mono,
+                            code_sz,
+                        );
                         label_kind_clipped(
                             p,
                             f,
                             &code[range.clone()],
                             (left + SPACE_SM, base),
-                            FONT_CODE,
+                            code_sz,
                             FaceKind::Mono,
                             &code_ink,
                             code_clip,
@@ -508,8 +931,9 @@ pub fn draw_grouped(
 
         // The clipped shell and text must agree on whether a question is
         // visible, including partial scroll steps and blank multiline rows.
-        let start = ((top - y) / TRANSCRIPT_ROW_H).floor().max(0.) as usize;
-        let visible_rows = ((view / TRANSCRIPT_ROW_H).ceil() as usize).saturating_add(2);
+        let start = ((top - y) / row_h).floor().max(0.) as usize;
+        let visible_rows = ((view / row_h).ceil() as usize).saturating_add(2);
+        let has_quote_header = question && block.row_quotes.first().copied().unwrap_or(false);
         let mut rows = block
             .rows
             .iter()
@@ -517,10 +941,16 @@ pub fn draw_grouped(
             .skip(start)
             .take(visible_rows)
             .filter_map(|(i, row)| {
+                let q_gap = if has_quote_header && i > 0 {
+                    QUESTION_QUOTE_GAP
+                } else {
+                    0.
+                };
                 let base = y
                     + SPACE_XL
                     + if question { QUESTION_PAD_Y } else { 0. }
-                    + i as f32 * TRANSCRIPT_ROW_H;
+                    + i as f32 * row_h
+                    + q_gap;
                 if base < top + 12.
                     || base > top + view - 3.
                     || (question && row.iter().all(|piece| piece.text.trim().is_empty()))
@@ -542,27 +972,40 @@ pub fn draw_grouped(
             let start = y.max(top);
             let h = (y + block.height()).min(top + view) - start;
             if h > 3. {
-                let bubble = round(
-                    x - QUESTION_PAD_X,
-                    start,
-                    block.width + 2. * QUESTION_PAD_X,
-                    h,
-                    RADIUS_PILL.min(h / 2.),
-                );
-                let tint = if s.material.is_some() {
-                    mix(s.surface, s.blue, 0.25)
+                let pad_x = if liquid {
+                    QUESTION_PAD_X + 2.
                 } else {
-                    mix(s.surface, s.ink, 0.14)
+                    QUESTION_PAD_X
                 };
-                fill(p, &bubble, &paint(tint, a));
-                super::stroke(p, &bubble, &paint(s.ink, a * ALPHA_WASH), RULE);
+                let r = (if liquid { 16. } else { RADIUS_PILL }).min(h / 2.);
+                let bx = x - pad_x;
+                let bw = block.width + 2. * pad_x;
+                let bubble = round(bx, start, bw, h, r);
+                if liquid {
+                    fill(p, &bubble, &paint(s.ink, a * 0.075));
+                    let edge_a = a * 0.12 * border_scale;
+                    if edge_a > 0.001 {
+                        super::stroke(p, &bubble, &paint(s.ink, edge_a), border_w);
+                    }
+                } else {
+                    let tint = if s.material.is_some() {
+                        mix(s.surface, s.blue, 0.25)
+                    } else {
+                        mix(s.surface, s.ink, 0.14)
+                    };
+                    fill(p, &bubble, &paint(tint, a));
+                    let edge_a = a * ALPHA_WASH * border_scale;
+                    if edge_a > 0.001 {
+                        super::stroke(p, &bubble, &paint(s.ink, edge_a), border_w);
+                    }
+                }
             }
         }
         let tone = match block.kind {
             Kind::Question => s.ink,
             Kind::Details | Kind::Waiting => s.muted(),
             Kind::Error => s.danger(),
-            Kind::Answer | Kind::CodeBlock | Kind::CopyButton => s.ink,
+            Kind::Answer | Kind::CodeBlock | Kind::CopyButton | Kind::Steps => s.ink,
         };
         let soften_prose = block.kind == Kind::Answer && s.opacity >= GLASS_TEXT_OPACITY;
         let ink = paint(tone, a * if soften_prose { 0.90 } else { 1. });
@@ -607,7 +1050,12 @@ pub fn draw_grouped(
             }
         }
         for (i, row, base) in rows {
-            if block.row_quotes.get(i).copied().unwrap_or(false) {
+            let is_quote_row = block.row_quotes.get(i).copied().unwrap_or(false);
+            if is_quote_row && question {
+                let bar = round(x, base - 13.5, 2.2, 18., 1.1);
+                let bar_color = mix(s.info(), [255, 255, 255], if liquid { 0.16 } else { 0. });
+                fill(p, &bar, &paint(bar_color, a * 0.95));
+            } else if is_quote_row {
                 rect_clipped(
                     p,
                     left,
@@ -618,9 +1066,40 @@ pub fn draw_grouped(
                     vp_clip,
                 );
             }
+            if block.kind != Kind::Waiting {
+                geometry.start_row(block_idx, i, base - 15., TRANSCRIPT_ROW_H, vp_clip);
+            }
             for piece in row {
                 let px = x + piece.x;
-                let (face, size) = span_face(piece.style);
+                let (face, size) = if is_quote_row && question {
+                    (FaceKind::Mono, code_sz)
+                } else {
+                    span_face(piece.style)
+                };
+                if block.kind != Kind::Waiting {
+                    geometry.span(f, px, &piece.text, face, size);
+                }
+                if is_quote_row && question {
+                    let quote_ink = paint(
+                        if liquid {
+                            s.muted()
+                        } else {
+                            mix(s.info(), [255, 255, 255], 0.08)
+                        },
+                        a,
+                    );
+                    label_kind_clipped(
+                        p,
+                        f,
+                        &piece.text,
+                        (px, base),
+                        size,
+                        face,
+                        &quote_ink,
+                        vp_clip,
+                    );
+                    continue;
+                }
                 match piece.style {
                     SpanStyle::Normal | SpanStyle::Bold | SpanStyle::Italic => {
                         label_kind_clipped(
@@ -635,17 +1114,36 @@ pub fn draw_grouped(
                         );
                     }
                     SpanStyle::Code => {
-                        fill(
-                            p,
-                            &round(
-                                px - CODE_PAD,
-                                base - INLINE_ASCENT,
-                                piece.w + CODE_PAD * 2.,
-                                INLINE_HEIGHT,
-                                RADIUS_SM,
-                            ),
-                            &inline_bg,
-                        );
+                        if liquid {
+                            let chip = round(
+                                px - CODE_PAD - 0.5,
+                                base - inline_ascent - 0.5,
+                                piece.w + (CODE_PAD + 0.5) * 2.,
+                                inline_h + 1.0,
+                                5.5,
+                            );
+                            fill(p, &chip, &liquid_inline_bg);
+                            if border_scale > 0.01 {
+                                super::stroke(
+                                    p,
+                                    &chip,
+                                    &liquid_inline_rim,
+                                    (border_w * 0.8).max(0.5),
+                                );
+                            }
+                        } else {
+                            fill(
+                                p,
+                                &round(
+                                    px - CODE_PAD,
+                                    base - inline_ascent,
+                                    piece.w + CODE_PAD * 2.,
+                                    inline_h,
+                                    RADIUS_SM,
+                                ),
+                                &inline_bg,
+                            );
+                        }
                         label_kind_clipped(
                             p,
                             f,
@@ -653,7 +1151,14 @@ pub fn draw_grouped(
                             (px, base),
                             size,
                             face,
-                            &paint(mix(s.surface, s.ink, 0.94), a),
+                            &paint(
+                                if liquid {
+                                    s.ink
+                                } else {
+                                    mix(s.surface, s.ink, 0.94)
+                                },
+                                a,
+                            ),
                             vp_clip,
                         );
                     }
@@ -714,8 +1219,9 @@ pub fn draw_grouped(
             }
         }
     }
+    geometry.highlight(p, ui, a, vp_clip);
     if overflow > 0. {
-        let h = (view * view / ctx.total).max(14.);
+        let h = (view * view / (overflow + view)).max(14.);
         rect_clipped(
             p,
             right + 10.,
@@ -730,45 +1236,80 @@ pub fn draw_grouped(
     let rw = clip_rect.w as usize;
     let rh = clip_rect.h as usize;
     let rx = clip_rect.x as usize;
-    let (mut pixels, mut copy_targets, mut link_targets) = ctx
+    let (mut pixels, mut copy_targets, mut link_targets, mut steps_targets) = ctx
         .cache
         .take()
-        .map(|old| (old.pixels, old.copy_targets, old.link_targets))
+        .map(|old| {
+            (
+                old.pixels,
+                old.copy_targets,
+                old.link_targets,
+                old.steps_targets,
+            )
+        })
         .unwrap_or_default();
     pixels.clear();
     pixels.reserve(rw * rh);
     copy_targets.clone_from(ctx.copy_targets);
     link_targets.clone_from(ctx.link_targets);
+    steps_targets.clone_from(ctx.steps_targets);
     for dy in 0..rh {
         pixels.extend_from_slice(&rows[clip_rect.y as usize + dy][rx..rx + rw]);
     }
     *ctx.cache = Some(TranscriptCache {
+        geometry,
         key: cache_key,
         rect: clip_rect,
         details: b.details,
         waiting_at,
+        spinner_at,
         copy_targets,
         link_targets,
+        steps_targets,
         pixels,
     });
     draw_waiting(p, f, ui, a, right, &ctx);
+    true
 }
 
 fn draw_waiting(p: &mut Pixmap, f: &mut Font, ui: &Ui, a: f32, right: f32, ctx: &DrawContext<'_>) {
+    let s = &ui.style;
+    if let Some((sx, sy)) = ctx.cache.as_ref().and_then(|c| c.spinner_at) {
+        if let Some(ring) = PathBuilder::from_circle(sx, sy, 5.5) {
+            super::stroke(p, &ring, &paint(s.ink, a * 0.22), 1.4);
+        }
+        let mut arc = PathBuilder::new();
+        // `ctx.phase` wraps modulo TAU, so keep an integer multiplier to avoid jumps.
+        let start = ctx.phase as f64;
+        for step in 0..=24 {
+            let ang = start + (step as f64 / 24.) * std::f64::consts::PI * 0.9;
+            let px = sx + (ang.cos() as f32) * 5.5;
+            let py = sy + (ang.sin() as f32) * 5.5;
+            if step == 0 {
+                arc.move_to(px, py);
+            } else {
+                arc.line_to(px, py);
+            }
+        }
+        if let Some(path) = arc.finish() {
+            super::stroke(p, &path, &paint(s.ink, a * 0.92), 1.5);
+        }
+    }
     let Some((x, base)) = ctx.cache.as_ref().and_then(|c| c.waiting_at) else {
         return;
     };
-    let s = &ui.style;
-    let mut sec_buf = [0u8; 21];
-    label(
-        p,
-        f,
-        format_secs(ctx.seconds, &mut sec_buf),
-        right - 36.,
-        base,
-        FONT_NOTICE,
-        &paint(s.muted(), a),
-    );
+    if ctx.cache.as_ref().and_then(|c| c.spinner_at).is_none() {
+        let mut sec_buf = [0u8; 21];
+        label(
+            p,
+            f,
+            format_secs(ctx.seconds, &mut sec_buf),
+            right - 36.,
+            base,
+            FONT_NOTICE,
+            &paint(s.muted(), a),
+        );
+    }
     for dot_i in 0..3 {
         if let Some(dot) = PathBuilder::from_circle(x + dot_i as f32 * 6., base - 4., 1.7) {
             fill(
@@ -960,6 +1501,7 @@ mod tests {
                     cache: &mut None,
                     copy_targets: &mut Vec::new(),
                     link_targets: &mut Vec::new(),
+                    steps_targets: &mut Vec::new(),
                 },
             );
             // Exclude the scrollbar, which is drawn beyond the right edge of the bubble.

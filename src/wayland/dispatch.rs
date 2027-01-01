@@ -317,7 +317,9 @@ impl Dispatch<grab::HyprlandFocusGrabV1, u64> for State {
     ) {
         if *grab_gen == st.focus_gen {
             st.grab_cleared = true;
-            st.dismiss(Instant::now());
+            if st.app.config.close_on_focus_loss {
+                st.dismiss(Instant::now());
+            }
         }
     }
 }

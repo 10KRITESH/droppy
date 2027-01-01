@@ -75,6 +75,33 @@ pub enum Anchor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum HorizontalAnchor {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlassTone {
+    #[default]
+    Neutral,
+    Cool,
+    Warm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    Compact,
+    #[default]
+    Balanced,
+    Airy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PromptAttach {
     #[default]
     None,
@@ -94,6 +121,12 @@ pub const MIN_CORNER_RADIUS: u8 = 16;
 pub const MAX_CORNER_RADIUS: u8 = 32;
 pub const MIN_PANEL_WIDTH: u16 = 420;
 pub const MAX_PANEL_WIDTH: u16 = 580;
+pub const MIN_MAX_HEIGHT: u16 = 160;
+pub const MAX_MAX_HEIGHT: u16 = 340;
+pub const MIN_BORDER_WIDTH: u8 = 5;
+pub const MAX_BORDER_WIDTH: u8 = 20;
+pub const MIN_FONT_SCALE: u8 = 90;
+pub const MAX_FONT_SCALE: u8 = 125;
 pub const MAX_IGNORE_RULES: usize = 64;
 pub const MAX_IGNORE_RULE_BYTES: usize = 128;
 
@@ -174,6 +207,7 @@ pub enum Material {
     Clear,
     Smoke,
     Opal,
+    Liquid,
     Solid,
 }
 
@@ -187,13 +221,32 @@ pub struct Appearance {
     pub corner_radius: u8,
     pub shadow: u8,
     pub border_opacity: u8,
+    /// Outline strength for inner controls (composer, bubble, capsule, chips).
+    pub inner_border_opacity: u8,
+    /// Border stroke width in tenths of a logical pixel (5..=20 -> 0.5..=2.0 px).
+    pub border_width: u8,
+    /// Darkness tint for Liquid Glass (0 = clear light glass, 100 = dark smoked glass).
+    pub tint: u8,
+    pub glass_tone: GlassTone,
+    /// Top-left diagonal glass sheen strength (0..=100).
+    pub sheen: u8,
+    /// Composer well fill strength (0..=100).
+    pub composer_fill: u8,
     pub top_margin: u8,
     pub anchor: Anchor,
+    pub horizontal_anchor: HorizontalAnchor,
     pub panel_width: u16,
+    /// Maximum extra expanded transcript height in logical pixels (160..=340).
+    pub max_height: u16,
+    pub density: Density,
+    /// Text scale percentage (90..=125).
+    pub font_scale: u8,
+    pub show_header_divider: bool,
+    pub show_mascot_glow: bool,
+    pub compact_safety_pill: bool,
     /// Percentage of the base animation speed (0..=200). `reduce_motion` always forces 0.
     pub animation_speed: u8,
     pub follow_ryoku_colors: bool,
-    pub accent: Option<String>,
     pub reduce_motion: bool,
     pub high_contrast: bool,
 }
@@ -207,12 +260,24 @@ impl Default for Appearance {
             corner_radius: 26,
             shadow: 100,
             border_opacity: 100,
+            inner_border_opacity: 100,
+            border_width: 10,
+            tint: 100,
+            glass_tone: GlassTone::Neutral,
+            sheen: 35,
+            composer_fill: 50,
             top_margin: 16,
             anchor: Anchor::Top,
+            horizontal_anchor: HorizontalAnchor::Center,
             panel_width: 520,
+            max_height: 232,
+            density: Density::Balanced,
+            font_scale: 100,
+            show_header_divider: true,
+            show_mascot_glow: true,
+            compact_safety_pill: false,
             animation_speed: 100,
             follow_ryoku_colors: true,
-            accent: None,
             reduce_motion: false,
             high_contrast: false,
         }
@@ -226,12 +291,16 @@ impl Appearance {
             && (MIN_CORNER_RADIUS..=MAX_CORNER_RADIUS).contains(&self.corner_radius)
             && self.shadow <= 100
             && self.border_opacity <= 100
+            && self.inner_border_opacity <= 100
+            && (MIN_BORDER_WIDTH..=MAX_BORDER_WIDTH).contains(&self.border_width)
+            && self.tint <= 100
+            && self.sheen <= 100
+            && self.composer_fill <= 100
             && self.top_margin <= MAX_TOP_MARGIN
             && (MIN_PANEL_WIDTH..=MAX_PANEL_WIDTH).contains(&self.panel_width)
+            && (MIN_MAX_HEIGHT..=MAX_MAX_HEIGHT).contains(&self.max_height)
+            && (MIN_FONT_SCALE..=MAX_FONT_SCALE).contains(&self.font_scale)
             && self.animation_speed <= 200
-            && self.accent.as_deref().is_none_or(|s| {
-                s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|c| c.is_ascii_hexdigit())
-            })
     }
 }
 
@@ -573,6 +642,8 @@ pub struct Config {
     pub notify_on_permission: bool,
     /// Start sessions with --dangerously-skip-permissions enabled.
     pub auto_approve_default: bool,
+    /// Request AGY isolation for new chats, independently of command approvals.
+    pub sandbox_default: bool,
     /// Default screen-capture behavior on open.
     pub screen_capture: ScreenMode,
     /// Capture mode triggered by clicking the composer camera button.
@@ -587,6 +658,10 @@ pub struct Config {
     pub jpeg_quality: u8,
     /// Behavior when pressing Escape during an active task.
     pub escape_mode: EscapeMode,
+    /// Hide the overlay instead of quitting when clicking the × button.
+    pub close_hides: bool,
+    /// Dismiss the overlay when it loses keyboard/pointer focus (disable to allow screenshots).
+    pub close_on_focus_loss: bool,
     /// Minutes before an unanswered approval prompt auto-cancels (2..=30).
     pub permission_timeout_mins: u8,
     /// Downscale captured screenshots wider than this pixel width (640..=3840).
@@ -608,11 +683,12 @@ impl Default for Config {
             new_chat_on_open: false,
             confirm_quit_active: false,
             prewarm_session: true,
-            auto_scroll: true,
+            auto_scroll: false,
             show_tool_activity: true,
             notify_on_finish: false,
             notify_on_permission: false,
             auto_approve_default: false,
+            sandbox_default: false,
             screen_capture: ScreenMode::Manual,
             camera_mode: CameraMode::Full,
             capture_delay_ms: 0,
@@ -620,6 +696,8 @@ impl Default for Config {
             show_attachment_size: true,
             jpeg_quality: 80,
             escape_mode: EscapeMode::Cancel,
+            close_hides: false,
+            close_on_focus_loss: true,
             permission_timeout_mins: 10,
             max_image_width: DEFAULT_IMAGE_WIDTH,
             ignore_windows: PROTECTED.map(str::to_owned).into(),
@@ -811,6 +889,7 @@ mod tests {
         assert_eq!(cfg.screen_capture, ScreenMode::Window);
         assert_eq!(cfg.max_image_width, MAX_IMAGE_WIDTH);
         assert!(!cfg.auto_approve_default);
+        assert!(!cfg.sandbox_default);
         assert!(cfg.is_ignored_window("KeePassXC", ""));
         assert!(cfg.is_ignored_window("MyVault", "Home"));
         assert!(!cfg.is_ignored_window("kitty", "bash"));
@@ -820,19 +899,11 @@ mod tests {
     #[test]
     fn validates_appearance_and_keeps_legacy_style_opt_in() {
         assert!(Config::parse("").unwrap().appearance.is_none());
-        for appearance in [
-            "opacity=101",
-            "blur=65",
-            "accent='1234567'",
-            "accent='#ffffffa'",
-            "accent='#fgff00'",
-            "material='glass'",
-            "opactiy=1",
-        ] {
+        for appearance in ["opacity=101", "blur=65", "material='glass'", "opactiy=1"] {
             let text = format!("auto_approve_default=true\n[appearance]\n{appearance}");
             assert!(Config::parse(&text).is_err());
         }
-        let appearance = Config::parse("[appearance]\naccent='#01fFaD'")
+        let appearance = Config::parse("[appearance]\nmaterial='clear'")
             .unwrap()
             .appearance
             .unwrap();

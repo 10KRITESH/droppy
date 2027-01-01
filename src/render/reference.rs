@@ -3,13 +3,12 @@ use super::{tokens::*, *};
 use crate::config::{Appearance, Material, PromptAttach, QuickPrompt};
 use std::{path::Path as Dir, time::Instant};
 
-fn style(material: Material, width: u16, opacity: u8, accent: Option<&str>, high: bool) -> Style {
+fn style(material: Material, width: u16, opacity: u8, high: bool) -> Style {
     Style::test_default().with_appearance(&Appearance {
         material,
         panel_width: width,
         opacity,
         high_contrast: high,
-        accent: accent.map(str::to_owned),
         follow_ryoku_colors: false,
         reduce_motion: true,
         ..Default::default()
@@ -202,10 +201,10 @@ fn design_reference() {
     let now = Instant::now();
     let data = crate::font::load().unwrap();
     let mut f = Font::new(&data).unwrap();
-    let base = |w| Ui::new(style(Smoke, w, 88, None, false), now);
+    let base = |w| Ui::new(style(Smoke, w, 88, false), now);
     for (name, mat) in [("tokens-dark", Smoke), ("tokens-light", Frost)] {
         let mut p = canvas();
-        specimens(&mut p, &mut f, &style(mat, 520, 100, None, false));
+        specimens(&mut p, &mut f, &style(mat, 520, 100, false));
         p.save_png(dir.join(format!("{name}.png"))).unwrap();
     }
     let mut save = |name: &str, ui: &Ui| shot(dir, name, &mut f, ui, now);
@@ -228,10 +227,10 @@ fn design_reference() {
     ui.auto_approve = true;
     save("elevated", &ui);
     ui.auto_approve = false;
-    ui.sandbox = false;
+    ui.sandbox_requested = false;
     ui.hover = Hit::Sandbox;
     save("unlocked", &ui);
-    ui.sandbox = true;
+    ui.sandbox_requested = true;
     ui.hover = Hit::Sandbox;
     save("hint", &ui);
     ui.style.panel_width = 420.;
@@ -240,16 +239,16 @@ fn design_reference() {
     ui.hover = Hit::None;
     ui.draft.anchor = 12;
     save("selection", &ui);
-    for (name, mat, alpha, accent, hc) in [
-        ("smoke", Smoke, 85, None, false),
-        ("frost", Frost, 90, None, false),
-        ("opal", Opal, 85, Some("#8429db"), false),
-        ("solid", Solid, 40, Some("#ff9155"), false),
-        ("glass-clear-65", Clear, 65, None, false),
-        ("glass-clear-40", Clear, 40, None, false),
-        ("glass-contrast", Clear, 40, None, true),
+    for (name, mat, alpha, hc) in [
+        ("smoke", Smoke, 85, false),
+        ("frost", Frost, 90, false),
+        ("opal", Opal, 85, false),
+        ("solid", Solid, 40, false),
+        ("glass-clear-65", Clear, 65, false),
+        ("glass-clear-40", Clear, 40, false),
+        ("glass-contrast", Clear, 40, true),
     ] {
-        let mut ui = Ui::new(style(mat, 520, alpha, accent, hc), now);
+        let mut ui = Ui::new(style(mat, 520, alpha, hc), now);
         ask(&mut ui, now, "Explain this change.");
         ui.answered("**Summary** · *One* fix for `inline code` and [docs](https://example.org).\n\n> Keep the line readable.\n\n```rust\nlet message = \"Café 日本語 🚀\";\n```".into(),false);
         save(name, &ui);
@@ -382,7 +381,7 @@ fn hidden_layers_have_no_targets_or_cached_composer() {
     let b = layout.draw(&mut p, &mut font, &hidden, now);
     assert_eq!(b.hit(b.x + b.w - CLOSE_RIGHT, TOP + HEADER_CY), Hit::None);
     for w in [420, 520, 580] {
-        let mut ui = Ui::new(style(Material::Smoke, w, 85, None, false), now);
+        let mut ui = Ui::new(style(Material::Smoke, w, 85, false), now);
         ui.set_expanded(now, true);
         ui.quick_prompts.push(QuickPrompt {
             name: "Review".into(),
@@ -440,5 +439,326 @@ fn fitted_labels_preserve_whole_graphemes_and_face_widths() {
                 .sum();
             assert!((used - actual).abs() < 0.001 && used <= width as f32);
         }
+    }
+}
+
+#[test]
+#[ignore = "explicit output directory required for reference PNGs"]
+fn selection_reference() {
+    let out = std::env::var_os("DROPPY_REFERENCE_DIR").unwrap();
+    let dir = Dir::new(&out);
+    std::fs::create_dir_all(dir).unwrap();
+    let now = Instant::now();
+    let data = crate::font::load().unwrap();
+    let mut f = Font::new(&data).unwrap();
+    for (width, mat) in [
+        (420, Material::Smoke),
+        (520, Material::Frost),
+        (580, Material::Smoke),
+    ] {
+        let mut ui = Ui::new(style(mat, width, 95, false), now);
+        ask(&mut ui, now, "What is a cache?");
+        ui.answered("A **cache** keeps frequently used data close by so the next request can skip a slower lookup.".into(),false);
+        let layout = shot(dir, &format!("answer-{width}"), &mut f, &ui, now);
+        let x = (WIDTH - width as u32) as f32 / 2. + 23.;
+        let y = (0..HEIGHT)
+            .map(|i| i as f32)
+            .find(|&y| layout.selection_point(x, y, false).is_some())
+            .unwrap()
+            + 8.;
+        let range = (
+            layout.selection_point(x, y, false).unwrap(),
+            layout.selection_point(x + 250., y, true).unwrap(),
+        );
+        ui.selection = Some(range);
+        ui.selection_menu = Some((x + 250., y));
+        ui.selected_text = Some(layout.selected_text(range));
+        shot(dir, &format!("selection-{width}"), &mut f, &ui, now);
+        ui.quote = ui.selected_text.take();
+        ui.clear_selection();
+        shot(dir, &format!("ask-{width}"), &mut f, &ui, now);
+        ask(&mut ui, now, "Can you give an example?");
+        ui.answered(
+            "Your browser saves a copy of a website’s logo so it can reuse it on the next visit."
+                .into(),
+            false,
+        );
+        shot(dir, &format!("followup-{width}"), &mut f, &ui, now);
+    }
+}
+
+#[test]
+#[ignore = "explicit output directory required for reference PNGs"]
+fn liquid_reference() {
+    let out = std::env::var_os("DROPPY_REFERENCE_DIR").unwrap();
+    let dir = Dir::new(&out);
+    std::fs::create_dir_all(dir).unwrap();
+    let now = Instant::now();
+    let data = crate::font::load().unwrap();
+    let mut f = Font::new(&data).unwrap();
+    let mut ui = Ui::new(style(Material::Liquid, 520, 62, false), now);
+    ui.sandbox_requested = true;
+    ui.picker.active.family = "Helium".into();
+    ui.picker.active.effort = "Low".into();
+    ui.quote = Some("xs[1::2]".into());
+    ask(
+        &mut ui,
+        now,
+        "What would it return if I changed only the step to 3? No tools.",
+    );
+    ui.answered(
+        "`xs[1::3]` returns `[8]`. It starts at index `1` (`8`), and the next index (`1 + 3 = 4`) is past the end of the list.".into(),
+        false,
+    );
+    let mut p = canvas();
+    let mut layout = Layout::default();
+    layout.draw(&mut p, &mut f, &ui, now);
+    // Composite over a dark blue abstract wave wallpaper matching the concept render.
+    let mut out_img = p.clone();
+    for (n, px) in out_img.pixels_mut().iter_mut().enumerate() {
+        let u = (n % WIDTH as usize) as f32 / WIDTH as f32;
+        let v = (n / WIDTH as usize) as f32 / HEIGHT as f32;
+        let wave1 = ((u * 3.2 - v * 2.2 + 0.3).sin() * 0.5 + 0.5).powi(4);
+        let wave2 = ((u * 2.5 + v * 3.1 - 1.1).sin() * 0.5 + 0.5).powi(5);
+        let bg = [
+            (28. + 32. * wave1 + 52. * wave2).min(255.),
+            (40. + 58. * wave1 + 44. * wave2).min(255.),
+            (74. + 82. * wave1 + 96. * wave2).min(255.),
+        ];
+        let a = px.alpha() as f32 / 255.;
+        let ch = |fg: u8, bg_c: f32| (fg as f32 + bg_c * (1. - a)).clamp(0., 255.) as u8;
+        *px = PremultipliedColorU8::from_rgba(
+            ch(px.red(), bg[0]),
+            ch(px.green(), bg[1]),
+            ch(px.blue(), bg[2]),
+            255,
+        )
+        .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+    }
+    out_img.save_png(dir.join("liquid-wave.png")).unwrap();
+    p.save_png(dir.join("liquid-transparent.png")).unwrap();
+    // Also render active send button + hover state + auto-approve check.
+    let mut ui_active = Ui::new(style(Material::Liquid, 520, 62, false), now);
+    ui_active.picker.active.family = "Helium".into();
+    ui_active.picker.active.effort = "Low".into();
+    ui_active.quote = Some("xs[1::2]".into());
+    ask(
+        &mut ui_active,
+        now,
+        "What would it return if I changed only the step to 3? No tools.",
+    );
+    ui_active.answered(
+        "`xs[1::3]` returns `[8]`. It starts at index `1` (`8`), and the next index (`1 + 3 = 4`) is past the end of the list.".into(),
+        false,
+    );
+    ui_active.insert(now, "Explain slicing syntax");
+    let mut p2 = canvas();
+    Layout::default().draw(&mut p2, &mut f, &ui_active, now);
+    for (n, px) in p2.pixels_mut().iter_mut().enumerate() {
+        let u = (n % WIDTH as usize) as f32 / WIDTH as f32;
+        let v = (n / WIDTH as usize) as f32 / HEIGHT as f32;
+        let wave1 = ((u * 3.2 - v * 2.2 + 0.3).sin() * 0.5 + 0.5).powi(4);
+        let wave2 = ((u * 2.5 + v * 3.1 - 1.1).sin() * 0.5 + 0.5).powi(5);
+        let bg = [
+            (28. + 32. * wave1 + 52. * wave2).min(255.),
+            (40. + 58. * wave1 + 44. * wave2).min(255.),
+            (74. + 82. * wave1 + 96. * wave2).min(255.),
+        ];
+        let a = px.alpha() as f32 / 255.;
+        let ch = |fg: u8, bg_c: f32| (fg as f32 + bg_c * (1. - a)).clamp(0., 255.) as u8;
+        *px = PremultipliedColorU8::from_rgba(
+            ch(px.red(), bg[0]),
+            ch(px.green(), bg[1]),
+            ch(px.blue(), bg[2]),
+            255,
+        )
+        .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+    }
+    p2.save_png(dir.join("liquid-active.png")).unwrap();
+    // Light clear tint (no black tint) with subtle border.
+    for (name, tint, border_opacity, opacity) in [
+        ("liquid-clear-light", 0, 35, 52),
+        ("liquid-soft-dark", 100, 35, 58),
+        ("liquid-borderless", 100, 0, 58),
+    ] {
+        let mut s = Style::test_default().with_appearance(&Appearance {
+            material: Material::Liquid,
+            panel_width: 520,
+            opacity,
+            tint,
+            border_opacity,
+            follow_ryoku_colors: false,
+            reduce_motion: true,
+            ..Default::default()
+        });
+        s.speed = 0.;
+        let mut ui_v = Ui::new(s, now);
+        ui_v.sandbox_requested = true;
+        ui_v.picker.active.family = "Helium".into();
+        ui_v.picker.active.effort = "Low".into();
+        ui_v.quote = Some("xs[1::2]".into());
+        ask(
+            &mut ui_v,
+            now,
+            "What would it return if I changed only the step to 3? No tools.",
+        );
+        ui_v.answered(
+            "`xs[1::3]` returns `[8]`. It starts at index `1` (`8`), and the next index (`1 + 3 = 4`) is past the end of the list.".into(),
+            false,
+        );
+        let mut pv = canvas();
+        Layout::default().draw(&mut pv, &mut f, &ui_v, now);
+        for (n, px) in pv.pixels_mut().iter_mut().enumerate() {
+            let u = (n % WIDTH as usize) as f32 / WIDTH as f32;
+            let v = (n / WIDTH as usize) as f32 / HEIGHT as f32;
+            let wave1 = ((u * 3.2 - v * 2.2 + 0.3).sin() * 0.5 + 0.5).powi(4);
+            let wave2 = ((u * 2.5 + v * 3.1 - 1.1).sin() * 0.5 + 0.5).powi(5);
+            let bg = [
+                (28. + 32. * wave1 + 52. * wave2).min(255.),
+                (40. + 58. * wave1 + 44. * wave2).min(255.),
+                (74. + 82. * wave1 + 96. * wave2).min(255.),
+            ];
+            let a = px.alpha() as f32 / 255.;
+            let ch = |fg: u8, bg_c: f32| (fg as f32 + bg_c * (1. - a)).clamp(0., 255.) as u8;
+            *px = PremultipliedColorU8::from_rgba(
+                ch(px.red(), bg[0]),
+                ch(px.green(), bg[1]),
+                ch(px.blue(), bg[2]),
+                255,
+            )
+            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        }
+        pv.save_png(dir.join(format!("{name}.png"))).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "explicit output directory required for reference PNGs"]
+fn tool_activity_reference() {
+    use crate::ui::{ToolStatus, ToolStep};
+    use std::time::Duration;
+    let out = std::env::var_os("DROPPY_REFERENCE_DIR").unwrap();
+    let dir = Dir::new(&out);
+    std::fs::create_dir_all(dir).unwrap();
+    let now = Instant::now();
+    let data = crate::font::load().unwrap();
+    let mut f = Font::new(&data).unwrap();
+    let mut render_silk = |ui: &Ui, path: std::path::PathBuf| {
+        let mut p = canvas();
+        Layout::default().draw(&mut p, &mut f, ui, now);
+        for (n, px) in p.pixels_mut().iter_mut().enumerate() {
+            let x = (n % WIDTH as usize) as f32 / WIDTH as f32;
+            let y = (n / WIDTH as usize) as f32 / HEIGHT as f32;
+            let folds = [
+                0.34 + 0.18 * (x * 3.1 - 0.3).sin() - 0.12 * x,
+                0.56 - 0.22 * (x * 2.8 + 0.7).cos() + 0.08 * (1. - x),
+                0.78 + 0.19 * (x * 3.6 - 1.1).sin() - 0.16 * x,
+            ];
+            let mut bg = [20.0_f32, 24., 30.];
+            for edge in folds {
+                let d = y - edge;
+                let glow = (1. - d.abs() * 4.).max(0.).powi(2);
+                let rim = (1. - d.abs() * 32.).max(0.).powi(2);
+                for i in 0..3 {
+                    let lift =
+                        [64., 72., 88.][i] * glow * 0.42 + [130., 142., 162.][i] * rim * 0.35;
+                    bg[i] = (bg[i] + lift).min(255.);
+                }
+            }
+            let a = px.alpha() as f32 / 255.;
+            let ch = |fg: u8, bg_c: f32| (fg as f32 + bg_c * (1. - a)).clamp(0., 255.) as u8;
+            *px = PremultipliedColorU8::from_rgba(
+                ch(px.red(), bg[0]),
+                ch(px.green(), bg[1]),
+                ch(px.blue(), bg[2]),
+                255,
+            )
+            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        }
+        p.save_png(path).unwrap();
+    };
+    let make_steps = |running: bool, with_fail: bool| {
+        vec![
+            ToolStep {
+                verb: "Read".into(),
+                target: "settings/src/theme.rs".into(),
+                status: ToolStatus::Done,
+                started_at: now - Duration::from_secs(10),
+                elapsed_ms: Some(400),
+            },
+            ToolStep {
+                verb: "Searched".into(),
+                target: "sidebar dot in main.rs".into(),
+                status: ToolStatus::Done,
+                started_at: now - Duration::from_secs(9),
+                elapsed_ms: Some(1100),
+            },
+            ToolStep {
+                verb: if running {
+                    "Running"
+                } else if with_fail {
+                    "Failed"
+                } else {
+                    "Ran"
+                }
+                .into(),
+                target: "cargo test --locked".into(),
+                status: if running {
+                    ToolStatus::Running
+                } else if with_fail {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Done
+                },
+                started_at: now - Duration::from_secs(8),
+                elapsed_ms: (!running).then_some(4500),
+            },
+        ]
+    };
+    let base_style = || {
+        let mut s = Style::test_default().with_appearance(&Appearance {
+            material: Material::Liquid,
+            panel_width: 520,
+            opacity: 58,
+            tint: 100,
+            border_opacity: 40,
+            inner_border_opacity: 75,
+            follow_ryoku_colors: false,
+            reduce_motion: true,
+            ..Default::default()
+        });
+        s.speed = 0.;
+        s
+    };
+    for (name, running, expanded, fail) in [
+        ("steps-running-compact", true, false, false),
+        ("steps-running-expanded", true, true, false),
+        ("steps-done-collapsed", false, false, false),
+        ("steps-done-failed", false, true, true),
+    ] {
+        let mut ui = Ui::new(base_style(), now);
+        ui.sandbox_requested = true;
+        ui.picker.active.family = "Helium".into();
+        ui.picker.active.effort = "Low".into();
+        ask(
+            &mut ui,
+            now,
+            "Run the theme tests and check why the sidebar dot is off",
+        );
+        ui.chat.steps = make_steps(running, fail);
+        ui.chat.steps_expanded = expanded;
+        ui.tool = true;
+        ui.chat.had_tool = true;
+        if !running {
+            ui.answered(
+                if fail {
+                    "Build failed. Want me to inspect the path?".into()
+                } else {
+                    "All contrast checks pass. The muted text uses `#a6acb8` (4.6:1).".into()
+                },
+                false,
+            );
+        }
+        render_silk(&ui, dir.join(format!("{name}.png")));
     }
 }

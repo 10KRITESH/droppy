@@ -1,4 +1,5 @@
 mod approval;
+mod selection;
 #[cfg(test)]
 mod tests;
 
@@ -448,13 +449,13 @@ pub fn quick_picker(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a: f3
 // Keep the consequence visible even in the narrow header. Disabled actions
 // can still be explained by their owner without changing permission policy.
 fn sandbox_hint(ui: &Ui, width: f32) -> &'static str {
-    match (ui.auto_approve, ui.sandbox, width < 205.) {
+    match (ui.auto_approve, ui.sandbox(), width < 205.) {
         (true, _, true) => "Auto keeps it on",
         (true, _, false) => "Turn off auto-approve first",
         (false, true, true) => "Off = no isolation",
         (false, true, false) => "Turn off sandbox · no OS isolation",
-        (false, false, true) => "Off · no isolation",
-        (false, false, false) => "No OS isolation · enable sandbox",
+        (false, false, true) => "Sandbox off",
+        (false, false, false) => "Sandbox off · no OS isolation",
     }
 }
 
@@ -545,7 +546,7 @@ pub fn header(
             label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(s.warning(), t));
         } else if ui.hover == Hit::Sandbox && ui.sandbox_available() {
             let msg = sandbox_hint(ui, notice_w);
-            let color = if ui.sandbox && !ui.auto_approve {
+            let color = if ui.sandbox() && !ui.auto_approve {
                 s.info()
             } else {
                 s.warning()
@@ -554,9 +555,9 @@ pub fn header(
             label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(color, t));
         } else if ui.hover == Hit::AutoApprove && ui.approval_available() {
             let (msg, color) = if ui.auto_approve {
-                ("Use safe mode", s.warning())
+                ("Ask before commands", s.warning())
             } else {
-                ("Skip approvals", s.warning())
+                ("Auto + sandbox", s.warning())
             };
             let (text, _) = fitted(f, msg, FONT_SMALL, notice_w);
             label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(color, t));
@@ -564,11 +565,11 @@ pub fn header(
             let msg = if ui.chat.waiting {
                 "Unavailable while responding"
             } else if ui.turn > 0 && !ui.auto_approve {
-                "Safe mode locked · Ctrl+N for new chat"
+                "Ask first locked · Ctrl+N for new chat"
             } else if matches!(ui.attachment, crate::ui::Attachment::Ready(_)) {
                 "Unavailable with screenshot attached"
             } else {
-                "Safe mode unavailable"
+                "Ask first unavailable"
             };
             let (text, _) = fitted(f, msg, FONT_SMALL, notice_w);
             label(p, f, &text, x, cy + 4., FONT_SMALL, &paint(s.warning(), t));
@@ -650,16 +651,28 @@ pub fn header(
             let chevron = x + w + ew + 13.;
             let d = if ui.picker.open { -1.65 } else { 1.65 };
             if !ui.chat.waiting {
-                line(
-                    p,
-                    &[
-                        (chevron - 3.5, cy - d),
-                        (chevron, cy + d),
-                        (chevron + 3.5, cy - d),
-                    ],
-                    1.5,
-                    &paint(s.muted(), t),
-                );
+                if s.is_liquid() {
+                    let mut tri = PathBuilder::new();
+                    let td = if ui.picker.open { -2.4 } else { 2.4 };
+                    tri.move_to(chevron - 3.6, cy - td * 0.7);
+                    tri.line_to(chevron + 3.6, cy - td * 0.7);
+                    tri.line_to(chevron, cy + td * 1.1);
+                    tri.close();
+                    if let Some(path) = tri.finish() {
+                        fill(p, &path, &paint(s.muted(), t * 0.92));
+                    }
+                } else {
+                    line(
+                        p,
+                        &[
+                            (chevron - 3.5, cy - d),
+                            (chevron, cy + d),
+                            (chevron + 3.5, cy - d),
+                        ],
+                        1.5,
+                        &paint(s.muted(), t),
+                    );
+                }
             }
         } else {
             let max_w = (right_edge - x).max(60.);
@@ -771,29 +784,105 @@ pub fn header(
                 stroke(p, &r, &paint(rgb, t * rim_a), 1.);
             };
 
-            // Compact sandbox padlock capsule sits immediately left of the approval pill.
             let sb_enabled = ui.sandbox_available() && !ui.auto_approve;
             let sb_hot = ui.hover == Hit::Sandbox && sb_enabled;
             let sb_down = sb_hot && ui.pressed == Hit::Sandbox;
-            draw_chip(
-                p,
-                sandbox_x,
-                CHIP_H,
-                !ui.sandbox,
-                sb_enabled,
-                sb_hot,
-                sb_down,
-            );
+            let ap_enabled = ui.approval_available();
+            let ap_hot = ui.hover == Hit::AutoApprove && ap_enabled;
+            let ap_down = ap_hot && ui.pressed == Hit::AutoApprove;
+            let liquid_capsule = s.is_liquid() && !s.contrast;
+
+            if liquid_capsule {
+                // Single unified Apple Liquid Glass capsule holding both lock and approval mode.
+                // Keep the shared frame neutral frosted glass unless auto-approve is active;
+                // an unlocked sandbox highlights only the lock compartment so the capsule
+                // stays calm and unmistakably legible.
+                let cap_x = sandbox_x - 4.;
+                let cap_h = CHIP_H + 2.;
+                let cap_w = (pill_x + pill_w) - cap_x;
+                let cap_y = cy - cap_h / 2.;
+                let cap_r = cap_h / 2.;
+                let cap = round(cap_x, cap_y, cap_w, cap_h, cap_r);
+                let frame_warn = ui.auto_approve;
+                let border_scale = s.inner_border_opacity.clamp(0., 1.);
+                let rim_w = s.border_width.clamp(0.5, 2.0);
+                fill(
+                    p,
+                    &cap,
+                    &paint(
+                        if frame_warn { s.warning() } else { s.ink },
+                        t * if frame_warn { 0.12 } else { 0.06 },
+                    ),
+                );
+                // Per-segment hover/press wash inside the unified capsule.
+                if sb_hot {
+                    let seg = round(
+                        sandbox_x - 2.,
+                        cap_y + 2.,
+                        CHIP_H + 3.,
+                        cap_h - 4.,
+                        cap_r - 2.,
+                    );
+                    fill(
+                        p,
+                        &seg,
+                        &paint(
+                            if ui.sandbox() { s.ink } else { s.warning() },
+                            t * if sb_down { ALPHA_PRESSED } else { ALPHA_WASH },
+                        ),
+                    );
+                }
+                if ap_hot {
+                    let seg = round(pill_x, cap_y + 2., pill_w - 2., cap_h - 4., cap_r - 2.);
+                    fill(
+                        p,
+                        &seg,
+                        &paint(
+                            if ui.auto_approve { s.warning() } else { s.ink },
+                            t * if ap_down { ALPHA_PRESSED } else { ALPHA_WASH },
+                        ),
+                    );
+                }
+                if border_scale > 0.005 || frame_warn {
+                    stroke(
+                        p,
+                        &cap,
+                        &paint(
+                            if frame_warn { s.warning() } else { s.ink },
+                            t * if frame_warn {
+                                0.48
+                            } else {
+                                0.16 * border_scale
+                            },
+                        ),
+                        RULE.max(rim_w * 0.9),
+                    );
+                }
+                // Fine vertical hairline divider separating lock and approval mode.
+                let div_x = (sandbox_x + CHIP_H + 2.).round();
+                rect(p, div_x, cy - 7., RULE, 14., &paint(s.ink, t * 0.14));
+            } else {
+                // Compact sandbox padlock capsule sits immediately left of the approval pill.
+                draw_chip(
+                    p,
+                    sandbox_x,
+                    CHIP_H,
+                    !ui.sandbox(),
+                    sb_enabled,
+                    sb_hot,
+                    sb_down,
+                );
+            }
             let lock_alpha = if !sb_enabled {
                 ALPHA_DISABLED
             } else if sb_down || sb_hot {
                 0.98
-            } else if ui.sandbox {
+            } else if ui.sandbox() {
                 if s.material.is_some() { 0.88 } else { 0.68 }
             } else {
                 0.96
             };
-            let lock_paint = if ui.sandbox {
+            let lock_paint = if ui.sandbox() {
                 paint(s.ink, t * lock_alpha)
             } else {
                 paint(s.warning(), t * lock_alpha)
@@ -805,9 +894,9 @@ pub fn header(
                 p,
                 &body,
                 &paint(
-                    if ui.sandbox { s.ink } else { s.warning() },
+                    if ui.sandbox() { s.ink } else { s.warning() },
                     t * lock_alpha
-                        * if ui.sandbox {
+                        * if ui.sandbox() {
                             ALPHA_SELECTED_FILL
                         } else {
                             0.22
@@ -816,7 +905,7 @@ pub fn header(
             );
             stroke(p, &body, &lock_paint, 1.35);
             let mut shackle = PathBuilder::new();
-            if ui.sandbox {
+            if ui.sandbox() {
                 shackle.move_to(lx - 2.8, cy - 0.6 + shift_y);
                 shackle.line_to(lx - 2.8, cy - 3.6 + shift_y);
                 shackle.cubic_to(
@@ -848,19 +937,18 @@ pub fn header(
                 fill(p, &dot, &lock_paint);
             }
 
-            // Approval mode capsule ("Safe mode" / "Auto-approve").
-            let ap_enabled = ui.approval_available();
-            let ap_hot = ui.hover == Hit::AutoApprove && ap_enabled;
-            let ap_down = ap_hot && ui.pressed == Hit::AutoApprove;
-            draw_chip(
-                p,
-                pill_x,
-                pill_w,
-                ui.auto_approve,
-                ap_enabled,
-                ap_hot,
-                ap_down,
-            );
+            // Approval mode capsule ("Ask first" / "Auto-approve").
+            if !liquid_capsule {
+                draw_chip(
+                    p,
+                    pill_x,
+                    pill_w,
+                    ui.auto_approve,
+                    ap_enabled,
+                    ap_hot,
+                    ap_down,
+                );
+            }
             let ap_shift = if ap_down { 0.5 } else { 0. };
             if ui.auto_approve {
                 let aa = if !ap_enabled { 0.52 } else { 0.98 };
@@ -878,23 +966,25 @@ pub fn header(
                     fill(p, &path, &auto);
                 }
                 let (_, lw) = fitted(f, "Auto-approve", FONT_PILL, badge_w - 22.);
-                let tx = badge_x + 15. + ((badge_w - 22. - lw).max(0.) * 0.5);
-                label(
-                    p,
-                    f,
-                    "Auto-approve",
-                    tx,
-                    cy + 4.2 + ap_shift,
-                    FONT_PILL,
-                    &auto,
-                );
+                if !ui.style.compact_safety_pill {
+                    let tx = badge_x + 15. + ((badge_w - 22. - lw).max(0.) * 0.5);
+                    label(
+                        p,
+                        f,
+                        "Auto-approve",
+                        tx,
+                        cy + 4.2 + ap_shift,
+                        FONT_PILL,
+                        &auto,
+                    );
+                }
             } else {
                 let sa = if !ap_enabled {
-                    ALPHA_DISABLED
+                    if liquid_capsule { 0.72 } else { ALPHA_DISABLED }
                 } else if ap_down || ap_hot {
                     0.96
                 } else if s.material.is_some() {
-                    0.86
+                    0.90
                 } else {
                     0.66
                 };
@@ -952,9 +1042,11 @@ pub fn header(
                     1.2,
                     &safe,
                 );
-                let (_, lw) = fitted(f, "Safe mode", FONT_PILL, badge_w - 22.);
-                let tx = badge_x + 16. + ((badge_w - 22. - lw).max(0.) * 0.5);
-                label(p, f, "Safe mode", tx, cy + 4.2 + ap_shift, FONT_PILL, &safe);
+                let (_, lw) = fitted(f, "Ask first", FONT_PILL, badge_w - 22.);
+                if !ui.style.compact_safety_pill {
+                    let tx = badge_x + 16. + ((badge_w - 22. - lw).max(0.) * 0.5);
+                    label(p, f, "Ask first", tx, cy + 4.2 + ap_shift, FONT_PILL, &safe);
+                }
             }
         } else if ui.provider_local {
             let pill_x = right - 92. - local_pill_w;
@@ -972,15 +1064,27 @@ pub fn header(
             );
         }
         // Subtle hairline divider separating the header from the transcript.
-        if e > motion::CONTENT_START {
-            rect(
-                p,
-                b.x + 18.,
-                TOP + 56.,
-                b.w - 36.,
-                1.,
-                &paint(s.ink, t * ALPHA_HAIRLINE * motion::content_alpha(e)),
-            );
+        if e > motion::CONTENT_START && s.show_header_divider {
+            let ca = motion::content_alpha(e);
+            if s.is_liquid() && !s.contrast {
+                rect(
+                    p,
+                    b.x + 12.,
+                    TOP + 56.,
+                    b.w - 24.,
+                    1.,
+                    &paint(s.ink, t * 0.08 * ca),
+                );
+            } else {
+                rect(
+                    p,
+                    b.x + 18.,
+                    TOP + 56.,
+                    b.w - 36.,
+                    1.,
+                    &paint(s.ink, t * ALPHA_HAIRLINE * ca),
+                );
+            }
         }
     }
     for (hit, x) in [
@@ -1108,13 +1212,42 @@ pub fn send(p: &mut Pixmap, ui: &Ui, b: Bounds, a: f32) {
         (ui.style.ink, ui.style.ink)
     };
     if let Some(circle) = PathBuilder::from_circle(x, y, if down { 14. } else { 16. }) {
-        fill(
-            p,
-            &circle,
-            &paint(shade, a * if active { 1. } else { 0.12 }),
-        );
+        if ui.style.is_liquid() && !ui.style.contrast {
+            let border_scale = ui.style.inner_border_opacity.clamp(0., 1.);
+            fill(
+                p,
+                &circle,
+                &paint(
+                    if active { shade } else { ui.style.ink },
+                    a * if active { 0.94 } else { 0.10 },
+                ),
+            );
+            if border_scale > 0.005 {
+                stroke(
+                    p,
+                    &circle,
+                    &paint(ui.style.ink, a * 0.14 * border_scale),
+                    ui.style.border_width.clamp(0.5, 2.0),
+                );
+            }
+        } else {
+            fill(
+                p,
+                &circle,
+                &paint(shade, a * if active { 1. } else { 0.12 }),
+            );
+        }
     }
-    let ink = paint(fg_rgb, a * if active { 1. } else { 0.55 });
+    let ink = paint(
+        fg_rgb,
+        a * if active {
+            1.
+        } else if ui.style.is_liquid() && !ui.style.contrast {
+            0.76
+        } else {
+            0.55
+        },
+    );
     if ui.chat.waiting {
         fill(p, &round(x - 5., y - 5., 10., 10., 2.3), &ink);
     } else if ui.retry() {
@@ -1160,6 +1293,7 @@ pub fn attachment_chip(p: &mut Pixmap, f: &mut Font, ui: &Ui, b: &mut Bounds, a:
     use crate::ui::{Attachment, HEIGHT, WIDTH};
     use tiny_skia::PremultipliedColorU8;
 
+    selection::selection_controls(p, f, ui, b, a);
     b.chip_rect = None;
     b.chip_clear_rect = None;
     if !ui.attachment.visible() || a <= 0. {

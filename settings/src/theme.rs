@@ -9,11 +9,11 @@ use gpui_kit::{
 pub(crate) const FONT_PX: f32 = 14.;
 pub(crate) const RADIUS_PX: f32 = 8.;
 pub(crate) const HAIRLINE_PX: f32 = 1.;
-pub(crate) const SIDEBAR_REM: f32 = 13.5;
-pub(crate) const CONTENT_REM: f32 = 45.;
-pub(crate) const CHROME_REM: f32 = 3.25;
-pub(crate) const MIN_WINDOW: (f32, f32) = (760., 540.);
-pub(crate) const DEFAULT_WINDOW: (f32, f32) = (1000., 660.);
+pub(crate) const SIDEBAR_REM: f32 = 15.5;
+pub(crate) const CONTENT_REM: f32 = 60.;
+pub(crate) const CHROME_REM: f32 = 3.75;
+pub(crate) const MIN_WINDOW: (f32, f32) = (940., 660.);
+pub(crate) const DEFAULT_WINDOW: (f32, f32) = (1280., 860.);
 
 const TEXT_CONTRAST: f32 = 4.5;
 const CONTROL_CONTRAST: f32 = 3.;
@@ -37,33 +37,34 @@ fn apply(mode: ThemeMode, cx: &mut App, prefs: Preferences) {
         theme.radius = px(RADIUS_PX);
         let c = &mut theme.colors;
         if mode.is_dark() {
-            // Neutral cool-charcoal layers (no saturated navy cast).
-            c.background = hex(0x141517);
-            c.foreground = hex(0xedeff2);
-            c.sidebar = hex(0x101113);
-            c.sidebar_foreground = hex(0xa8aeb8);
-            c.sidebar_accent = hex(0x23262b);
+            // Sculptural monochrome elevation ladder matching Direction 1:
+            // sidebar #0f1013 -> canvas #141518 -> card #1a1b20 -> raised #2a2c34.
+            c.background = hex(0x141518);
+            c.foreground = hex(0xf0f1f5);
+            c.sidebar = hex(0x0f1013);
+            c.sidebar_foreground = hex(0x9ca1ad);
+            c.sidebar_accent = hex(0x23252c);
             c.sidebar_accent_foreground = hex(0xf5f6f8);
-            c.sidebar_border = hex(0x222429);
-            c.sidebar_primary = hex(0xedeff2);
-            c.sidebar_primary_foreground = hex(0x111214);
-            c.group_box = hex(0x1a1c20);
-            c.group_box_foreground = hex(0xedeff2);
-            c.muted = hex(0x1e2025);
-            c.muted_foreground = hex(0x999fab);
-            c.border = hex(0x272a30);
-            // One restrained Pip-derived accent reserved for primary commits and state.
-            c.primary = hex(0x6ab3d6);
-            c.ring = c.primary;
-            c.primary_foreground = hex(0x0d1216);
-            c.primary_hover = hex(0x82c3e2);
-            c.primary_active = hex(0x55a0c4);
-            c.accent = hex(0x25282e);
-            c.accent_foreground = hex(0xedeff2);
-            c.secondary = hex(0x202227);
-            c.secondary_foreground = hex(0xd8dce3);
-            c.secondary_hover = hex(0x282b31);
-            c.secondary_active = hex(0x31353d);
+            c.sidebar_border = hex(0x22242a);
+            c.sidebar_primary = hex(0xe8eaef);
+            c.sidebar_primary_foreground = hex(0x101114);
+            c.group_box = hex(0x1a1b20);
+            c.group_box_foreground = hex(0xf0f1f5);
+            c.muted = hex(0x1e2026);
+            c.muted_foreground = hex(0xa6acb8);
+            c.border = hex(0x262830);
+            // Unified calm silver/off-white accent for sliders, active dots & Apply.
+            c.primary = hex(0xe4e6ec);
+            c.ring = hex(0xcfd3dc);
+            c.primary_foreground = hex(0x111216);
+            c.primary_hover = hex(0xf4f5f8);
+            c.primary_active = hex(0xd0d3db);
+            c.accent = hex(0x252830);
+            c.accent_foreground = hex(0xf0f1f5);
+            c.secondary = hex(0x2a2c34);
+            c.secondary_foreground = hex(0xe4e6ec);
+            c.secondary_hover = hex(0x32353f);
+            c.secondary_active = hex(0x3a3d47);
             c.warning = hex(0xdca95a);
             c.warning_foreground = hex(0x1a1409);
             c.warning_hover = hex(0xe6ba76);
@@ -76,8 +77,8 @@ fn apply(mode: ThemeMode, cx: &mut App, prefs: Preferences) {
             c.success_foreground = hex(0x08160f);
             c.success_hover = hex(0x7cc4a0);
             c.success_active = hex(0x4e9f76);
-            c.info = hex(0x6ab3d6);
-            c.info_foreground = hex(0x0d1216);
+            c.info = hex(0xd0d4de);
+            c.info_foreground = hex(0x111216);
             c.info_hover = c.primary_hover;
             c.info_active = c.primary_active;
         } else {

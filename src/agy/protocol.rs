@@ -243,6 +243,97 @@ fn write_content_summary(objects: &[&Value]) -> Option<String> {
         Some(format!("({total_chars} chars: {preview})"))
     }
 }
+fn tool_info_from_update(update: &Value) -> Option<crate::agy::ToolInfo> {
+    let raw_name = update
+        .get("name")
+        .or_else(|| update.get("tool"))
+        .or_else(|| update.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let title = update
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let lower = raw_name.to_ascii_lowercase();
+    let verb = if lower.contains("read") || lower.contains("view") {
+        "Read"
+    } else if lower.contains("edit") || lower.contains("replace") {
+        "Edited"
+    } else if lower.contains("write") || lower.contains("create") {
+        "Wrote"
+    } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
+        "Searched"
+    } else if lower.contains("command") || lower.contains("bash") || lower.contains("exec") {
+        "Ran"
+    } else if lower.contains("fetch") || lower.contains("url") {
+        "Fetched"
+    } else if !title.is_empty() {
+        let tl = title.to_ascii_lowercase();
+        if tl.starts_with("read") {
+            "Read"
+        } else if tl.starts_with("edit") || tl.starts_with("update") {
+            "Edited"
+        } else if tl.starts_with("run") || tl.starts_with("exec") {
+            "Ran"
+        } else if tl.starts_with("search") || tl.starts_with("find") || tl.starts_with("grep") {
+            "Searched"
+        } else if tl.starts_with("write") || tl.starts_with("create") {
+            "Wrote"
+        } else {
+            "Used"
+        }
+    } else if !raw_name.is_empty() {
+        "Used"
+    } else {
+        return None;
+    };
+    let args = update.get("args").unwrap_or(&Value::Null);
+    let raw = update.get("rawInput").unwrap_or(&Value::Null);
+    let target = if lower.contains("command") || verb == "Ran" {
+        lookup(&[args, raw], &["CommandLine", "commandLine", "command"])
+    } else {
+        lookup(
+            &[args, raw],
+            &[
+                "TargetFile",
+                "AbsolutePath",
+                "Path",
+                "path",
+                "file_path",
+                "filePath",
+                "Pattern",
+                "pattern",
+                "Query",
+                "query",
+                "Url",
+                "url",
+                "CommandLine",
+                "commandLine",
+                "command",
+            ],
+        )
+    }
+    .or_else(|| (!title.is_empty()).then_some(title))
+    .or_else(|| (!raw_name.is_empty()).then_some(raw_name))?;
+    // Keep only the basename when displaying long absolute paths so narrow overlays stay readable.
+    let compact = if target.starts_with('/') && !target.contains(' ') {
+        let mut parts = target.rsplit('/').filter(|p| !p.is_empty());
+        match (parts.next(), parts.next()) {
+            (Some(file), Some(dir)) => format!("{dir}/{file}"),
+            (Some(file), None) => file.to_owned(),
+            _ => target.to_owned(),
+        }
+    } else {
+        target.to_owned()
+    };
+    Some(crate::agy::ToolInfo {
+        verb: verb.into(),
+        target: clean_text(&compact, 48),
+    })
+}
+
 fn describe_tool(tool_call: &Value) -> (String, String, Option<usize>) {
     let name = tool_call["name"].as_str().unwrap_or("").trim();
     let title = match name {
@@ -832,7 +923,17 @@ impl Protocol {
                 match msg.params.get_mut("update").map(Value::take) {
                     Some(update) => {
                         let kind = update.get("sessionUpdate").and_then(Value::as_str);
-                        if matches!(kind, Some("agent_message_chunk" | "tool_call")) {
+                        if kind == Some("tool_call_update") {
+                            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+                            if matches!(status, "failed" | "error") {
+                                events.push(Event::ToolFailed);
+                            }
+                        } else if matches!(kind, Some("agent_message_chunk" | "tool_call")) {
+                            let tool_info = if kind == Some("tool_call") {
+                                tool_info_from_update(&update)
+                            } else {
+                                None
+                            };
                             match serde_json::from_value::<Update>(update) {
                                 Ok(Update::AgentMessageChunk {
                                     content: Content::Text { text },
@@ -840,7 +941,12 @@ impl Protocol {
                                     self.saw_text = true;
                                     events.push(Event::Delta(text));
                                 }
-                                Ok(Update::ToolCall) => events.push(Event::Tool),
+                                Ok(Update::ToolCall) => {
+                                    events.push(Event::Tool);
+                                    if let Some(info) = tool_info {
+                                        events.push(Event::ToolInfo(info));
+                                    }
+                                }
                                 Ok(_) => {}
                                 Err(_) => crate::log::line("acp: ignored malformed session/update"),
                             }

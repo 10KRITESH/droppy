@@ -98,11 +98,27 @@ fn layer_anchor(anchor: crate::config::Anchor) -> layer::Anchor {
     }
 }
 
+fn horizontal_layer_anchor(anchor: crate::config::HorizontalAnchor) -> layer::Anchor {
+    match anchor {
+        crate::config::HorizontalAnchor::Left => layer::Anchor::Left,
+        crate::config::HorizontalAnchor::Center => layer::Anchor::empty(),
+        crate::config::HorizontalAnchor::Right => layer::Anchor::Right,
+    }
+}
+
 fn placement_margins(margin: i32, anchor: crate::config::Anchor) -> (i32, i32) {
     match anchor {
         crate::config::Anchor::Top => (margin, 0),
         crate::config::Anchor::Center => (0, 0),
         crate::config::Anchor::Bottom => (0, margin),
+    }
+}
+
+fn horizontal_margins(margin: i32, anchor: crate::config::HorizontalAnchor) -> (i32, i32) {
+    match anchor {
+        crate::config::HorizontalAnchor::Left => (margin, 0),
+        crate::config::HorizontalAnchor::Center => (0, 0),
+        crate::config::HorizontalAnchor::Right => (0, margin),
     }
 }
 
@@ -114,6 +130,7 @@ impl View {
         q: &QueueHandle<State>,
         margin_top: i32,
         anchor: crate::config::Anchor,
+        horizontal_anchor: crate::config::HorizontalAnchor,
     ) -> Result<Self> {
         let fd = memfd_create(
             "droppy-pixels",
@@ -151,11 +168,12 @@ impl View {
             (),
         );
         let (top, bottom) = placement_margins(margin_top, anchor);
-        panel.set_anchor(layer_anchor(anchor));
+        let (left, right) = horizontal_margins(margin_top, horizontal_anchor);
+        panel.set_anchor(layer_anchor(anchor) | horizontal_layer_anchor(horizontal_anchor));
         panel.set_exclusive_zone(-1);
         panel.set_keyboard_interactivity(layer::KeyboardInteractivity::Exclusive);
         panel.set_size(WIDTH, HEIGHT);
-        panel.set_margin(top, 0, bottom, 0);
+        panel.set_margin(top, right, bottom, left);
         surface.commit();
         Ok(Self {
             surface,
@@ -165,10 +183,17 @@ impl View {
             changes: BufferChanges::default(),
         })
     }
-    pub fn set_placement(&self, margin_top: i32, anchor: crate::config::Anchor) {
+    pub fn set_placement(
+        &self,
+        margin_top: i32,
+        anchor: crate::config::Anchor,
+        horizontal_anchor: crate::config::HorizontalAnchor,
+    ) {
         let (top, bottom) = placement_margins(margin_top, anchor);
-        self.panel.set_anchor(layer_anchor(anchor));
-        self.panel.set_margin(top, 0, bottom, 0);
+        let (left, right) = horizontal_margins(margin_top, horizontal_anchor);
+        self.panel
+            .set_anchor(layer_anchor(anchor) | horizontal_layer_anchor(horizontal_anchor));
+        self.panel.set_margin(top, right, bottom, left);
         self.surface.commit();
     }
 }

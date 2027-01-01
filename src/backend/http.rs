@@ -1,5 +1,5 @@
 // Streaming HTTP SSE client via `curl -K -` (no keys in argv, no new crates).
-use super::{ChatRole, ChatTurn, EventTx, TURN_TIMEOUT, resolve_api_key};
+use super::{ChatRole, ChatTurn, EventTx, REPLY_STYLE, TURN_TIMEOUT, resolve_api_key};
 use crate::{
     agy::Event,
     config::{ProviderConfig, ProviderKind, is_loopback_endpoint, validate_endpoint_url},
@@ -389,6 +389,8 @@ struct Request<'a> {
     model: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<&'static str>,
     stream: bool,
     messages: Vec<Message<'a>>,
 }
@@ -434,7 +436,13 @@ fn append_request(
     prompt: &str,
     image: Option<&str>,
 ) -> Result<()> {
-    let mut messages = Vec::with_capacity(history.len() + 1);
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    if !anthropic {
+        messages.push(Message {
+            role: "system",
+            content: Content::Plain(REPLY_STYLE),
+        });
+    }
     for turn in history {
         let role = match turn.role {
             ChatRole::User => "user",
@@ -472,6 +480,7 @@ fn append_request(
     let request = Request {
         model,
         max_tokens: anthropic.then_some(4096),
+        system: anthropic.then_some(REPLY_STYLE),
         stream: true,
         messages,
     };
@@ -1170,11 +1179,23 @@ mod tests {
                     body.get("model").and_then(Value::as_str),
                     image.map(|_| "demo")
                 );
-                assert_eq!(body["messages"][0]["role"], "user");
-                assert_eq!(body["messages"][1]["role"], "assistant");
-                assert_eq!(body["messages"][1]["content"], "reply");
-                assert_eq!(body["messages"][2]["role"], "user");
-                let content = &body["messages"][2]["content"];
+                let messages = body["messages"].as_array().unwrap();
+                let turns = if anthropic {
+                    assert_eq!(body["system"], REPLY_STYLE);
+                    &messages[..]
+                } else {
+                    assert!(body.get("system").is_none());
+                    assert_eq!(messages[0]["role"], "system");
+                    assert_eq!(messages[0]["content"], REPLY_STYLE);
+                    &messages[1..]
+                };
+                assert_eq!(turns.len(), 3);
+                assert_eq!(turns[0]["role"], "user");
+                assert_eq!(turns[0]["content"], "first");
+                assert_eq!(turns[1]["role"], "assistant");
+                assert_eq!(turns[1]["content"], "reply");
+                assert_eq!(turns[2]["role"], "user");
+                let content = &turns[2]["content"];
                 match image {
                     None => assert_eq!(content, prompt),
                     Some(data) if anthropic => {

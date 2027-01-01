@@ -141,7 +141,6 @@ impl Settings {
         let state = &self.inputs.sliders[id as usize];
         let value = state.read(cx).value().start();
         let default_val = id.default_value();
-        let unit = id.unit();
         let can_reset = !disabled && (value - default_val).abs() >= 0.5;
         let theme = cx.theme();
 
@@ -197,7 +196,7 @@ impl Settings {
                     } else {
                         theme.foreground
                     })
-                    .child(format!("{value:.0} {unit}")),
+                    .child(id.format_value(value)),
             );
         if can_reset {
             right = right.child(
@@ -206,7 +205,7 @@ impl Settings {
                     .xsmall()
                     .icon(Icon::new(IconName::RotateCcw).small())
                     .accessibility_label(format!("Reset {label}"))
-                    .tooltip(format!("Reset to {default_val:.0} {unit}"))
+                    .tooltip(format!("Reset to {}", id.format_value(default_val)))
                     .on_click(cx.listener(move |s, _, window, cx| {
                         s.reset_slider(id, window, cx);
                     })),
@@ -299,7 +298,7 @@ impl Settings {
                                 .child(self.toggle_row(
                                     "auto-scroll",
                                     "Auto-scroll while streaming",
-                                    "Follows new response lines as they arrive.",
+                                    "Off keeps your reading position. Turn on to follow the latest line.",
                                     cfg.auto_scroll,
                                     |s, v| s.draft.auto_scroll = v,
                                     cx,
@@ -665,7 +664,7 @@ impl Settings {
             || !c.warn_region_capture
             || c.notify_on_finish
             || c.notify_on_permission
-            || !c.auto_scroll
+            || c.auto_scroll
         {
             return None;
         }
@@ -709,7 +708,7 @@ impl Settings {
                 self.draft.new_chat_on_open = false;
                 self.draft.confirm_quit_active = true;
                 self.draft.prewarm_session = true;
-                self.draft.auto_scroll = true;
+                self.draft.auto_scroll = false;
                 self.draft.show_tool_activity = true;
                 self.draft.screen_capture = ScreenMode::Manual;
                 self.draft.capture_delay_ms = 0;
@@ -724,7 +723,7 @@ impl Settings {
                 self.draft.new_chat_on_open = true;
                 self.draft.confirm_quit_active = false;
                 self.draft.prewarm_session = true;
-                self.draft.auto_scroll = true;
+                self.draft.auto_scroll = false;
                 self.draft.show_tool_activity = false;
                 self.draft.screen_capture = ScreenMode::Manual;
                 self.draft.capture_delay_ms = 0;
@@ -739,7 +738,7 @@ impl Settings {
                 self.draft.new_chat_on_open = true;
                 self.draft.confirm_quit_active = true;
                 self.draft.prewarm_session = false;
-                self.draft.auto_scroll = true;
+                self.draft.auto_scroll = false;
                 self.draft.show_tool_activity = true;
                 self.draft.screen_capture = ScreenMode::Manual;
                 self.draft.camera_mode = CameraMode::Region;
@@ -876,6 +875,18 @@ impl Settings {
 
         let session_group =
             SurfaceGroup::new()
+                .when_some(
+                    status.filter(|_| running).and_then(|s| s.sandbox),
+                    |group, enabled| {
+                        group
+                            .child(form_row().child("AGY sandbox").child(if enabled {
+                                "On"
+                            } else {
+                                "Off"
+                            }))
+                            .child(divider(cx))
+                    },
+                )
                 .child(
                     form_row()
                         .child(
@@ -1074,9 +1085,18 @@ impl Settings {
 
         let mut approvals = SurfaceGroup::new()
             .child(self.toggle_row(
+                "sandbox-default",
+                "Sandbox new AGY chats",
+                "Off by default. Auto-approval and screenshot turns require sandboxing.",
+                cfg.sandbox_default,
+                |s, v| s.draft.sandbox_default = v,
+                cx,
+            ))
+            .child(divider(cx))
+            .child(self.toggle_row(
                 "auto-approve-default",
                 "Auto-approve on startup",
-                "AGY only. Safe mode prompts before commands. Changes apply on restart.",
+                "AGY only. Skips command prompts and enables sandboxing on restart.",
                 cfg.auto_approve_default,
                 |s, v| s.draft.auto_approve_default = v,
                 cx,

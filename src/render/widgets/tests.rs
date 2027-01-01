@@ -274,7 +274,7 @@ fn sandbox_consequence_fits_the_narrowest_header() {
     let mut ui = Ui::new(crate::ui::Style::test_default(), std::time::Instant::now());
     for (auto, sandbox) in [(true, true), (false, true), (false, false)] {
         ui.auto_approve = auto;
-        ui.sandbox = sandbox;
+        ui.sandbox_requested = sandbox;
         for width in [420., 520., 580.] {
             let mut b = Bounds::with_panel_width(1., 1., width);
             b.auto_approve = auto;

@@ -67,6 +67,7 @@ struct State {
     pressed_send: Option<(bool, u64, String)>,
     pressed_link: Option<(std::sync::Arc<str>, u64)>,
     pressed_approval: Option<(u64, Hit)>,
+    selection_scroll_at: Instant,
     scroll_accum: f64,
     saw_value120: bool,
     pending_axis: Option<f64>,
@@ -127,12 +128,23 @@ fn configured_anchor(config: &crate::config::Config) -> crate::config::Anchor {
         .map_or(crate::config::Anchor::Top, |a| a.anchor)
 }
 
+fn configured_horizontal_anchor(config: &crate::config::Config) -> crate::config::HorizontalAnchor {
+    config
+        .appearance
+        .as_ref()
+        .map_or(crate::config::HorizontalAnchor::Center, |a| {
+            a.horizontal_anchor
+        })
+}
+
 fn apply_initial_config(
     app: &mut crate::app::App,
     config: crate::config::Config,
     reason: Option<&'static str>,
 ) {
     app.config = config;
+    app.ui.invalid_config = reason.is_some();
+    app.ui.sandbox_requested = app.config.sandbox_default;
     app.ui.quick_prompts = app.config.quick_prompts.clone();
     app.apply_ui_prefs();
     app.set_approval(app.config.auto_approve_default);
@@ -193,7 +205,12 @@ impl CompositorSession {
         ))
     }
 
-    fn create_view(&self, margin_top: i32, anchor: crate::config::Anchor) -> Result<View> {
+    fn create_view(
+        &self,
+        margin_top: i32,
+        anchor: crate::config::Anchor,
+        horizontal_anchor: crate::config::HorizontalAnchor,
+    ) -> Result<View> {
         View::new(
             &self.shm,
             &self.comp,
@@ -201,6 +218,7 @@ impl CompositorSession {
             &self.q,
             margin_top,
             anchor,
+            horizontal_anchor,
         )
     }
 
@@ -208,6 +226,7 @@ impl CompositorSession {
         match self.create_view(
             configured_top_margin(&st.app.config),
             configured_anchor(&st.app.config),
+            configured_horizontal_anchor(&st.app.config),
         ) {
             Ok(recreated) => {
                 self.view = Some(recreated);
@@ -420,6 +439,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let initial_config = loaded_config.unwrap_or_default();
     let initial_top_margin = configured_top_margin(&initial_config);
     let initial_anchor = configured_anchor(&initial_config);
+    let initial_h_anchor = configured_horizontal_anchor(&initial_config);
     let initial_capture_req = capture_request(cmd, &initial_config, initial_config_ok);
     let mut starting = initial_capture_req.is_some();
     let mut capture: Option<crate::worker::Worker<crate::capture::CaptureOutcome>> = None;
@@ -427,7 +447,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let mut capture_is_region = false;
     initial_session.view = initial_capture_req
         .is_none()
-        .then(|| initial_session.create_view(initial_top_margin, initial_anchor))
+        .then(|| initial_session.create_view(initial_top_margin, initial_anchor, initial_h_anchor))
         .transpose()?;
     flush_wayland(&initial_session.queue)?;
     let data = font::load()?;
@@ -633,8 +653,15 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 }
                 let waiting_empty = s.view.is_some()
                     && st.app.ui.chat.waiting
-                    && st.app.ui.chat.answer.is_empty()
-                    && st.app.ui.expanded();
+                    && st.app.ui.expanded()
+                    && (st.app.ui.chat.answer.is_empty()
+                        || st
+                            .app
+                            .ui
+                            .chat
+                            .steps
+                            .iter()
+                            .any(|step| step.status == crate::ui::ToolStatus::Running));
                 let timeout =
                     st.poll_timeout(s.view.is_some(), ipc_server.pending(), waiting_empty);
                 match poll(&mut fds[..nfds], timeout.as_ref()) {
@@ -655,17 +682,19 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     let prev_placement = (
                         configured_top_margin(&st.app.config),
                         configured_anchor(&st.app.config),
+                        configured_horizontal_anchor(&st.app.config),
                     );
                     ipc_server
                         .poll_commands(|incoming| st.handle_ipc(incoming, view_present, capturing));
                     let next_placement = (
                         configured_top_margin(&st.app.config),
                         configured_anchor(&st.app.config),
+                        configured_horizontal_anchor(&st.app.config),
                     );
                     if next_placement != prev_placement
                         && let Some(ref v) = s.view
                     {
-                        v.set_placement(next_placement.0, next_placement.1);
+                        v.set_placement(next_placement.0, next_placement.1, next_placement.2);
                     }
                 }
                 if s.view.is_none()
@@ -741,6 +770,9 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
 
 impl State {
     pub(super) fn reset_pointer_interaction(&mut self) {
+        if self.app.ui.selected_text.is_none() {
+            self.app.ui.clear_selection();
+        }
         self.scroll_accum = 0.;
         self.devices.serial = None;
         self.pointer = (-1., -1.);
@@ -785,6 +817,10 @@ impl State {
                 self.app.ui.copied_block = Some(live);
                 self.app.ui.copied_block_idx = block_idx;
                 self.app.copied_at = Some(now);
+                self.app.dirty = true;
+            }
+            Some(CopyOutcome::Done(Action::Selection)) => {
+                self.app.ui.notify("Selection copied");
                 self.app.dirty = true;
             }
             Some(CopyOutcome::Failed) => {
@@ -836,6 +872,7 @@ impl State {
             pressed_send: None,
             pressed_link: None,
             pressed_approval: None,
+            selection_scroll_at: Instant::now(),
             scroll_accum: 0.,
             saw_value120: false,
             pending_axis: None,

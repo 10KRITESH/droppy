@@ -39,7 +39,7 @@ Measured on Linux (`x86_64`, release build):
 - **Companion settings app** — Standalone `droppy-settings` GUI (`Ctrl + ,` or `droppy --settings`) with live preview, provider setup, OS keyring UI, quick prompts, and diagnostics.
 - **Privacy-aware screen capture** — Manual by default (`screen_capture = "manual"`), with focused-output, window, or region capture (`zwlr_screencopy_manager_v1`, `grim`/`slurp` fallback), Hyprland private-window checks, and a removable thumbnail chip.
 - **Rich transcript** — Markdown rendering, fenced code blocks with **Copy**, clickable HTTPS links, error **Details**, prompt history, and draft undo/redo.
-- **Security by default** — Safe mode enabled by default, AGY `--sandbox`, rejected `terminal/*` RPC calls (`-32601`), session-scoped **Always allow** grants, OS keyring storage via `secret-tool`, and `curl -q -g -K -` with HTTPS enforcement for remote endpoints.
+- **Command approvals** — Ask first by default, optional AGY sandbox, rejected `terminal/*` RPC calls (`-32601`), session-scoped **Always allow** grants, OS keyring storage via `secret-tool`, and `curl -q -g -K -` with HTTPS enforcement for remote endpoints.
 
 ---
 
@@ -83,12 +83,20 @@ User config (`~/.config/droppy`) and state (`~/.local/state/droppy`) are preserv
 
 ---
 
+## Reading and quoting replies
+
+Replies default to one or two sentences or a few bullets. Ask for more detail when needed. The view stays in place as replies grow. Enable **Auto-scroll while streaming** to follow the last line.
+
+Drag over text in a reply, including earlier messages, to select it. Drag past the top or bottom to scroll. **Ask** attaches the selection as a quote (up to 16 KiB) and keeps your current draft. Type a question and press Enter to send. Click **×** to remove the quote. Press Escape to clear an active selection.
+
 ## Configuration
 
 Edit settings visually with `droppy --settings` (`Ctrl + ,`), or modify `~/.config/droppy/config.toml`:
 
 ```toml
+auto_scroll = false            # opt in to following the latest line
 auto_approve_default = false
+sandbox_default = false         # AGY, applied to new chats
 screen_capture = "manual"      # "auto" | "window" | "manual"
 camera_mode = "full"           # "full" | "window" | "region"
 escape_mode = "cancel"         # "cancel" | "hide"
@@ -136,7 +144,9 @@ Invalid or unreadable configs fall back to safe mode (disabling automatic captur
 | `Ctrl + M` | Open model & reasoning picker |
 | `Ctrl + P` | Open saved quick prompts |
 | `Ctrl + Shift + S` / `R` / `X` | Full capture / region capture / dismiss screenshot |
-| `Ctrl + C` / `Shift + C` / `X` / `V` | Copy selection / copy latest / cut / paste |
+| Drag across a reply | Highlight text, then choose **Copy** or **Ask** |
+| `Ctrl + C` / `Ctrl + Shift + C` | Copy selection / copy the whole latest reply |
+| `Ctrl + X` / `Ctrl + V` | Cut / paste in the composer |
 | `Ctrl + Z` / `Shift + Z` | Undo / redo draft |
 | `↑` / `↓` at row edge | Browse prompt history |
 | `Page Up` / `Page Down` / wheel | Scroll transcript |
@@ -149,7 +159,8 @@ Invalid or unreadable configs fall back to safe mode (disabling automatic captur
 
 ## Security Notes
 
-- **Safe mode is default.** AGY verifies `--sandbox` availability via `agy acp --help` before launching with sandboxing and rejects client `terminal/*` RPC calls (`-32601`). Manual disabling of `--sandbox` is blocked whenever auto-approval is on, a screenshot is attached, or a conversation has already started. One-time **Allow** / **Deny** strictly send `allow_once` / `reject_once`; **Always allow** is scoped to the exact tool name and canonical input for the current session.
+- **Ask first is the default.** Ordinary AGY chats start without OS sandboxing. Command approval prompts still apply. Use **Settings → Privacy → Sandbox new AGY chats** to change the default, or the padlock for the current chat. A settings reload preserves the current chat. Press Ctrl+N to use the saved default. Auto-approval, screenshot submission and invalid configuration require sandboxing. After a protected turn, sandboxing stays on for that chat. `droppy --status` reports the AGY sandbox choice separately from `auto_approve`.
+- **Sandbox checks.** Droppy verifies `--sandbox` availability via `agy acp --help` before launching with sandboxing and rejects client `terminal/*` RPC calls (`-32601`). Manual disabling of `--sandbox` is blocked whenever auto-approval is on, a screenshot is attached, or a conversation has already started. One-time **Allow** / **Deny** strictly send `allow_once` / `reject_once`; **Always allow** is scoped to the exact tool name and canonical input for the current session.
 - **Approval details** truncate upstream payloads with exact char counts, use `… [more]` for local expandable overflow (`Page Up`/`Page Down` when multi-page), and preserve multiline review boundaries.
 - **Pi** runs isolated (`--no-tools`, `--no-extensions`, `--no-mcp`, `--no-skills`, `--no-context-files`, `--no-approve`, `current_dir("/")`).
 - **OpenCode, Codex, and Claude** never receive auto-approve flags.

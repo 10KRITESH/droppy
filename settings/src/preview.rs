@@ -92,6 +92,7 @@ pub struct OverlayStatus {
     pub state: OverlayState,
     pub running: bool,
     pub auto_approve: bool,
+    pub sandbox: Option<bool>,
     pub waiting: bool,
     pub active_grants: usize,
     pub provider: Option<crate::config::ProviderKind>,
@@ -125,6 +126,7 @@ fn parse_overlay_status(bytes: &[u8]) -> OverlayStatus {
     OverlayStatus {
         state: OverlayState::Running,
         running: true,
+        sandbox: v.get("sandbox").and_then(serde_json::Value::as_bool),
         auto_approve: v
             .get("auto_approve")
             .and_then(serde_json::Value::as_bool)
@@ -511,6 +513,14 @@ mod tests {
         assert_eq!(legacy.state, OverlayState::Running);
         assert!(legacy.running);
         assert_eq!(legacy.provider, None);
+        assert_eq!(legacy.sandbox, None);
+        for enabled in [true, false] {
+            let json = serde_json::json!({"status":"running","provider":"agy","sandbox":enabled});
+            assert_eq!(
+                parse_overlay_status(json.to_string().as_bytes()).sandbox,
+                Some(enabled)
+            );
+        }
         assert_eq!(legacy.model.as_deref(), Some("gemini-helium-low"));
 
         let stopped = parse_overlay_status(br#"{"status":"not_running"}"#);

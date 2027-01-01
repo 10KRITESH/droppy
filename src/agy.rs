@@ -144,8 +144,28 @@ fn verify_sandbox_capability(bin_path: &Path) -> Result<()> {
     let mut cmd = Command::new(bin_path);
     filter_env(&mut cmd);
     cmd.args(["acp", "--help"]);
-    let out = run_stdout_bounded(cmd, 64 * 1024, Duration::from_secs(3))
-        .context("Failed to probe AGY sandbox capability (agy acp --help)")?;
+    // AGY versions print help on either stream. Merge only this probe,
+    // leaving protocol, model discovery and secret-bearing output separate.
+    let (reader, writer) = io::pipe()?;
+    let child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .spawn()?;
+    drop(cmd);
+    let (out, status) = read_bounded(
+        child,
+        reader,
+        64 * 1024,
+        Duration::from_secs(3),
+        None,
+        false,
+    )
+    .context("Failed to probe AGY sandbox capability (agy acp --help)")?;
+    if !status.success() {
+        bail!("AGY sandbox capability probe exited with {status}");
+    }
     let text = String::from_utf8_lossy(&out);
     let ok = help_advertises_sandbox(&text);
     if let Ok(mut guard) = cache.lock() {
@@ -332,13 +352,25 @@ fn collect_stdout_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut stdout = match child.stdout.take() {
+    let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
             terminate_group(child, false);
             bail!("Missing command stdout");
         }
     };
+    read_bounded(child, stdout, limit, timeout, cancel, wipe_on_drop)
+}
+
+fn read_bounded(
+    mut child: Child,
+    mut stdout: impl Read + std::os::fd::AsFd,
+    limit: usize,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    wipe_on_drop: bool,
+) -> Result<(Vec<u8>, std::process::ExitStatus)> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
     if let Err(e) = fcntl_setfl(&stdout, OFlags::NONBLOCK) {
         terminate_group(child, false);
         return Err(e.into());
@@ -451,11 +483,19 @@ pub enum PermissionOutcome {
     Denied,
     Stale,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolInfo {
+    pub verb: String,
+    pub target: String,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Conversation(String),
     Delta(String),
     Tool,
+    ToolInfo(ToolInfo),
+    ToolFailed,
     Permission(PermissionRequest),
     Done,
     Refused,
@@ -984,6 +1024,26 @@ mod tests {
             resolved,
             tmp.path().join("share/droppy").canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn sandbox_probe_accepts_either_help_stream_and_checks_exit_status() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (index, (script, ok)) in [
+            ("echo --sandbox", true),
+            ("echo --sandbox >&2", true),
+            ("echo --sandbox-disabled >&2", false),
+            ("echo --sandbox >&2; exit 1", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bin = dir.path().join(format!("agy-{index}"));
+            std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(verify_sandbox_capability(&bin).is_ok(), ok, "{script}");
+        }
     }
 
     #[test]

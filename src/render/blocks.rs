@@ -1,8 +1,5 @@
 use super::{
-    tokens::{
-        self, CODE_PAD, CODE_ROW_H, COPY_ICON_SIZE, FONT_BODY, FONT_CODE, SPACE_LG, SPACE_MD,
-        SPACE_SM, SPACE_XS, TRANSCRIPT_ROW_H,
-    },
+    tokens::{self, CODE_PAD, COPY_ICON_SIZE, FONT_BODY, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS},
     wrap_bounded,
 };
 use crate::{
@@ -20,6 +17,8 @@ pub(super) mod metrics {
     pub const BLOCK_GAP: f32 = SPACE_MD + SPACE_XS;
     pub const QUESTION_PAD_X: f32 = 13.;
     pub const QUESTION_PAD_Y: f32 = SPACE_LG / 2.;
+    pub const QUESTION_QUOTE_INDENT: f32 = 10.;
+    pub const QUESTION_QUOTE_GAP: f32 = 6.;
     pub const CODE_OUTSET: f32 = SPACE_LG / 2.;
     pub const CODE_BOTTOM_PAD: f32 = SPACE_MD + SPACE_XS;
     pub const CODE_HEADER_BASE: f32 = 16.5;
@@ -42,14 +41,37 @@ pub enum Kind {
     Answer,
     CodeBlock,
     Waiting,
+    Steps,
     Error,
     Details,
     CopyButton,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StepRow {
+    pub verb: String,
+    pub target: String,
+    pub running: bool,
+    pub failed: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StepsMeta {
+    pub turn_index: usize,
+    pub expanded: bool,
+    pub running: bool,
+    pub total_ms: u64,
+    pub has_failed: bool,
+    pub rows: Vec<StepRow>,
+}
+
 #[derive(Clone)]
 pub struct SpanPiece {
     pub text: String,
+    // On the final piece of a row, None means a real newline. A soft
+    // break restores only the spaces removed by the wrapping algorithm.
+    pub(super) wrap_spaces: Option<u32>,
     pub style: SpanStyle,
     pub url: Option<Arc<str>>,
     pub x: f32,
@@ -67,6 +89,7 @@ pub struct Block {
     pub rows: Vec<Vec<SpanPiece>>,
     pub(super) row_quotes: Vec<bool>,
     pub(super) table: Option<TableMeta>,
+    pub(super) steps: Option<StepsMeta>,
     pub(super) code_lines: Vec<std::ops::Range<usize>>,
     pub(super) code_lang: Option<Arc<str>>,
     pub raw_text: Option<Arc<str>>,
@@ -78,6 +101,10 @@ impl Block {
     pub const COPY_GAP: f32 = SPACE_XS;
     pub const COPY_SIZE: f32 = COPY_ICON_SIZE;
     pub const CODE_HEADER_H: f32 = Self::COPY_SIZE + SPACE_XS;
+    pub const STEPS_HEADER_H: f32 = 28.;
+    pub const STEPS_ROW_H: f32 = 25.;
+    pub const STEPS_COMPACT_H: f32 = 44.;
+    pub const STEPS_PILL_H: f32 = 26.;
     pub fn history_gap(&self, index: usize) -> f32 {
         if self.kind == Kind::CopyButton {
             Self::COPY_GAP
@@ -85,6 +112,21 @@ impl Block {
             TURN_GAP
         } else {
             BLOCK_GAP
+        }
+    }
+
+    pub(super) fn from_steps(meta: StepsMeta, top: f32, width: f32) -> Self {
+        Self {
+            kind: Kind::Steps,
+            rows: Vec::new(),
+            row_quotes: Vec::new(),
+            table: None,
+            steps: Some(meta),
+            code_lines: Vec::new(),
+            code_lang: None,
+            raw_text: None,
+            width,
+            top,
         }
     }
 
@@ -98,6 +140,7 @@ impl Block {
             rows: Vec::new(),
             row_quotes: Vec::new(),
             table: None,
+            steps: None,
             code_lines: Vec::new(),
             code_lang: None,
             raw_text: Some(Arc::from(text)),
@@ -110,13 +153,31 @@ impl Block {
     pub fn height(&self) -> f32 {
         match self.kind {
             Kind::CopyButton => Self::COPY_SIZE,
-            Kind::Question => self.rows.len() as f32 * TRANSCRIPT_ROW_H + 2. * QUESTION_PAD_Y,
+            Kind::Steps => match &self.steps {
+                Some(meta) if meta.expanded => {
+                    Self::STEPS_HEADER_H + meta.rows.len() as f32 * Self::STEPS_ROW_H + 8.
+                }
+                Some(meta) if meta.running => Self::STEPS_COMPACT_H,
+                Some(_) => Self::STEPS_PILL_H,
+                None => 0.,
+            },
+            Kind::Question => {
+                let quote_gap =
+                    if self.row_quotes.first().copied().unwrap_or(false) && self.rows.len() > 1 {
+                        QUESTION_QUOTE_GAP
+                    } else {
+                        0.
+                    };
+                self.rows.len() as f32 * super::scaled_row_h() + 2. * QUESTION_PAD_Y + quote_gap
+            }
             Kind::CodeBlock => {
-                self.code_lines.len() as f32 * CODE_ROW_H + Self::CODE_HEADER_H + CODE_BOTTOM_PAD
+                self.code_lines.len() as f32 * super::scaled_code_row_h()
+                    + Self::CODE_HEADER_H
+                    + CODE_BOTTOM_PAD
             }
             _ => {
                 let extra = if self.table.is_some() { SPACE_MD } else { 0. };
-                self.rows.len() as f32 * TRANSCRIPT_ROW_H + extra
+                self.rows.len() as f32 * super::scaled_row_h() + extra
             }
         }
     }
@@ -137,9 +198,10 @@ fn plain_rows(
     let (lines, width, truncated) = wrap_bounded(f, text, max_w, max_rows);
     let rows = lines
         .into_iter()
-        .map(|s| {
+        .map(|(s, wrap_spaces)| {
             vec![SpanPiece {
                 text: s,
+                wrap_spaces,
                 style: SpanStyle::Normal,
                 url: None,
                 x: 0.,
@@ -168,7 +230,7 @@ fn code_rows(
     if max_rows == 0 {
         return (Vec::new(), true);
     }
-    let scale = FONT_CODE / f.em;
+    let scale = super::scaled_code() / f.em;
     let mut rows = Vec::new();
     let mut line_start = 0usize;
     let mut used = 0_f32;
@@ -229,10 +291,10 @@ fn code_rows(
 
 pub(super) fn span_face(style: SpanStyle) -> (FaceKind, f32) {
     match style {
-        SpanStyle::Bold => (FaceKind::Bold, FONT_BODY),
-        SpanStyle::Italic => (FaceKind::Italic, FONT_BODY),
-        SpanStyle::Code => (FaceKind::Mono, FONT_CODE),
-        SpanStyle::Normal | SpanStyle::Link => (FaceKind::Regular, FONT_BODY),
+        SpanStyle::Bold => (FaceKind::Bold, super::scaled_body()),
+        SpanStyle::Italic => (FaceKind::Italic, super::scaled_body()),
+        SpanStyle::Code => (FaceKind::Mono, super::scaled_code()),
+        SpanStyle::Normal | SpanStyle::Link => (FaceKind::Regular, super::scaled_body()),
     }
 }
 
@@ -247,7 +309,7 @@ fn is_closing_punct(s: &str) -> bool {
 /// Detect list or blockquote prefix on the first plain span of a paragraph line,
 /// returning `(hanging_indent_px, is_blockquote)`.
 fn detect_line_prefix(f: &mut Font, text: &str, max_w: f32) -> (f32, bool) {
-    let scale = FONT_BODY / f.em;
+    let scale = super::scaled_body() / f.em;
     let measure = |f: &mut Font, s: &str| -> f32 {
         s.chars()
             .map(|c| f.advance_kind(c, FaceKind::Regular) * scale)
@@ -323,9 +385,11 @@ pub(super) fn styled_rows(
                      longest: &mut f32,
                      used_cost: &mut usize,
                      next_indent: f32,
-                     quote: bool| {
+                     quote: bool,
+                     soft: Option<u32>| {
         if let Some(last) = current.last_mut() {
             let trimmed = last.text.trim_end_matches(' ');
+            last.wrap_spaces = soft.map(|extra| extra + (last.text.len() - trimmed.len()) as u32);
             if trimmed.len() < last.text.len() {
                 let (kind, size) = span_face(last.style);
                 let spaces = (last.text.len() - trimmed.len()) as f32;
@@ -363,6 +427,7 @@ pub(super) fn styled_rows(
                     &mut used_cost,
                     0.,
                     line_quote,
+                    None,
                 );
                 if used_cost >= budget {
                     truncated = true;
@@ -418,6 +483,7 @@ pub(super) fn styled_rows(
                         &mut used_cost,
                         line_indent,
                         line_quote,
+                        Some(0),
                     );
                     if used_cost >= budget {
                         truncated = true;
@@ -440,6 +506,7 @@ pub(super) fn styled_rows(
                     {
                         if !piece_text.is_empty() {
                             current.push(SpanPiece {
+                                wrap_spaces: None,
                                 text: std::mem::take(&mut piece_text),
                                 style: span.style,
                                 url: span.url.clone(),
@@ -457,6 +524,7 @@ pub(super) fn styled_rows(
                             &mut used_cost,
                             line_indent,
                             line_quote,
+                            Some(u32::from(grapheme == " ")),
                         );
                         if used_cost >= budget {
                             truncated = true;
@@ -483,6 +551,7 @@ pub(super) fn styled_rows(
                         x = last.x + last.w + trailing_pad;
                     } else {
                         current.push(SpanPiece {
+                            wrap_spaces: None,
                             text: piece_text,
                             style: span.style,
                             url: span.url.clone(),
@@ -506,6 +575,7 @@ pub(super) fn styled_rows(
             &mut used_cost,
             0.,
             line_quote,
+            None,
         );
     }
     (rows, row_quotes, longest.ceil(), used_cost, truncated)
@@ -529,6 +599,7 @@ fn build_table_block(
                 rows: Vec::new(),
                 row_quotes: Vec::new(),
                 table: None,
+                steps: None,
                 code_lines: Vec::new(),
                 code_lang: None,
                 raw_text: None,
@@ -692,6 +763,7 @@ fn build_table_block(
                 row_seps,
                 stacked,
             }),
+            steps: None,
             code_lines: Vec::new(),
             code_lang: None,
             raw_text: None,
@@ -779,6 +851,7 @@ pub fn build_doc_blocks_with_width(
                         rows,
                         row_quotes,
                         table: None,
+                        steps: None,
                         code_lines: Vec::new(),
                         code_lang: None,
                         raw_text: None,
@@ -798,6 +871,7 @@ pub fn build_doc_blocks_with_width(
                         rows: Vec::new(),
                         row_quotes: Vec::new(),
                         table: None,
+                        steps: None,
                         code_lines: lines,
                         code_lang: lang,
                         raw_text: Some(code),
@@ -839,6 +913,7 @@ pub fn build_doc_blocks_with_width(
             rows,
             row_quotes: Vec::new(),
             table: None,
+            steps: None,
             code_lines: Vec::new(),
             code_lang: None,
             raw_text: None,
@@ -867,6 +942,37 @@ pub fn build_plain_block_with_width(
     build_plain_block_inner(f, kind, text, top, max_w, true)
 }
 
+pub fn build_question_block_with_width(
+    f: &mut Font,
+    quote: Option<&str>,
+    question: &str,
+    top: f32,
+    max_w: f32,
+) -> Block {
+    let Some(quote) = quote.filter(|q| !q.is_empty()) else {
+        return build_plain_block_inner(f, Kind::Question, question, top, max_w, true);
+    };
+    let mut block = build_plain_block_inner(f, Kind::Question, question, top, max_w, true);
+    let q_budget = (max_w - QUESTION_QUOTE_INDENT).max(40.);
+    let (fitted_q, fitted_w) =
+        super::fitted_kind(f, quote, super::scaled_code(), FaceKind::Mono, q_budget);
+    let quote_row = vec![SpanPiece {
+        text: fitted_q,
+        wrap_spaces: None,
+        style: SpanStyle::Normal,
+        url: None,
+        x: QUESTION_QUOTE_INDENT,
+        w: fitted_w,
+    }];
+    let body_len = block.rows.len();
+    block.rows.insert(0, quote_row);
+    block.row_quotes = Vec::with_capacity(body_len + 1);
+    block.row_quotes.push(true);
+    block.row_quotes.resize(body_len + 1, false);
+    block.width = block.width.max((QUESTION_QUOTE_INDENT + fitted_w).ceil());
+    block
+}
+
 fn build_plain_block_inner(
     f: &mut Font,
     kind: Kind,
@@ -888,6 +994,7 @@ fn build_plain_block_inner(
             / f.em;
         width = width.max(marker_w.ceil());
         let note = vec![SpanPiece {
+            wrap_spaces: None,
             text: marker.into(),
             style: SpanStyle::Normal,
             url: None,
@@ -909,6 +1016,7 @@ fn build_plain_block_inner(
         rows,
         row_quotes: Vec::new(),
         table: None,
+        steps: None,
         code_lines: Vec::new(),
         code_lang: None,
         raw_text: None,

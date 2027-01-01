@@ -5,8 +5,8 @@ use gpui_kit::RenderImage;
 use image::{Rgba, RgbaImage, imageops};
 use std::sync::{Arc, OnceLock};
 
-pub const PREVIEW_WIDTH: u32 = 760;
-pub const PREVIEW_HEIGHT: u32 = 232;
+pub const PREVIEW_WIDTH: u32 = 960;
+pub const PREVIEW_HEIGHT: u32 = 268;
 pub const MATERIAL_CARD_WIDTH: u32 = 180;
 pub const MATERIAL_CARD_HEIGHT: u32 = 56;
 
@@ -28,6 +28,10 @@ pub fn preview_bg(index: usize) -> &'static RgbaImage {
 
 pub fn material_card(wallpaper_index: usize, material: Material) -> Arc<RenderImage> {
     preview::texture(render_material_card(wallpaper_index, material))
+}
+
+pub fn wallpaper_swatch(index: usize) -> Arc<RenderImage> {
+    preview::texture(wallpaper(index, 40, 40))
 }
 
 fn blend_pixel(dst: &mut Rgba<u8>, color: Color, alpha: f32) {
@@ -57,6 +61,7 @@ fn render_material_card(wallpaper_index: usize, material: Material) -> RgbaImage
     let blur_sigma = match material {
         Material::Solid => 0.0,
         Material::Clear => 2.5,
+        Material::Liquid => 4.5,
         Material::Frost | Material::Smoke | Material::Opal => 5.0,
     };
     let blurred = if blur_sigma > 0.0 {
@@ -87,13 +92,13 @@ fn render_material_card(wallpaper_index: usize, material: Material) -> RgbaImage
             [121., 228., 244.],
         ),
         Material::Smoke => (
-            [28., 33., 44.],
-            [14., 17., 24.],
+            [26., 28., 32.],
+            [14., 15., 18.],
             0.78,
-            [185., 205., 235.],
-            0.28,
-            [232., 239., 252.],
-            [121., 228., 244.],
+            [210., 214., 222.],
+            0.22,
+            [236., 238., 242.],
+            [200., 204., 214.],
         ),
         Material::Opal => (
             [202., 248., 252.],
@@ -104,14 +109,23 @@ fn render_material_card(wallpaper_index: usize, material: Material) -> RgbaImage
             [30., 25., 68.],
             [124., 104., 222.],
         ),
+        Material::Liquid => (
+            [44., 44., 48.],
+            [18., 18., 20.],
+            0.56,
+            [255., 255., 255.],
+            0.68,
+            [245., 245., 247.],
+            [232., 232., 236.],
+        ),
         Material::Solid => (
-            [26., 28., 32.],
-            [19., 21., 24.],
+            [24., 25., 28.],
+            [16., 17., 20.],
             1.0,
-            [130., 138., 152.],
-            0.24,
-            [235., 238., 242.],
-            [106., 179., 214.],
+            [150., 154., 162.],
+            0.18,
+            [236., 238., 242.],
+            [210., 214., 220.],
         ),
     };
 
@@ -217,31 +231,40 @@ pub fn wallpaper(index: usize, width: u32, height: u32) -> RgbaImage {
 }
 
 fn silk(x: f32, pixel: f32) -> impl Fn(f32) -> Color {
+    // Calm, moody dark architectural folded silk waves matching Direction 1:
+    // deep obsidian-slate base with sweeping sculptural silver-blue rim lights.
     let folds = [
-        0.36 - 0.61 * x + 0.16 * (7. * x).sin(),
-        0.49 - 0.21 * x + 0.19 * (6. * x + 2.5).sin(),
-        0.98 - 0.65 * x + 0.19 * (7. * x - 2.).sin(),
-        1.24 - 0.48 * x + 0.14 * (7. * x - 1.8).sin(),
+        0.34 + 0.18 * (x * 3.1 - 0.3).sin() - 0.12 * x,
+        0.56 - 0.22 * (x * 2.8 + 0.7).cos() + 0.08 * (1. - x),
+        0.78 + 0.19 * (x * 3.6 - 1.1).sin() - 0.16 * x,
+        1.02 - 0.16 * (x * 2.9 + 0.4).sin(),
     ];
-    let blue = mix([10., 91., 239.], [109., 48., 232.], x);
-    let light = mix([84., 211., 255.], [215., 151., 255.], x);
-    let deep = mix([5., 24., 95.], [42., 12., 126.], x);
+    let deep = [11., 13., 17.];
+    let mid = [26., 30., 38.];
+    let sheen = [86., 96., 114.];
+    let rim_hi = [164., 176., 196.];
     move |y| {
-        let mut color = mix(blue, deep, y + 0.45 * x);
+        let mut color = mix(mid, deep, (y * 0.85 + x * 0.25).clamp(0., 1.));
         for (i, edge) in folds.iter().enumerate() {
             let d = y - edge;
-            let glow = (1. - d.abs() * 3.).max(0.);
-            let rim = (1. - d.abs() * 20.).max(0.);
-            let strength = if i % 2 == 0 { 1. - x } else { x };
-            let face = mix(deep, blue, (d * 3.).abs());
-            color = mix(color, face, d / pixel + 0.5);
-            color = mix(
-                color,
-                light,
-                (0.6 * glow * glow + 0.3 * rim * rim) * (0.25 + strength),
-            );
+            let body = (1. - (d * 2.6).abs()).max(0.);
+            let glow = (1. - d.abs() * 4.2).max(0.).powi(2);
+            let rim = (1. - d.abs() * 34.).max(0.).powi(2);
+            let dir_fade = if i % 2 == 0 {
+                0.55 + 0.45 * (1. - x)
+            } else {
+                0.45 + 0.55 * x
+            };
+            let face = mix(deep, mid, body * 0.85);
+            color = mix(color, face, (d / (pixel * 2.5) + 0.5).clamp(0., 1.));
+            color = mix(color, sheen, glow * 0.42 * dir_fade);
+            color = mix(color, rim_hi, rim * 0.48 * dir_fade);
         }
-        color
+        // Subtle vignette keeps edges calm so the centered glass overlay pops.
+        let vx = (x - 0.5).abs() * 2.;
+        let vy = (y - 0.5).abs() * 2.;
+        let vig = (vx * vx * 0.25 + vy * vy * 0.30).clamp(0., 0.45);
+        mix(color, [9., 10., 13.], vig)
     }
 }
 

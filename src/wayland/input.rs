@@ -28,6 +28,8 @@ fn compose_or_utf8(
 pub(super) fn copy_shortcut_text(ui: &Ui, shift: bool) -> Option<&str> {
     if shift {
         (!ui.chat.answer.is_empty()).then_some(ui.chat.answer.as_str())
+    } else if let Some(text) = ui.selected_text.as_deref() {
+        Some(text)
     } else {
         let sel = ui.draft.selected();
         if !sel.is_empty() {
@@ -86,7 +88,32 @@ fn step_approval_focus(bounds: &Bounds, current: Hit, forward: bool) -> Option<H
 }
 
 impl State {
+    fn ask_selection(&mut self) {
+        let ui = &mut self.app.ui;
+        let Some(text) = ui.selected_text.as_ref() else {
+            return;
+        };
+        if text.len() > 16 * 1024 {
+            ui.notify("Select up to 16 KiB to ask");
+            return;
+        }
+        ui.quote = ui.selected_text.take();
+        ui.clear_selection();
+        ui.approval_focus = Hit::None;
+        ui.draft.anchor = ui.draft.cursor;
+        ui.set_expanded(Instant::now(), true);
+    }
+
+    fn copy_selection(&mut self) {
+        if let Some(text) = self.app.ui.selected_text.as_deref()
+            && let Err(msg) = CopyJob::start(&mut self.app.copy, text, Action::Selection)
+        {
+            self.app.ui.notify(msg);
+        }
+    }
+
     pub(super) fn middle_click_paste(&mut self) {
+        self.app.ui.clear_selection();
         if self.app.ui.closing() {
             return;
         }
@@ -125,6 +152,9 @@ impl State {
             self.app.dirty = true;
             return;
         }
+        if self.app.ui.selection_menu.take().is_some() {
+            self.app.dirty = true;
+        }
         let c = &mut self.app.ui.chat;
         let base = if self.app.ui.auto_scroll && !c.manual_scroll && (c.waiting || c.follow_tail) {
             self.layout.max_scroll
@@ -139,7 +169,7 @@ impl State {
         if delta < 0 && next < self.layout.max_scroll {
             c.manual_scroll = true;
             c.follow_tail = false;
-        } else if next == self.layout.max_scroll {
+        } else if next == self.layout.max_scroll && self.app.ui.selection.is_none() {
             c.manual_scroll = false;
             c.follow_tail = self.app.ui.auto_scroll;
         }
@@ -209,6 +239,27 @@ impl State {
         let ctrl = active(xkb::MOD_NAME_CTRL);
         let alt = active(xkb::MOD_NAME_ALT);
         let logo = active(xkb::MOD_NAME_LOGO);
+        if self.app.ui.selection.is_some() {
+            if ctrl && !alt && !logo && !shift && matches!(sym, k::KEY_c | k::KEY_C) {
+                self.copy_selection();
+                return;
+            }
+            if sym == k::KEY_Escape {
+                self.app.ui.clear_selection();
+                return;
+            }
+            if !matches!(
+                sym,
+                k::KEY_Control_L
+                    | k::KEY_Control_R
+                    | k::KEY_Shift_L
+                    | k::KEY_Shift_R
+                    | k::KEY_Page_Up
+                    | k::KEY_Page_Down
+            ) {
+                self.app.ui.clear_selection();
+            }
+        }
         if ctrl && !alt && !logo && matches!(sym, k::KEY_q | k::KEY_Q) {
             self.request_quit(now);
             return;
@@ -492,6 +543,9 @@ impl State {
                 }
                 k::KEY_Home => d.move_to(0, shift),
                 k::KEY_End => d.move_to(d.text.len(), shift),
+                k::KEY_BackSpace if d.text.is_empty() && self.app.ui.quote.is_some() => {
+                    self.app.ui.quote = None;
+                }
                 k::KEY_BackSpace if d.text.is_empty() && self.app.ui.attachment.visible() => {
                     self.app.ui.attachment = Attachment::None;
                 }
@@ -515,11 +569,19 @@ impl State {
         self.app.ui.moving(now) || self.layout.animating(now)
     }
     pub(super) fn hit_at(&self, x: f32, y: f32) -> Hit {
-        if self.app.ui.expanded()
+        let hit = self.bounds.hit(x, y);
+        let transcript = self.app.ui.expanded()
             && !self.app.ui.closing()
             && !self.bounds.menu
-            && !self.bounds.quick_menu
-        {
+            && !self.bounds.quick_menu;
+        if matches!(hit, Hit::AskSelection | Hit::CopySelection) {
+            return if transcript && self.app.ui.selection_menu.is_some() {
+                hit
+            } else {
+                Hit::Transcript
+            };
+        }
+        if transcript {
             for (i, t) in self.layout.copy_targets.iter().enumerate() {
                 if x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h {
                     return Hit::CopyBlock(i);
@@ -530,8 +592,18 @@ impl State {
                     return Hit::Link(i);
                 }
             }
+            for (i, st) in self.layout.steps_targets.iter().enumerate() {
+                if x >= st.x && x <= st.x + st.w && y >= st.y && y <= st.y + st.h {
+                    return Hit::ToggleSteps(i);
+                }
+            }
         }
-        let hit = self.bounds.hit(x, y);
+        if hit == Hit::Transcript
+            && transcript
+            && self.layout.selection_point(x, y, false).is_some()
+        {
+            return Hit::Text;
+        }
         let now = Instant::now();
         let moving = self.ui_moving(now);
         if matches!(hit, Hit::AutoApprove | Hit::ApprovalDetail) && moving {
@@ -544,7 +616,7 @@ impl State {
     }
     pub(super) fn refresh_cursor(&mut self) {
         let shape = match self.app.ui.hover {
-            Hit::Draft => cursor::Shape::Text,
+            Hit::Draft | Hit::Text => cursor::Shape::Text,
             Hit::Send if !self.app.ui.send_enabled() => cursor::Shape::Default,
             Hit::AutoApprove if !self.app.ui.approval_available() => cursor::Shape::Default,
             Hit::Sandbox if self.app.ui.auto_approve => cursor::Shape::Default,
@@ -556,6 +628,9 @@ impl State {
             | Hit::Deny
             | Hit::ApprovalDetail
             | Hit::Capture
+            | Hit::AskSelection
+            | Hit::CopySelection
+            | Hit::ClearQuote
             | Hit::ClearAttachment
             | Hit::QuickPrompt(_)
             | Hit::Family(_)
@@ -566,6 +641,7 @@ impl State {
             | Hit::Send
             | Hit::CopyBlock(_)
             | Hit::Link(_)
+            | Hit::ToggleSteps(_)
             | Hit::Details => cursor::Shape::Pointer,
             Hit::Transcript | Hit::None => cursor::Shape::Default,
         };
@@ -589,9 +665,25 @@ impl State {
             false
         }
     }
+    pub(super) fn extend_selection(&mut self) {
+        let ui = &mut self.app.ui;
+        if matches!(ui.pressed, Hit::Text | Hit::Link(_))
+            && let Some((anchor, previous)) = ui.selection
+            && let Some(end) = self
+                .layout
+                .selection_point(self.pointer.0, self.pointer.1, true)
+            && end != previous
+        {
+            self.pressed_link = None;
+            ui.selection = Some((anchor, end));
+            self.app.dirty = true;
+        }
+    }
+
     pub(super) fn motion(&mut self, x: f64, y: f64) {
         self.pointer = (x as f32, y as f32 - self.panel_offset as f32);
         self.sync_hover();
+        self.extend_selection();
         if self.app.ui.pressed == Hit::Draft {
             let at = self
                 .layout
@@ -608,6 +700,22 @@ impl State {
         self.app.ui.caret_on = true;
         self.caret_timer = now;
         if down {
+            if !matches!(hit, Hit::AskSelection | Hit::CopySelection) {
+                self.app.ui.clear_selection();
+            }
+            if matches!(hit, Hit::Text | Hit::Link(_))
+                && let Some(point) =
+                    self.layout
+                        .selection_point(self.pointer.0, self.pointer.1, false)
+            {
+                let ui = &mut self.app.ui;
+                ui.draft.anchor = ui.draft.cursor;
+                ui.selection = Some((point, point));
+                if ui.auto_scroll && (ui.chat.waiting || ui.chat.follow_tail) {
+                    ui.chat.manual_scroll = true;
+                    ui.chat.follow_tail = false;
+                }
+            }
             self.pressed_link = match hit {
                 Hit::Link(idx) => self
                     .layout
@@ -640,6 +748,18 @@ impl State {
                 self.app.ui.draft.move_to(pos, false)
             }
         } else {
+            if matches!(self.app.ui.pressed, Hit::Text | Hit::Link(_))
+                && let Some(selection) = self.app.ui.selection
+            {
+                let text = self.layout.selected_text(selection);
+                if text.is_empty() {
+                    self.app.ui.clear_selection();
+                } else {
+                    self.pressed_link = None;
+                    self.app.ui.selected_text = Some(text);
+                    self.app.ui.selection_menu = Some(self.pointer);
+                }
+            }
             let same_action = self
                 .pressed_send
                 .take()
@@ -662,9 +782,9 @@ impl State {
                         self.app.set_approval(!prev);
                         if self.app.ui.auto_approve != prev {
                             self.app.ui.notify(if self.app.ui.auto_approve {
-                                "Auto-approve on — restarts backend"
+                                "Auto-approve + sandbox on"
                             } else {
-                                "Safe mode on — restarts backend"
+                                "Ask first — restarts backend"
                             });
                         }
                         crate::log::line(if self.app.ui.auto_approve {
@@ -674,8 +794,8 @@ impl State {
                         });
                     }
                     Hit::Sandbox if !self.app.ui.chat.waiting => {
-                        self.app.set_sandbox(!self.app.ui.sandbox);
-                        crate::log::line(if self.app.ui.sandbox {
+                        self.app.set_sandbox(!self.app.ui.sandbox());
+                        crate::log::line(if self.app.ui.sandbox() {
                             "sandbox: enabled"
                         } else {
                             "sandbox: disabled"
@@ -719,6 +839,9 @@ impl State {
                             });
                         }
                     }
+                    Hit::AskSelection => self.ask_selection(),
+                    Hit::CopySelection => self.copy_selection(),
+                    Hit::ClearQuote => self.app.ui.quote = None,
                     Hit::ClearAttachment => {
                         self.app.ui.attachment = Attachment::None;
                     }
@@ -731,6 +854,19 @@ impl State {
                             )
                         {
                             self.app.ui.notify(msg);
+                        }
+                    }
+                    Hit::ToggleSteps(idx) => {
+                        if let Some(target) = self.layout.steps_targets.get(idx) {
+                            let ti = target.turn_index;
+                            if ti < self.app.ui.history.len() {
+                                let turn = &mut self.app.ui.history[ti];
+                                turn.steps_expanded = !turn.steps_expanded;
+                            } else {
+                                self.app.ui.chat.steps_expanded = !self.app.ui.chat.steps_expanded;
+                            }
+                            self.app.ui.revision += 1;
+                            self.app.dirty = true;
                         }
                     }
                     Hit::Link(idx) => {
@@ -766,7 +902,13 @@ impl State {
                         }
                     }
                     Hit::Level(i) => self.app.choose(self.app.ui.picker.first_level() + i),
-                    Hit::Close => self.request_quit(now),
+                    Hit::Close => {
+                        if self.app.config.close_hides {
+                            self.dismiss(now);
+                        } else {
+                            self.request_quit(now);
+                        }
+                    }
                     Hit::Details => self.app.ui.toggle_details(),
                     Hit::Send if self.app.ui.chat.waiting => {
                         self.app.cancel_turn();

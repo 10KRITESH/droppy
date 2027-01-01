@@ -1,6 +1,6 @@
 use super::tokens::{
     ALPHA_HAIRLINE, ALPHA_SELECTION, DRAFT_ROW_H, FIELD_H, FIELD_LEFT, FIELD_RADIUS, FIELD_RIGHT,
-    FONT_COMPOSER, HEADER_CY, PANEL_INSET, RULE, SCROLLBAR_W,
+    HEADER_CY, PANEL_INSET, SCROLLBAR_W,
     motion::{DRAFT_HANDOFF, FIELD_READY},
 };
 use super::*;
@@ -25,15 +25,30 @@ fn draft_state(e: f32) -> (bool, f32) {
 }
 
 pub(super) fn draw_well(p: &mut Pixmap, b: Bounds, s: &Style, alpha: f32) {
-    let well = round(
-        b.x + PANEL_INSET,
-        TOP + b.h - PANEL_INSET - b.field_h,
-        b.w - 2. * PANEL_INSET,
-        b.field_h,
-        FIELD_RADIUS,
-    );
-    fill(p, &well, &paint(s.ink, alpha * 0.055));
-    stroke(p, &well, &paint(s.ink, alpha * ALPHA_HAIRLINE), RULE);
+    let x = b.x + PANEL_INSET;
+    let y = TOP + b.h - PANEL_INSET - b.field_h;
+    let w = b.w - 2. * PANEL_INSET;
+    let h = b.field_h;
+    let r = FIELD_RADIUS.min(h / 2.);
+    let well = round(x, y, w, h, r);
+    let fill_a = alpha * 0.11 * s.composer_fill.clamp(0., 1.);
+    if fill_a > 0.001 {
+        fill(p, &well, &paint(s.ink, fill_a));
+    }
+    let edge_base = if s.is_liquid() && !s.contrast {
+        0.16
+    } else {
+        ALPHA_HAIRLINE
+    };
+    let edge_a = alpha * edge_base * s.inner_border_opacity.clamp(0., 1.);
+    if edge_a > 0.001 {
+        stroke(
+            p,
+            &well,
+            &paint(s.ink, edge_a),
+            s.border_width.clamp(0.5, 2.0),
+        );
+    }
 }
 
 // The caret is the last layer. Save the pixels beneath it so a blink
@@ -108,13 +123,20 @@ fn compact_stops(f: &mut Font, text: &str, scale: f32) -> Vec<(usize, f32, f32)>
 impl Layout {
     pub(super) fn prepare(&mut self, f: &mut Font, d: &Draft, panel_width: f32) -> usize {
         let width = expanded_text_width(panel_width) - 2.; // leave room for the caret
-        if self.stops_width == width && self.stops_text == d.text && !self.stops_base.is_empty() {
+        let fs_key = (super::font_scale() * 100.).round() as u16;
+        if self.stops_width == width
+            && self.stops_scale == fs_key
+            && self.stops_text == d.text
+            && !self.stops_base.is_empty()
+        {
             return self.stops_rows;
         }
         self.stops_width = width;
+        self.stops_scale = fs_key;
         self.stops_text.clone_from(&d.text);
         self.stops_base.clear();
-        let scale = FONT_COMPOSER / f.em;
+        let composer_sz = super::scaled_composer();
+        let scale = composer_sz / f.em;
         let mut row = 0usize;
         let mut x = 0_f32;
         let mut para_start = 0usize;
@@ -224,7 +246,7 @@ impl Layout {
             )
         };
 
-        let scale = FONT_COMPOSER / f.em;
+        let scale = super::scaled_composer() / f.em;
         let compact_line;
         let active_stops: &[(usize, f32, f32)] = if open {
             &self.stops_base
@@ -358,7 +380,7 @@ impl Layout {
                 continue;
             }
             let (ix, sub) = subpixel_x(px);
-            let bm = f.bitmap(ch, FONT_COMPOSER, sub, FaceKind::Regular);
+            let bm = f.bitmap(ch, super::scaled_composer(), sub, FaceKind::Regular);
             if bm.w > 0 {
                 let draw_x = if adv <= 0.01
                     && let Some((bx, badv, bpy)) = last_base
@@ -378,6 +400,8 @@ impl Layout {
         if d.text.is_empty() {
             let placeholder = if ui.retry() {
                 "Enter to review failed question…"
+            } else if ui.quote.is_some() {
+                "Ask about the selection…"
             } else if ui.chat.waiting {
                 "Draft a follow-up…"
             } else if ui.carried {
@@ -392,7 +416,7 @@ impl Layout {
                 f,
                 placeholder,
                 (x, y + 5.5),
-                FONT_COMPOSER,
+                super::scaled_composer(),
                 FaceKind::Regular,
                 &paint(s.muted(), alpha),
                 clip,
@@ -499,7 +523,6 @@ mod tests {
             }
         }
     }
-
 
     #[test]
     fn word_wrap_avoids_splitting_words_and_leading_spaces() {

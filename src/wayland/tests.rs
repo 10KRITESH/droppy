@@ -336,6 +336,29 @@ fn approval_click_ignored_when_request_id_changes_before_release() {
 }
 
 #[test]
+fn startup_sandbox_policy_matches_status() {
+    for (requested, auto, reason, expected) in [
+        (false, false, None, false),
+        (true, false, None, true),
+        (false, true, None, true),
+        (false, false, Some("Invalid config"), true),
+    ] {
+        let mut st = State::new(Ui::new(Style::test_default(), Instant::now()));
+        apply_initial_config(
+            &mut st.app,
+            crate::config::Config {
+                sandbox_default: requested,
+                auto_approve_default: auto,
+                ..Default::default()
+            },
+            reason,
+        );
+        assert!(matches!(st.handle_ipc(ipc::Command::Status, true, false),
+            ipc::Reply::Running { sandbox: Some(value), auto_approve, .. } if value == expected && auto_approve == auto));
+    }
+}
+
+#[test]
 fn startup_auto_approve_default_cleared_on_image_turn() {
     let now = Instant::now();
     let mut style = Style::test_default();
@@ -498,14 +521,14 @@ fn approval_requires_visible_stable_badge_and_fresh_chat() {
     assert!(st.app.ui.auto_approve);
     assert_eq!(
         st.app.ui.notice.map(|(msg, _)| msg),
-        Some("Auto-approve on — restarts backend")
+        Some("Auto-approve + sandbox on")
     );
     st.click(true);
     st.click(false);
     assert!(!st.app.ui.auto_approve);
     assert_eq!(
         st.app.ui.notice.map(|(msg, _)| msg),
-        Some("Safe mode on — restarts backend")
+        Some("Ask first — restarts backend")
     );
     st.click(true);
     st.click(false);
@@ -707,6 +730,7 @@ fn ipc_revoke_grants_and_cancel_task() {
             provider: crate::config::ProviderKind::Agy,
             model: st.app.ui.picker.active.id.clone(),
             auto_approve: false,
+            sandbox: Some(false),
             active_grants: 0,
         }
     );
@@ -1535,4 +1559,135 @@ fn draft_fallthrough_excludes_approval_height_and_hides_unrendered_menus() {
     assert!(!b_mid.menu, "unrendered model picker must not expose hits");
     assert_eq!(b_mid.family_count, 0);
     assert_eq!(b_mid.level_count, 0);
+}
+
+#[test]
+fn drag_copy_and_ask_keep_the_draft_and_quote_separate() {
+    let data = font::load().unwrap();
+    let mut face = font::Font::new(&data).unwrap();
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let now = Instant::now();
+    for width in [420., 520., 580.] {
+        let mut style = Style::test_default();
+        style.speed = 0.;
+        style.panel_width = width;
+        let mut st = State::new(Ui::new(style, now));
+        st.app.ui.insert(now, "What does this mean?");
+        st.app.ui.submitted(now);
+        st.app.ui.answered(
+            "A **small** example.\n\nThe following line stays in view.".into(),
+            false,
+        );
+        st.app.ui.insert(now, "Explain further");
+        st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+        let x = st.bounds.x + 23.;
+        let y = (0..HEIGHT)
+            .map(|n| n as f32)
+            .find(|&y| st.hit_at(x, y) == Hit::Text)
+            .unwrap()
+            + 6.;
+        st.motion(x.into(), y.into());
+        st.click(true);
+        st.motion((x + 205.).into(), y.into());
+        st.click(false);
+        let ui = &st.app.ui;
+        assert_eq!(
+            input::copy_shortcut_text(ui, false),
+            Some("A small example.")
+        );
+        assert_eq!(
+            input::copy_shortcut_text(ui, true),
+            Some(ui.chat.answer.as_str())
+        );
+        st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+        let (left, top, w, h) = st.bounds.selection_bar.unwrap();
+        assert_eq!(st.hit_at(left + w * 0.75, top + h / 2.), Hit::CopySelection);
+        st.motion((left + w * 0.25).into(), (top + h / 2.).into());
+        assert_eq!(st.app.ui.hover, Hit::AskSelection);
+        st.click(true);
+        st.click(false);
+        assert!(!st.app.ui.chat.waiting);
+        assert_eq!(st.app.ui.draft.text, "Explain further");
+        assert_eq!(st.app.ui.quote.as_deref(), Some("A small example."));
+        assert!(st.app.ui.selection.is_none());
+        st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+        let (left, top, w, h) = st.bounds.quote_clear.unwrap();
+        assert_eq!(st.hit_at(left + w / 2., top + h / 2.), Hit::ClearQuote);
+        st.app.ui.submitted(now);
+        assert!(st.app.ui.quote.is_none());
+        let prompt = st.app.ui.chat.prompt();
+        assert!(prompt.contains("\"A small example.\""));
+        assert!(prompt.ends_with("User question:\nExplain further"));
+        st.app.ui.answered("Failed".into(), true);
+        st.app.submit(now);
+        assert_eq!(st.app.ui.quote.as_deref(), Some("A small example."));
+        st.motion((left + w / 2.).into(), (top + h / 2.).into());
+        st.click(true);
+        st.click(false);
+        assert!(st.app.ui.quote.is_none());
+        assert_eq!(st.app.ui.draft.text, "Explain further");
+    }
+}
+
+#[test]
+fn default_streaming_and_completion_keep_the_same_reading_position() {
+    let now = Instant::now();
+    let mut style = Style::test_default();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    let data = font::load().unwrap();
+    let mut face = font::Font::new(&data).unwrap();
+    let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    assert!(!st.app.config.auto_scroll && !st.app.ui.auto_scroll);
+    st.app.ui.insert(now, "First question");
+    st.app.ui.submitted(now);
+    st.app.ui.answered("Past response. ".repeat(90), false);
+    st.app.ui.insert(now, "New question");
+    st.app.ui.submitted(now);
+    let mut first = None;
+    for lines in [1, 5, 14, 22] {
+        st.app.ui.chat.answer = "First readable line.\n".repeat(lines);
+        st.app.ui.revision += 1;
+        if lines == 22 {
+            st.app.ui.answered(st.app.ui.chat.answer.clone(), false);
+        }
+        st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+        let pos = (0..HEIGHT)
+            .filter_map(|y| {
+                let p = st
+                    .layout
+                    .selection_point(st.bounds.x + 23., y as f32, false)?;
+                Some((y, p))
+            })
+            .collect::<Vec<_>>();
+        let point = pos.last().unwrap();
+        let start = pos.iter().find(|(_, p)| *p == point.1).unwrap();
+        if lines == 1 {
+            first = Some(*start);
+        }
+        assert!(pos.contains(&first.unwrap()));
+        assert_eq!(st.app.ui.chat.scroll, 0);
+    }
+    assert!(st.layout.max_scroll > 0);
+    st.scroll(2);
+    assert_eq!(st.app.ui.chat.scroll, 2);
+    st.bounds = st.layout.draw(&mut canvas, &mut face, &st.app.ui, now);
+    let x = st.bounds.x + 23.;
+    let y = (0..HEIGHT)
+        .map(|n| n as f32)
+        .find(|&y| st.hit_at(x, y) == Hit::Text)
+        .unwrap();
+    st.motion(x.into(), y.into());
+    st.click(true);
+    st.app.config.prewarm_session = false;
+    st.motion((x + 50.).into(), (TOP + st.bounds.h - 35.).into());
+    st.tick_background(true, now + Duration::from_secs(1));
+    assert_eq!(st.app.ui.chat.scroll, 3);
+    st.click(false);
+    st.tick_background(true, now + Duration::from_secs(2));
+    assert_eq!(st.app.ui.chat.scroll, 3);
+    st.keyboard = Some(test_xkb_state());
+    st.press(1);
+    assert!(st.app.ui.selection.is_none());
+    assert!(!st.app.ui.closing());
 }

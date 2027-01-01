@@ -1,7 +1,7 @@
 use super::{MAX_LINE_BYTES, MAX_REPLY_BYTES, MAX_STDERR_BYTES, find_binary, sanitize_err};
 use crate::{
     agy::Event,
-    backend::{EVENT_CHANNEL_CAP, EventTx, TURN_TIMEOUT},
+    backend::{EVENT_CHANNEL_CAP, EventTx, REPLY_STYLE, TURN_TIMEOUT},
     config::{ProviderConfig, validate_provider_model},
 };
 use anyhow::{Context, Result, bail};
@@ -32,8 +32,6 @@ const PI_SYSTEM_PROMPT: &str = "\
 You are a general-purpose assistant in a compact desktop chat on Linux. \
 Respond naturally in the user's language and use earlier turns when relevant.
 
-Lead with the answer. Keep everyday replies to one to three short sentences. \
-For complex questions, give the essential details in short paragraphs or a few bullets. \
 Use plain text suitable for a narrow panel. Avoid tables, decorative headings, and file URLs. \
 Be direct and specific. Ask one focused question only when missing information changes the answer.
 
@@ -66,7 +64,8 @@ pub(crate) fn build_pi_command(provider: &ProviderConfig, bin_path: &Path) -> Re
     cmd.args(crate::policy::cli_isolation_args(
         crate::config::ProviderKind::Pi,
     ));
-    cmd.args(["--system-prompt", PI_SYSTEM_PROMPT]);
+    cmd.arg("--system-prompt")
+        .arg(format!("{REPLY_STYLE}\n\n{PI_SYSTEM_PROMPT}"));
     if let Some(m) = model {
         cmd.args(["--model", m]);
     }
@@ -800,7 +799,8 @@ mod tests {
             .position(|a| a == "--system-prompt")
             .expect("missing --system-prompt");
         let sys_prompt = args.get(sys_idx + 1).expect("missing system prompt value");
-        assert_eq!(sys_prompt, PI_SYSTEM_PROMPT);
+        assert_eq!(sys_prompt.matches(REPLY_STYLE).count(), 1);
+        assert!(sys_prompt.ends_with(PI_SYSTEM_PROMPT));
         assert!(!sys_prompt.starts_with("---"));
         assert!(!sys_prompt.starts_with("# System prompt"));
         assert!(sys_prompt.contains("Tools are disabled"));

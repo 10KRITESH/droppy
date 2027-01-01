@@ -377,13 +377,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.toml");
         for text in [
-            "# header\nstart_expanded = false # toggle\n[appearance]\nmaterial = 'clear' # skin\naccent = '#0099ff'\n",
-            "# header\nstart_expanded = false # toggle\nappearance = { material = 'clear', accent = '#0099ff' } # skin\n",
+            "# header\nstart_expanded = false # toggle\n[appearance]\nmaterial = 'clear' # skin\nblur = 12\n",
+            "# header\nstart_expanded = false # toggle\nappearance = { material = 'clear', blur = 12 } # skin\n",
         ] {
             fs::write(&path, text).unwrap();
             let cfg = Config::load_from(&path).unwrap();
             let mut next = cfg.clone();
             next.start_expanded = true;
+            next.sandbox_default = true;
             next.appearance = Some(Appearance {
                 material: Material::Smoke,
                 blur: 6,
@@ -393,7 +394,6 @@ mod tests {
             let saved = fs::read_to_string(&path).unwrap();
             assert!(saved.contains("# header\nstart_expanded = true # toggle"));
             assert!(saved.contains("# skin"));
-            assert!(!saved.contains("accent"));
             assert!(!saved.contains("auto_approve_default"));
             assert_eq!(Config::load_from(&path).unwrap(), next);
             Config::default().save_to(&next, &path).unwrap();

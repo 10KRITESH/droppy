@@ -66,7 +66,6 @@ pub const SEND_TARGET: f32 = 38.;
 pub const CAMERA_LEFT: f32 = 32.;
 pub const CAMERA_TARGET: f32 = 30.;
 pub const ATTACHMENT_SLOT: f32 = CHIP_H + SPACE_XL;
-pub const MAX_EXTRA: f32 = 232.;
 pub const MENU_TOP: f32 = 87.;
 pub const MENU_ITEM_H: f32 = MENU_ROW_H - SPACE_XS;
 pub const MENU_BOTTOM: f32 = 15.;

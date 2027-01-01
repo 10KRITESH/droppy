@@ -26,6 +26,10 @@ struct ShellKey {
     corner_radius: u32,
     shadow: u32,
     border_opacity: u32,
+    inner_border_opacity: u32,
+    border_width: u32,
+    sheen: u32,
+    composer_fill: u32,
 }
 
 pub struct ShellCache {
@@ -77,6 +81,10 @@ pub fn draw(
         corner_radius: (s.corner_radius * 10.).round() as u32,
         shadow: (s.shadow * 1000.).round() as u32,
         border_opacity: (s.border_opacity.clamp(0., 1.) * 1000.).round() as u32,
+        inner_border_opacity: (s.inner_border_opacity.clamp(0., 1.) * 1000.).round() as u32,
+        border_width: (s.border_width * 10.).round() as u32,
+        sheen: (s.sheen.clamp(0., 1.) * 1000.).round() as u32,
+        composer_fill: (s.composer_fill.clamp(0., 1.) * 1000.).round() as u32,
     };
     let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
     if let Some(c) = cache.as_ref()
@@ -105,55 +113,114 @@ pub fn draw(
     let edge = r.ceil() as usize + SHADOW_EXTENT;
     let hy = b.h / 2. - r;
     let h_end = ((TOP + b.h) as usize + SHADOW_EXTENT + SHADOW_OFFSET_Y + 1).min(HEIGHT as usize);
-    for (y, row) in rows.iter_mut().enumerate().take(h_end) {
-        let v = y as f32 + 0.5 - TOP;
-        let t = (v / b.h).clamp(0., 1.);
-        let base = s.material_fill(t);
-        let rim = mix(
-            base,
-            if matches!(s.material, Some(Material::Clear)) {
-                [255, 255, 255]
-            } else {
-                mix(s.ink, s.blue, t)
-            },
-            if s.contrast {
-                0.6
-            } else if matches!(s.material, Some(Material::Clear)) {
-                0.18 + 0.24 * (1. - t).powi(5)
-            } else if matches!(s.material, Some(Material::Solid)) {
-                0.12
-            } else if s.material.is_some() {
-                0.23 + 0.25 * (1. - t).powi(5)
-            } else {
-                0.14 + 0.19 * (1. - t).powi(5)
-            },
-        );
-        let dy = ((v - b.h / 2.).abs() - hy).max(0.);
-        let sy = ((v - b.h / 2. - SHADOW_OFFSET_Y as f32).abs() - hy).max(0.);
+    let is_liquid = matches!(s.material, Some(Material::Liquid));
+    if is_liquid && !s.contrast {
+        // Refined neutral Liquid Glass: clean subtle vertical sheen, soft
+        // full-perimeter inner edge fade (no harsh top white bar), and a
+        // delicate hairline rim controlled smoothly by `border_opacity`.
         let border_scale = s.border_opacity.clamp(0., 1.);
-        let pixel = |dx: f32| {
-            let d = (dx * dx + dy * dy).sqrt() - r;
-            let cover = (0.5 - d).clamp(0., 1.);
-            let shade =
-                (1. - ((dx * dx + sy * sy).sqrt() - r) / SHADOW_EXTENT as f32).clamp(0., 1.);
-            let border = (tokens::RULE + 0.5 + d).clamp(0., 1.) * border_scale;
-            let fill = cover * (alpha_scale + (1. - alpha_scale) * border);
-            let opacity =
-                (a * (fill + (1. - cover) * SHADOW_ALPHA * s.shadow * shade * shade)).clamp(0., 1.);
-            let alpha = (opacity * 255.) as u8;
-            let rgb = mix(base, rim, border);
-            let ch = |k: usize| ((rgb[k] as f32 * fill * a) as u8).min(alpha);
-            PremultipliedColorU8::from_rgba(ch(0), ch(1), ch(2), alpha)
-                .unwrap_or(PremultipliedColorU8::TRANSPARENT)
-        };
-        if first + edge < end.saturating_sub(edge) {
-            row[first + edge..end - edge].fill(pixel(0.));
+        let half_w = b.w / 2.;
+        let half_h = b.h / 2.;
+        let hx = (half_w - r).max(0.);
+        let x_start = first;
+        let x_end = end;
+        for (y, row) in rows.iter_mut().enumerate().take(h_end) {
+            let v = y as f32 + 0.5 - TOP;
+            let t = (v / b.h).clamp(0., 1.);
+            let base = s.material_fill(t);
+            let dy = ((v - half_h).abs() - hy).max(0.);
+            let sy = ((v - half_h - SHADOW_OFFSET_Y as f32).abs() - hy).max(0.);
+            for (x, dst) in row.iter_mut().enumerate().take(x_end).skip(x_start) {
+                let u_px = x as f32 + 0.5 - b.x;
+                let u = (u_px / b.w).clamp(0., 1.);
+                let dx = ((u_px - half_w).abs() - hx).max(0.);
+                let d = (dx * dx + dy * dy).sqrt() - r;
+                let cover = (0.5 - d).clamp(0., 1.);
+                let sd = (dx * dx + sy * sy).sqrt() - r;
+                let shade = (1. - sd / SHADOW_EXTENT as f32).clamp(0., 1.);
+
+                // Subtle neutral diagonal light falloff controlled by `sheen`.
+                let tl = ((1. - u) * (1. - t)).clamp(0., 1.).powi(2);
+                let mut rgb = mix(base, [255, 255, 255], tl * 0.12 * s.sheen.clamp(0., 1.));
+
+                // Soft full-perimeter inner edge glow (no abrupt top strip).
+                let bevel = if d < -0.5 && d > -7.5 {
+                    (1. - (-d - 0.5) / 7.0).clamp(0., 1.).powf(3.2)
+                } else {
+                    0.
+                };
+                if bevel > 0. && border_scale > 0. {
+                    let bevel_w = bevel * border_scale * (0.045 + 0.035 * (1. - t).powi(2));
+                    rgb = mix(rgb, [255, 255, 255], bevel_w);
+                }
+
+                // Clean single hairline perimeter rim scaled by `border_width` and `border_opacity`.
+                let rim_w = s.border_width.clamp(0.5, 2.0);
+                let border = (rim_w - 0.35 + d).clamp(0., 1.) * border_scale;
+                let border_strength = (0.20 + 0.14 * (1. - t).powi(2)).clamp(0., 0.36);
+                let rim = mix(rgb, [255, 255, 255], border_strength);
+                let fill = cover * (alpha_scale + (1. - alpha_scale) * (border * 0.55));
+                let opacity = (a
+                    * (fill + (1. - cover) * (SHADOW_ALPHA + 0.04) * s.shadow * shade * shade))
+                    .clamp(0., 1.);
+                let alpha = (opacity * 255.) as u8;
+                let out_rgb = mix(rgb, rim, border);
+                let ch = |k: usize| ((out_rgb[k] as f32 * fill * a) as u8).min(alpha);
+                *dst = PremultipliedColorU8::from_rgba(ch(0), ch(1), ch(2), alpha)
+                    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+            }
         }
-        for i in 0..edge {
-            if first + i < WIDTH as usize && end > i {
-                let c = pixel((r + SHADOW_EXTENT as f32 - 0.5 - i as f32).max(0.));
-                row[first + i] = c;
-                row[end - 1 - i] = c;
+    } else {
+        for (y, row) in rows.iter_mut().enumerate().take(h_end) {
+            let v = y as f32 + 0.5 - TOP;
+            let t = (v / b.h).clamp(0., 1.);
+            let base = s.material_fill(t);
+            let rim = mix(
+                base,
+                if matches!(s.material, Some(Material::Clear)) {
+                    [255, 255, 255]
+                } else {
+                    mix(s.ink, s.blue, t)
+                },
+                if s.contrast {
+                    0.6
+                } else if matches!(s.material, Some(Material::Clear)) {
+                    0.18 + 0.24 * (1. - t).powi(5)
+                } else if matches!(s.material, Some(Material::Solid)) {
+                    0.12
+                } else if s.material.is_some() {
+                    0.23 + 0.25 * (1. - t).powi(5)
+                } else {
+                    0.14 + 0.19 * (1. - t).powi(5)
+                },
+            );
+            let dy = ((v - b.h / 2.).abs() - hy).max(0.);
+            let sy = ((v - b.h / 2. - SHADOW_OFFSET_Y as f32).abs() - hy).max(0.);
+            let border_scale = s.border_opacity.clamp(0., 1.);
+            let pixel = |dx: f32| {
+                let d = (dx * dx + dy * dy).sqrt() - r;
+                let cover = (0.5 - d).clamp(0., 1.);
+                let shade =
+                    (1. - ((dx * dx + sy * sy).sqrt() - r) / SHADOW_EXTENT as f32).clamp(0., 1.);
+                let border = (tokens::RULE + 0.5 + d).clamp(0., 1.) * border_scale;
+                let fill = cover * (alpha_scale + (1. - alpha_scale) * border);
+                let opacity = (a * (fill + (1. - cover) * SHADOW_ALPHA * s.shadow * shade * shade))
+                    .clamp(0., 1.);
+                let alpha = (opacity * 255.) as u8;
+                let rgb = mix(base, rim, border);
+                let ch = |k: usize| ((rgb[k] as f32 * fill * a) as u8).min(alpha);
+                PremultipliedColorU8::from_rgba(ch(0), ch(1), ch(2), alpha)
+                    .unwrap_or(PremultipliedColorU8::TRANSPARENT)
+            };
+            if first + edge < end.saturating_sub(edge) {
+                row[first + edge..end - edge].fill(pixel(0.));
+            }
+            for i in 0..edge {
+                if first + i < WIDTH as usize && end > i {
+                    let c = pixel((r + SHADOW_EXTENT as f32 - 0.5 - i as f32).max(0.));
+                    row[first + i] = c;
+                    row[end - 1 - i] = c;
+                }
             }
         }
     }
@@ -199,6 +266,7 @@ mod tests {
             Material::Smoke,
             Material::Opal,
             Material::Frost,
+            Material::Liquid,
             Material::Solid,
         ] {
             for (opacity, high_contrast) in [
@@ -211,12 +279,11 @@ mod tests {
                 let mut secondary = f32::INFINITY;
                 let mut composer = f32::INFINITY;
                 let mut selected = f32::INFINITY;
-                for accent in [None, Some("#000000"), Some("#ffffff"), Some("#ff0080")] {
+                {
                     let s = Style::test_default().with_appearance(&Appearance {
                         material,
                         opacity,
                         high_contrast,
-                        accent: accent.map(str::to_owned),
                         ..Default::default()
                     });
                     draw(&mut canvas, bounds, &s, 1., 1., &mut cache);

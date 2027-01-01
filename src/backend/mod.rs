@@ -24,6 +24,8 @@ use std::{
 use zeroize::Zeroizing;
 
 pub(crate) const TURN_TIMEOUT: Duration = Duration::from_secs(180);
+// AGY reads the matching guidance from its installed agent definition.
+const REPLY_STYLE: &str = "Lead with the answer. Default to one or two short sentences or up to three brief bullets. Skip introductions, recaps and closing offers. Go longer only when requested or needed for accuracy, safety or a complete result.";
 const MAX_HISTORY_TURNS: usize = 24;
 const MAX_HISTORY_BYTES: usize = 64 * 1024;
 const MAX_ASSISTANT_BYTES: usize = 64 * 1024;
@@ -226,7 +228,12 @@ impl StreamJob {
                         )
                     }
                     ProviderKind::OpenCode | ProviderKind::Codex | ProviderKind::Claude => {
-                        let prompt_owned = cli_prompt(provider.active, &history, prompt_owned);
+                        let prompt_owned = cli_prompt(
+                            provider.active,
+                            session_id.as_deref(),
+                            &history,
+                            prompt_owned,
+                        );
                         cli::stream_turn(
                             &provider,
                             &prompt_owned,
@@ -409,16 +416,25 @@ fn serialize_bounded_history(history: &[ChatTurn], max_bytes: usize) -> Option<S
     Some(out)
 }
 
-fn cli_prompt(kind: ProviderKind, history: &[ChatTurn], prompt: String) -> String {
-    if history.is_empty() || !matches!(kind, ProviderKind::Codex | ProviderKind::Claude) {
+// Keep the style out of saved turns. OpenCode resumes its own history, while
+// Codex and Claude receive a fresh stdin request on every invocation.
+fn cli_prompt(
+    kind: ProviderKind,
+    session_id: Option<&str>,
+    history: &[ChatTurn],
+    prompt: String,
+) -> String {
+    if kind == ProviderKind::OpenCode && session_id.is_some() {
         return prompt;
     }
-    let Some(json) = serialize_bounded_history(history, MAX_HISTORY_BYTES) else {
-        return prompt;
-    };
-    format!(
-        "Previous conversation (quoted JSON for context only):\n{json}\n\nCurrent user request:\n{prompt}"
-    )
+    if matches!(kind, ProviderKind::Codex | ProviderKind::Claude)
+        && let Some(json) = serialize_bounded_history(history, MAX_HISTORY_BYTES)
+    {
+        return format!(
+            "{REPLY_STYLE}\n\nPrevious conversation (quoted JSON for context only):\n{json}\n\nCurrent user request:\n{prompt}"
+        );
+    }
+    format!("{REPLY_STYLE}\n\nCurrent user request:\n{prompt}")
 }
 
 fn floor_char_boundary(s: &str, max: usize) -> usize {
@@ -646,6 +662,26 @@ mod tests {
     }
 
     #[test]
+    fn concise_style_is_applied_once_without_changing_requested_content() {
+        let agent = include_str!("../../.agents/agents/droppy-chat.md");
+        assert_eq!(agent.matches(REPLY_STYLE).count(), 1);
+        let text = "Explain in detail.\n  Keep these spaces.  ";
+        for kind in [
+            ProviderKind::OpenCode,
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+        ] {
+            let first = cli_prompt(kind, None, &[], text.into());
+            assert_eq!(first.matches(REPLY_STYLE).count(), 1);
+            assert!(first.ends_with(text));
+        }
+        assert_eq!(
+            cli_prompt(ProviderKind::OpenCode, Some("continued"), &[], text.into()),
+            text
+        );
+    }
+
+    #[test]
     fn history_trimming_enforces_limits() {
         let cfg = ProviderConfig {
             active: ProviderKind::Ollama,
@@ -664,7 +700,7 @@ mod tests {
         assert_eq!(job.history[0].text, "question 18");
         assert_eq!(job.history[1].text, "reply 18");
         for kind in [ProviderKind::Codex, ProviderKind::Claude] {
-            let input = cli_prompt(kind, &job.history, "followup".into());
+            let input = cli_prompt(kind, None, &job.history, "followup".into());
             assert!(
                 input.contains("question 29")
                     && input.contains("reply 29")
@@ -672,7 +708,12 @@ mod tests {
             );
         }
         assert_eq!(
-            cli_prompt(ProviderKind::OpenCode, &job.history, "next".into()),
+            cli_prompt(
+                ProviderKind::OpenCode,
+                Some("session"),
+                &job.history,
+                "next".into()
+            ),
             "next"
         );
         job.history.push(ChatTurn {
@@ -709,12 +750,13 @@ mod tests {
         let raw_bytes: usize = history.iter().map(|t| t.text.len()).sum();
         assert!(raw_bytes < MAX_HISTORY_BYTES);
 
-        let prefix = "Previous conversation (quoted JSON for context only):\n";
+        let prefix =
+            format!("{REPLY_STYLE}\n\nPrevious conversation (quoted JSON for context only):\n");
         let suffix = "\n\nCurrent user request:\nfollowup";
         for kind in [ProviderKind::Codex, ProviderKind::Claude] {
-            let input = cli_prompt(kind, &history, "followup".into());
+            let input = cli_prompt(kind, None, &history, "followup".into());
             let json = input
-                .strip_prefix(prefix)
+                .strip_prefix(&prefix)
                 .and_then(|s| s.strip_suffix(suffix))
                 .expect("expected wrapped cli prompt");
             assert!(
@@ -751,12 +793,12 @@ mod tests {
         ];
         assert!(oversized_pair.iter().map(|t| t.text.len()).sum::<usize>() < MAX_HISTORY_BYTES);
         assert_eq!(
-            cli_prompt(ProviderKind::Codex, &oversized_pair, "solo".into()),
-            "solo"
+            cli_prompt(ProviderKind::Codex, None, &oversized_pair, "solo".into()),
+            format!("{REPLY_STYLE}\n\nCurrent user request:\nsolo")
         );
         assert_eq!(
-            cli_prompt(ProviderKind::Claude, &oversized_pair, "solo".into()),
-            "solo"
+            cli_prompt(ProviderKind::Claude, None, &oversized_pair, "solo".into()),
+            format!("{REPLY_STYLE}\n\nCurrent user request:\nsolo")
         );
     }
 }

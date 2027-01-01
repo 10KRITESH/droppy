@@ -24,6 +24,31 @@ fn append_reply_footer(
     }
 }
 
+fn build_steps_meta(chat: &Chat, turn_index: usize, now: Instant) -> blocks::StepsMeta {
+    let rows = chat
+        .steps
+        .iter()
+        .map(|s| blocks::StepRow {
+            verb: s.verb.clone(),
+            target: s.target.clone(),
+            running: s.status == crate::ui::ToolStatus::Running,
+            failed: s.status == crate::ui::ToolStatus::Failed,
+            elapsed_ms: s
+                .elapsed_ms
+                .unwrap_or_else(|| now.duration_since(s.started_at).as_millis() as u64),
+        })
+        .collect::<Vec<_>>();
+    let has_failed = rows.iter().any(|r| r.failed);
+    blocks::StepsMeta {
+        turn_index,
+        expanded: chat.steps_expanded,
+        running: chat.waiting,
+        total_ms: chat.total_step_ms(now),
+        has_failed,
+        rows,
+    }
+}
+
 impl Layout {
     pub fn stream_deadline(&self, ui: &Ui) -> Option<Instant> {
         if !ui.chat.waiting
@@ -40,7 +65,11 @@ impl Layout {
     pub(super) fn measure(&mut self, f: &mut Font, ui: &Ui, now: Instant) {
         let panel_w = tokens::panel_width(ui.style.panel_width);
         let panel_w_key = panel_w as u16;
-        if self.revision == ui.revision && self.measured_panel_width == panel_w_key {
+        let font_scale_key = (ui.style.font_scale.clamp(0.9, 1.25) * 100.).round() as u16;
+        if self.revision == ui.revision
+            && self.measured_panel_width == panel_w_key
+            && self.measured_font_scale == font_scale_key
+        {
             return;
         }
         let c = &ui.chat;
@@ -51,8 +80,9 @@ impl Layout {
             return;
         }
         let (prose_w, code_w, question_w) = blocks::wrap_widths(panel_w);
-        if self.measured_panel_width != panel_w_key {
+        if self.measured_panel_width != panel_w_key || self.measured_font_scale != font_scale_key {
             self.measured_panel_width = panel_w_key;
+            self.measured_font_scale = font_scale_key;
             self.history_revision = None;
             self.history_seqs.clear();
             self.history_blocks.clear();
@@ -60,7 +90,12 @@ impl Layout {
         self.measure_due = None;
         self.revision = ui.revision;
         self.last_stream_format = Some(now);
-        if self.history_revision != Some(ui.turn) {
+        let hist_steps_sig: u64 = ui.history.iter().enumerate().fold(0u64, |acc, (i, t)| {
+            acc ^ (((t.steps.len() as u64) << 1) | u64::from(t.steps_expanded))
+                .rotate_left((i as u32) * 3)
+        });
+        if self.history_revision != Some(ui.turn) || self.history_steps_sig != hist_steps_sig {
+            self.history_steps_sig = hist_steps_sig;
             if ui.history.is_empty() {
                 self.history_seqs.clear();
                 self.history_blocks.clear();
@@ -97,15 +132,22 @@ impl Layout {
                     if !new_groups.is_empty() {
                         total += TURN_GAP;
                     }
-                    let q = build_plain_block_with_width(
+                    let q = blocks::build_question_block_with_width(
                         f,
-                        Kind::Question,
+                        past.quote_text().as_deref(),
                         &past.question,
                         total,
                         question_w,
                     );
                     total += q.height();
                     group.push(q);
+                    if !past.steps.is_empty() && ui.show_tool_activity {
+                        total += TURN_GAP;
+                        let meta = build_steps_meta(past, new_groups.len(), now);
+                        let sb = Block::from_steps(meta, total, prose_w);
+                        total += sb.height();
+                        group.push(sb);
+                    }
                     total += TURN_GAP;
                     let (ans_blocks, next_top) =
                         build_doc_blocks_with_width(f, &past.answer, total, prose_w, code_w);
@@ -147,9 +189,9 @@ impl Layout {
                 total + TURN_GAP
             };
             if !c.question.is_empty() {
-                self.blocks.push(build_plain_block_with_width(
+                self.blocks.push(blocks::build_question_block_with_width(
                     f,
-                    Kind::Question,
+                    c.quote_text().as_deref(),
                     &c.question,
                     self.latest,
                     question_w,
@@ -174,15 +216,22 @@ impl Layout {
             self.total += TURN_GAP;
         }
         if c.waiting && c.answer.is_empty() {
-            let blk = build_plain_block_with_width(
-                f,
-                Kind::Waiting,
-                if ui.tool { "Using tools" } else { "Thinking" },
-                self.total,
-                prose_w,
-            );
-            self.total += blk.height();
-            self.blocks.push(blk);
+            if !c.steps.is_empty() && ui.show_tool_activity {
+                let meta = build_steps_meta(c, ui.history.len(), now);
+                let sb = Block::from_steps(meta, self.total, prose_w);
+                self.total += sb.height();
+                self.blocks.push(sb);
+            } else {
+                let blk = build_plain_block_with_width(
+                    f,
+                    Kind::Waiting,
+                    if ui.tool { "Using tools" } else { "Thinking" },
+                    self.total,
+                    prose_w,
+                );
+                self.total += blk.height();
+                self.blocks.push(blk);
+            }
         } else if c.error {
             let mut err_blk = build_plain_block_with_width(
                 f,
@@ -202,6 +251,12 @@ impl Layout {
                 self.blocks.push(det);
             }
         } else {
+            if !c.steps.is_empty() && ui.show_tool_activity {
+                let meta = build_steps_meta(c, ui.history.len(), now);
+                let sb = Block::from_steps(meta, self.total, prose_w);
+                self.total += sb.height() + BLOCK_GAP;
+                self.blocks.push(sb);
+            }
             let (ans_blocks, next_top) =
                 build_doc_blocks_with_width(f, &c.answer, self.total, prose_w, code_w);
             self.total = next_top;

@@ -159,7 +159,59 @@ fn fallback_secret_for(provider: &ProviderConfig) -> Option<Zeroizing<String>> {
     (!val.is_empty()).then(|| Zeroizing::new(val))
 }
 
-pub(crate) fn parse_opencode_line_redacted(line: &str, secret: Option<&str>) -> Vec<Event> {
+pub(crate) fn compact_tool_target(raw: &str, max_chars: usize) -> String {
+    let cleaned = crate::config::sanitize_label(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn tool_info_from_json(name: &str, val: &Value) -> Option<crate::agy::ToolInfo> {
+    let n = name.trim();
+    let lower = n.to_ascii_lowercase();
+    let verb = if lower.contains("read") || lower.contains("view") {
+        "Read"
+    } else if lower.contains("edit") || lower.contains("replace") {
+        "Edited"
+    } else if lower.contains("write") || lower.contains("create") {
+        "Wrote"
+    } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
+        "Searched"
+    } else if lower.contains("command") || lower.contains("bash") || lower.contains("shell") {
+        "Ran"
+    } else if lower.contains("fetch") || lower.contains("url") {
+        "Fetched"
+    } else if lower.is_empty() {
+        return None;
+    } else {
+        "Used"
+    };
+    let raw_target = val
+        .pointer("/part/state/input/command")
+        .or_else(|| val.pointer("/part/state/input/filePath"))
+        .or_else(|| val.pointer("/part/state/input/path"))
+        .or_else(|| val.pointer("/part/state/input/query"))
+        .or_else(|| val.pointer("/part/state/title"))
+        .or_else(|| val.pointer("/item/command"))
+        .or_else(|| val.pointer("/item/changes/0/path"))
+        .or_else(|| val.pointer("/item/tool"))
+        .or_else(|| val.pointer("/input/command"))
+        .or_else(|| val.pointer("/input/file_path"))
+        .or_else(|| val.pointer("/input/path"))
+        .or_else(|| val.pointer("/input/query"))
+        .or_else(|| val.pointer("/input/pattern"))
+        .and_then(Value::as_str)?;
+    Some(crate::agy::ToolInfo {
+        verb: verb.into(),
+        target: compact_tool_target(raw_target, 48),
+    })
+}
+
+fn parse_opencode_line_redacted(line: &str, secret: Option<&str>) -> Vec<Event> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
         return Vec::new();
@@ -188,7 +240,18 @@ pub(crate) fn parse_opencode_line_redacted(line: &str, secret: Option<&str>) -> 
                 out.push(Event::Delta(text.to_owned()));
             }
         }
-        "tool_use" | "tool" | "tool_call" => out.push(Event::Tool),
+        "tool_use" | "tool" | "tool_call" => {
+            out.push(Event::Tool);
+            let name = val
+                .pointer("/part/tool")
+                .or_else(|| val.get("tool"))
+                .or_else(|| val.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(info) = tool_info_from_json(name, &val) {
+                out.push(Event::ToolInfo(info));
+            }
+        }
         "error" => {
             let msg = val
                 .pointer("/error/data/message")
@@ -226,6 +289,9 @@ pub(crate) fn parse_codex_line(line: &str) -> Vec<Event> {
                 .unwrap_or("");
             if matches!(kind, "command_execution" | "mcp_tool_call" | "file_change") {
                 out.push(Event::Tool);
+                if let Some(info) = tool_info_from_json(kind, &val) {
+                    out.push(Event::ToolInfo(info));
+                }
             }
         }
         "item.completed" => {
@@ -299,7 +365,13 @@ fn parse_claude_line(line: &str, state: &mut ClaudeOutput) -> Vec<Event> {
                                 out.push(Event::Delta(text.to_owned()));
                             }
                         }
-                        "tool_use" => out.push(Event::Tool),
+                        "tool_use" => {
+                            out.push(Event::Tool);
+                            let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                            if let Some(info) = tool_info_from_json(name, block) {
+                                out.push(Event::ToolInfo(info));
+                            }
+                        }
                         _ => {}
                     }
                 }

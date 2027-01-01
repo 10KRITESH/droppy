@@ -180,10 +180,11 @@ impl App {
         config: Option<crate::config::Config>,
         reason: Option<&'static str>,
     ) {
+        let recovering = self.ui.invalid_config && config.is_some();
         if config.is_none() {
             let had_deferred = self.deferred.is_some();
             let had_always_allow = self.has_always_allow();
-            if self.ui.auto_approve || !self.ui.sandbox || had_deferred || had_always_allow {
+            if self.ui.auto_approve || !self.ui.sandbox() || had_deferred || had_always_allow {
                 self.set_approval(false);
                 self.set_sandbox(true);
                 if self.ui.chat.waiting || had_deferred {
@@ -200,10 +201,17 @@ impl App {
             }
             self.dirty = true;
         }
+        self.ui.invalid_config = config.is_none();
         let mut next = config.unwrap_or_default();
         let provider = std::mem::replace(&mut next.provider, self.config.provider.clone());
         self.config = next;
         self.update_provider(provider, reason.is_none());
+        if recovering && self.ui.turn == 0 && self.conversation.is_none() && !self.ui.chat.waiting {
+            // An idle warmup may still be running under the fallback policy.
+            self.stop_job_async();
+            self.warmed = false;
+            self.ui.sandbox_requested = self.config.sandbox_default;
+        }
         self.apply_permission_timeout();
         self.apply_ui_prefs();
     }
@@ -221,7 +229,11 @@ impl App {
             && let Some(provider) = self.pending_provider.take()
         {
             self.reset_provider_session();
+            let changed_kind = self.config.provider.active != provider.active;
             self.config.provider = provider;
+            if changed_kind {
+                self.ui.sandbox_requested = self.config.sandbox_default;
+            }
             self.apply_ui_prefs();
         }
     }
@@ -255,7 +267,6 @@ impl App {
             .filter(|s| !s.is_empty());
         if !self.config.provider.active.supports_approvals() {
             self.ui.auto_approve = false;
-            self.ui.sandbox = true;
             self.had_auto_approve = false;
         }
     }
@@ -286,17 +297,17 @@ impl App {
     }
 
     pub fn set_approval(&mut self, enabled: bool) {
-        if enabled && !self.config.provider.active.supports_approvals() {
+        if enabled && (self.ui.invalid_config || !self.config.provider.active.supports_approvals())
+        {
             self.ui.auto_approve = false;
             self.had_auto_approve = false;
             return;
         }
-        if self.ui.auto_approve != enabled || (enabled && !self.ui.sandbox) {
+        if self.ui.auto_approve != enabled {
             self.stop_job_async();
             self.warmed = false;
             self.ui.auto_approve = enabled;
             if enabled {
-                self.ui.sandbox = true;
                 self.had_auto_approve = true;
             }
             self.ui.pressed = Hit::None;
@@ -307,8 +318,7 @@ impl App {
     }
 
     pub fn set_sandbox(&mut self, enabled: bool) {
-        if !self.config.provider.active.supports_approvals() {
-            self.ui.sandbox = true;
+        if self.ui.invalid_config || !self.config.provider.active.supports_approvals() {
             return;
         }
         if !enabled {
@@ -334,10 +344,10 @@ impl App {
                 return;
             }
         }
-        if self.ui.sandbox != enabled {
+        if self.ui.sandbox() != enabled {
             self.stop_job_async();
             self.warmed = false;
-            self.ui.sandbox = enabled;
+            self.ui.sandbox_requested = enabled;
             self.ui.pressed = Hit::None;
             self.ui.notify(if enabled {
                 "Sandbox on — restarts backend"
@@ -357,7 +367,7 @@ impl App {
         let model = self.ui.picker.active.id.clone();
         let conversation = self.conversation.clone();
         let auto = self.ui.auto_approve;
-        let sandbox = self.ui.sandbox;
+        let sandbox = self.ui.sandbox();
         self.warming = crate::worker::Worker::spawn("droppy-warm", move || {
             crate::backend::Session::start(
                 &provider,
@@ -381,7 +391,7 @@ impl App {
                 &self.ui.picker.active.id,
                 self.conversation.as_deref(),
                 self.ui.auto_approve,
-                self.ui.sandbox,
+                self.ui.sandbox(),
             )?;
             job.set_permission_timeout(std::time::Duration::from_secs(
                 u64::from(self.config.permission_timeout_mins) * 60,
@@ -437,6 +447,7 @@ impl App {
 
     pub fn reset_chat(&mut self, style: Style) {
         self.ui.reset_chat(style);
+        self.ui.sandbox_requested = self.config.sandbox_default;
         self.activate_pending();
         self.paste = None;
         self.had_auto_approve = false;
@@ -492,6 +503,7 @@ impl App {
         if self.ui.retry() {
             // A fresh attachment belongs to this draft, not the failed turn.
             self.ui.draft.insert(&self.ui.chat.question);
+            self.ui.quote = self.ui.chat.quote.clone();
             self.ui.set_expanded(now, true);
             self.dirty = true;
             return;
@@ -508,6 +520,12 @@ impl App {
             return;
         }
         // Never send a hidden attachment silently when collapsed.
+        if !self.ui.expanded() && self.ui.quote.is_some() {
+            self.ui.set_expanded(now, true);
+            self.ui.notify("Review quote, then press Enter");
+            self.dirty = true;
+            return;
+        }
         if !self.ui.expanded() && matches!(self.ui.attachment, Attachment::Ready(_)) {
             self.ui.set_expanded(now, true);
             self.ui.notify("Review attachment, then press Enter");
@@ -515,9 +533,19 @@ impl App {
             return;
         }
         let shot = self.ui.attachment.take_ready();
-        if shot.is_some()
-            && (self.ui.auto_approve || self.had_auto_approve || self.has_always_allow())
+        let reset_grants = shot.is_some()
+            && (self.ui.auto_approve || self.had_auto_approve || self.has_always_allow());
+        // Pin isolation once a protected turn starts. Disabling automatic
+        // approvals later must not downgrade a conversation in progress.
+        if self.config.provider.active.supports_approvals() && (shot.is_some() || self.ui.sandbox())
         {
+            if !self.ui.sandbox() {
+                self.stop_job_async();
+                self.warmed = false;
+            }
+            self.ui.sandbox_requested = true;
+        }
+        if reset_grants {
             // Never carry an auto-approved or always-allow conversation history into an image turn,
             // including an idle safe-mode job that already resumed the old conversation.
             self.ui.auto_approve = false;
@@ -546,7 +574,7 @@ impl App {
     fn send_turn(&mut self, shot: Option<crate::capture::Screenshot>) {
         let result = self.ensure_session().and_then(|()| {
             let job = self.job.as_mut().context("Session unavailable")?;
-            let base_prompt = self.context.prompt(&self.ui.chat.question);
+            let base_prompt = self.context.prompt(&self.ui.chat.prompt());
             if let Some(mut shot) = shot {
                 let prompt = if let Some(ref win) = shot.window_label {
                     format!(
@@ -660,6 +688,20 @@ impl App {
                     self.ui.revision += 1;
                     self.dirty = true;
                 }
+                Event::ToolInfo(info) if self.ui.chat.waiting => {
+                    self.ui.tool = true;
+                    self.ui.chat.had_tool = true;
+                    self.ui
+                        .chat
+                        .record_tool_step(info.verb, info.target, Instant::now());
+                    self.ui.revision += 1;
+                    self.dirty = true;
+                }
+                Event::ToolFailed if self.ui.chat.waiting => {
+                    self.ui.chat.fail_active_step(Instant::now());
+                    self.ui.revision += 1;
+                    self.dirty = true;
+                }
                 Event::Permission(request) if self.ui.chat.waiting => {
                     self.ui.set_approval_prompt(
                         request.title,
@@ -678,6 +720,7 @@ impl App {
                     self.context.complete(&self.ui.chat.question, &text);
                     self.stream.clear();
                     self.stream_dirty = false;
+                    self.ui.chat.finish_steps(false, Instant::now());
                     self.ui.answered(text, false);
                     self.ui.carried = self.context.fresh();
                     if self.context.fresh() {
@@ -703,6 +746,7 @@ impl App {
                     }
                     self.stream.clear();
                     self.stream_dirty = false;
+                    self.ui.chat.finish_steps(false, Instant::now());
                     self.ui.answered(text, false);
                     self.dirty = true;
                 }
@@ -718,6 +762,7 @@ impl App {
                     self.stream_dirty = false;
                     if self.ui.chat.waiting {
                         let had_tool = self.ui.chat.had_tool;
+                        self.ui.chat.finish_steps(true, Instant::now());
                         self.abandon_session();
                         if !partial.trim().is_empty() {
                             let msg = if had_tool {
@@ -1042,6 +1087,7 @@ mod tests {
         });
         app.ui.picker.active.id = "--invalid".into();
         app.submit(now);
+        assert!(app.ui.sandbox());
         assert!(!app.had_always_allow);
         assert!(!app.warmed);
         assert!(app.conversation.is_none());
@@ -1210,12 +1256,45 @@ mod tests {
         let mut app = App::new(Ui::new(Style::load(), Instant::now()));
         app.set_sandbox(false);
         app.set_approval(true);
-        assert!(app.ui.auto_approve && app.ui.sandbox);
+        assert!(app.ui.auto_approve && app.ui.sandbox());
         app.set_sandbox(false);
-        assert!(app.ui.auto_approve && app.ui.sandbox);
+        assert!(app.ui.auto_approve && app.ui.sandbox());
         app.set_approval(false);
+        assert!(!app.ui.sandbox());
+        app.set_sandbox(true);
+        app.set_approval(true);
+        app.set_approval(false);
+        assert!(app.ui.sandbox());
+    }
+
+    #[test]
+    fn sandbox_defaults_follow_provider_and_new_chat_only() {
+        let mut app = App::new(Ui::new(Style::test_default(), Instant::now()));
+        let mut cfg = crate::config::Config::default();
+        cfg.provider.active = crate::config::ProviderKind::Ollama;
+        app.reload_config(Some(cfg.clone()));
+        app.reset_chat(Style::test_default());
+        assert!(app.ui.sandbox());
+        cfg.provider.active = crate::config::ProviderKind::Agy;
+        app.reload_config(Some(cfg.clone()));
+        assert!(!app.ui.sandbox());
+        cfg.sandbox_default = true;
+        app.reload_live_config(Some(cfg.clone()), None);
+        assert!(!app.ui.sandbox());
+        app.reset_chat(Style::test_default());
+        assert!(app.ui.sandbox());
+        cfg.sandbox_default = false;
+        app.reload_live_config(Some(cfg), None);
+        assert!(app.ui.sandbox());
+        app.reset_chat(Style::test_default());
+        assert!(!app.ui.sandbox());
+        app.reload_config(None);
+        app.reset_chat(Style::test_default());
         app.set_sandbox(false);
-        assert!(!app.ui.sandbox);
+        app.set_approval(true);
+        assert!(app.ui.sandbox() && !app.ui.auto_approve);
+        app.reload_config(Some(Default::default()));
+        assert!(!app.ui.sandbox());
     }
 
     #[test]
@@ -1223,29 +1302,28 @@ mod tests {
         let now = Instant::now();
         let mut app = App::new(Ui::new(Style::load(), now));
         app.ui.set_expanded(now, true);
-        assert!(app.ui.sandbox);
+        assert!(!app.ui.sandbox());
         assert!(app.ui.sandbox_available());
+        app.set_sandbox(true);
+        assert!(app.ui.sandbox());
+        assert_eq!(
+            app.ui.notice.map(|(msg, _)| msg),
+            Some("Sandbox on — restarts backend")
+        );
         app.set_sandbox(false);
-        assert!(!app.ui.sandbox);
+        assert!(!app.ui.sandbox());
         assert!(!app.ui.auto_approve);
         assert_eq!(
             app.ui.notice.map(|(msg, _)| msg),
             Some("Sandbox off (no OS isolation) — restarts backend")
         );
         app.set_sandbox(true);
-        assert_eq!(
-            app.ui.notice.map(|(msg, _)| msg),
-            Some("Sandbox on — restarts backend")
-        );
-        app.set_sandbox(false);
         app.reset_chat(Style::load());
-        assert!(app.ui.sandbox);
+        assert!(!app.ui.sandbox());
 
-        app.set_sandbox(false);
-        assert!(!app.ui.sandbox);
         app.config.provider.active = crate::config::ProviderKind::Ollama;
         app.apply_ui_prefs();
-        assert!(app.ui.sandbox);
+        assert!(app.ui.sandbox());
         assert!(!app.ui.sandbox_available());
     }
     #[test]
@@ -1296,10 +1374,11 @@ mod tests {
 
         let now = Instant::now();
         let mut after_sandbox = App::new(Ui::new(Style::load(), now));
+        after_sandbox.ui.sandbox_requested = true;
         after_sandbox.conversation = Some("tainted-sandbox".into());
         // DRP-002: disabling sandbox mid-conversation is blocked.
         after_sandbox.set_sandbox(false);
-        assert!(after_sandbox.ui.sandbox);
+        assert!(after_sandbox.ui.sandbox());
         after_sandbox
             .context
             .complete("prior", &"x".repeat(96 * 1024));
@@ -1419,11 +1498,11 @@ mod tests {
                 }
                 proptest::prop_assert!(app.stream.len() <= 1024 * 1024);
                 if app.ui.auto_approve {
-                    proptest::prop_assert!(app.ui.sandbox);
+                    proptest::prop_assert!(app.ui.sandbox());
                 }
                 if !app.ui.provider_kind.supports_approvals() {
                     proptest::prop_assert!(!app.ui.auto_approve);
-                    proptest::prop_assert!(app.ui.sandbox);
+                    proptest::prop_assert!(app.ui.sandbox());
                 }
                 if !app.ui.chat.waiting {
                     proptest::prop_assert!(app.ui.chat.approval.is_none());

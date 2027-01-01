@@ -28,6 +28,7 @@ fn cancel_and_join<T: Send + 'static>(worker: &mut Option<Worker<T>>, cancel: &A
 
 pub enum Action {
     Copy,
+    Selection,
     Cut(String, std::ops::Range<usize>),
     Block(usize, std::sync::Arc<str>),
 }

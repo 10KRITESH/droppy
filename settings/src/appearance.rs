@@ -1,16 +1,45 @@
 use super::*;
 use crate::config::MAX_PRESETS;
 
-pub(super) const MATERIALS: [(Material, &str); 5] = [
-    (Material::Frost, "Frost"),
-    (Material::Clear, "Clear"),
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AppearanceTab {
+    #[default]
+    Glass,
+    Borders,
+    Layout,
+    TypeChrome,
+    Looks,
+}
+
+const APPEARANCE_TABS: [(AppearanceTab, &str); 5] = [
+    (AppearanceTab::Glass, "Glass"),
+    (AppearanceTab::Borders, "Borders"),
+    (AppearanceTab::Layout, "Layout"),
+    (AppearanceTab::TypeChrome, "Type & Chrome"),
+    (AppearanceTab::Looks, "Looks"),
+];
+
+pub(super) const MATERIALS: [(Material, &str); 3] = [
     (Material::Smoke, "Smoke"),
-    (Material::Opal, "Opal"),
+    (Material::Liquid, "Liquid"),
     (Material::Solid, "Solid"),
 ];
 
-fn starter_looks() -> [(&'static str, &'static str, Appearance); 3] {
+fn starter_looks() -> [(&'static str, &'static str, Appearance); 2] {
     [
+        (
+            "Liquid Glass",
+            "Liquid · 55%",
+            Appearance {
+                material: Material::Liquid,
+                opacity: 55,
+                blur: 20,
+                border_opacity: 40,
+                tint: 20,
+                follow_ryoku_colors: false,
+                ..Appearance::default()
+            },
+        ),
         (
             "Quiet Graphite",
             "Smoke · 82%",
@@ -19,28 +48,6 @@ fn starter_looks() -> [(&'static str, &'static str, Appearance); 3] {
                 opacity: 82,
                 blur: 18,
                 border_opacity: 75,
-                ..Appearance::default()
-            },
-        ),
-        (
-            "Airy Clear",
-            "Clear · 40%",
-            Appearance {
-                material: Material::Clear,
-                opacity: 40,
-                blur: 14,
-                border_opacity: 85,
-                ..Appearance::default()
-            },
-        ),
-        (
-            "Daylight Frost",
-            "Frost · 76%",
-            Appearance {
-                material: Material::Frost,
-                opacity: 76,
-                blur: 20,
-                border_opacity: 90,
                 ..Appearance::default()
             },
         ),
@@ -56,21 +63,15 @@ fn anchor_label(anchor: Anchor) -> &'static str {
 }
 
 fn material_label(material: Material) -> &'static str {
-    MATERIALS
-        .iter()
-        .find(|(m, _)| *m == material)
-        .map_or("Clear", |(_, name)| *name)
+    match material {
+        Material::Frost => "Frost",
+        Material::Clear => "Clear",
+        Material::Smoke => "Smoke",
+        Material::Opal => "Opal",
+        Material::Liquid => "Liquid",
+        Material::Solid => "Solid",
+    }
 }
-
-// Audited swatch data: literal colors depict the selectable accent presets.
-const ACCENTS: [(&str, &str, u32); 6] = [
-    ("Cyan", "#6ab3d6", 0x6ab3d6),
-    ("Blue", "#7aa2f7", 0x7aa2f7),
-    ("Violet", "#a78bfa", 0xa78bfa),
-    ("Teal", "#5fb8a8", 0x5fb8a8),
-    ("Rose", "#e07fa4", 0xe07fa4),
-    ("Amber", "#dca95a", 0xdca95a),
-];
 
 impl Settings {
     pub(super) fn save_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -116,58 +117,171 @@ impl Settings {
 
     pub(super) fn appearance_page(&self, a: Appearance, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let ring = theme.ring;
         let mut preview_stage = div()
             .relative()
             .w_full()
             .h(px(wallpaper::PREVIEW_HEIGHT as f32))
-            .rounded(theme.radius)
+            .rounded_xl()
             .overflow_hidden()
             .bg(theme.group_box)
             .border_1()
-            .border_color(theme.border)
-            .flex()
-            .items_center()
-            .justify_center();
+            .border_color(theme.border);
 
         if let Some(image) = &self.preview.preview {
-            preview_stage =
-                preview_stage.child(img(image.clone()).size_full().object_fit(ObjectFit::Cover));
+            preview_stage = preview_stage.child(
+                img(image.clone())
+                    .w_full()
+                    .h_full()
+                    .object_fit(ObjectFit::Cover),
+            );
         } else if let Some(err) = &self.preview.preview_error {
-            preview_stage = preview_stage.child(hint(cx, format!("Preview unavailable · {err}")));
+            preview_stage = preview_stage
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(hint(cx, format!("Preview unavailable · {err}")));
         } else {
-            preview_stage = preview_stage.child(hint(cx, "Rendering…"));
+            preview_stage = preview_stage
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(hint(cx, "Rendering…"));
         }
 
-        let mode_row = h_flex()
-            .gap_3()
-            .flex_wrap()
+        // Option A compact toolbar right below the panoramic live preview:
+        // circular wallpaper swatches · Compact/Expanded · inline blur · Reset.
+        let mut swatch_row = h_flex().gap_2().items_center();
+        for idx in 0..3usize {
+            let active = self.preview.wallpaper == idx;
+            swatch_row = swatch_row.child(
+                div()
+                    .id(("wallpaper-swatch", idx))
+                    .size(px(26.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(if active {
+                        theme.foreground
+                    } else {
+                        theme.border
+                    })
+                    .when_some(self.swatches.get(idx), |d, swatch| {
+                        d.child(img(swatch.clone()).size_full().object_fit(ObjectFit::Cover))
+                    })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.preview.wallpaper != idx {
+                            s.preview.wallpaper = idx;
+                            s.refresh_cards(cx);
+                            s.refresh(cx);
+                        }
+                    })),
+            );
+        }
+
+        let blur_slider = &self.inputs.sliders[SliderId::Blur as usize];
+        let preview_toolbar = h_flex()
+            .w_full()
+            .justify_between()
             .items_center()
-            .child(self.segmented(
-                "preview-mode",
-                &[("Compact", false), ("Expanded", true)],
-                self.preview.expanded,
-                |s, val, cx| {
-                    if s.preview.expanded != val {
-                        s.preview.expanded = val;
-                        s.refresh(cx);
-                    }
-                },
-                cx,
-            ))
-            .child(self.segmented(
-                "preview-wallpaper",
-                &[("Silk", 0usize), ("Sunrise", 1usize), ("Graphite", 2usize)],
-                self.preview.wallpaper,
-                |s, val, cx| {
-                    if s.preview.wallpaper != val {
-                        s.preview.wallpaper = val;
-                        s.refresh_cards(cx);
-                        s.refresh(cx);
-                    }
-                },
-                cx,
-            ));
+            .gap_3()
+            .px_1()
+            .py_1()
+            .child(swatch_row)
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_center()
+                    .child(self.segmented(
+                        "preview-mode",
+                        &[("Compact", false), ("Expanded", true)],
+                        self.preview.expanded,
+                        |s, val, cx| {
+                            if s.preview.expanded != val {
+                                s.preview.expanded = val;
+                                s.refresh(cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Sample blur"),
+                            )
+                            .child(div().w(px(108.)).child(Slider::new(blur_slider))),
+                    ),
+            )
+            .child(
+                Button::new("reset-appearance")
+                    .ghost()
+                    .xsmall()
+                    .label("Reset")
+                    .disabled(self.draft.appearance.is_none())
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.push_undo();
+                        s.draft.appearance = None;
+                        s.sync_controls(window, cx);
+                    })),
+            );
+
+        // Option A clean 5-tab segmented bar right below the preview toolbar.
+        let mut tab_bar = h_flex()
+            .w_full()
+            .p_1()
+            .gap_1()
+            .rounded_lg()
+            .bg(theme.group_box)
+            .border_1()
+            .border_color(theme.border);
+        for (idx, (tab, label)) in APPEARANCE_TABS.into_iter().enumerate() {
+            let active = self.appearance_tab == tab;
+            tab_bar = tab_bar.child(
+                div()
+                    .id(("appearance-tab", idx))
+                    .flex_1()
+                    .h_7()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .bg(if active {
+                        theme.secondary
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme.secondary_active
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .text_color(if active {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.appearance_tab != tab {
+                            s.appearance_tab = tab;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
 
         let mut material_row = h_flex().gap_2();
         for (idx, (material, name)) in MATERIALS.into_iter().enumerate() {
@@ -181,13 +295,18 @@ impl Settings {
                     .child(
                         div()
                             .w_full()
-                            .h(rems(3.))
+                            .h(rems(3.25))
                             .rounded_md()
                             .overflow_hidden()
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(if active { theme.primary } else { theme.border })
                             .when_some(self.preview.cards.get(idx), |d, card| {
-                                d.child(img(card.clone()).size_full().object_fit(ObjectFit::Cover))
+                                d.child(
+                                    img(card.clone())
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
                             }),
                     )
                     .child(
@@ -227,82 +346,6 @@ impl Settings {
                         if s.appearance_ref().material != material {
                             s.push_undo();
                             s.appearance().material = material;
-                            s.refresh(cx);
-                        }
-                    })),
-            );
-        }
-
-        let accent_total = ACCENTS.len() + 1;
-        let mut accent_row = h_flex().gap_2().child(
-            div()
-                .id("accent-system-wrap")
-                .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
-                    if group_key(event, 0, accent_total, window, cx) {
-                        cx.stop_propagation();
-                        if s.appearance_ref().accent.is_some() {
-                            s.push_undo();
-                            s.appearance().accent = None;
-                            s.refresh(cx);
-                        }
-                    }
-                }))
-                .child(
-                    Button::new("accent-system")
-                        .xsmall()
-                        .label("System")
-                        .when(a.accent.is_none(), |b| b.secondary())
-                        .when(a.accent.is_some(), |b| b.ghost())
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if s.appearance_ref().accent.is_some() {
-                                s.push_undo();
-                                s.appearance().accent = None;
-                                s.refresh(cx);
-                            }
-                        })),
-                ),
-        );
-        for (idx, (name, hex, color)) in ACCENTS.into_iter().enumerate() {
-            let active = a
-                .accent
-                .as_deref()
-                .is_some_and(|v| v.eq_ignore_ascii_case(hex));
-            accent_row = accent_row.child(
-                div()
-                    .id(("accent", idx))
-                    .tab_index(0)
-                    .role(Role::Button)
-                    .aria_label(name)
-                    .aria_toggled(active.into())
-                    .size_6()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_2()
-                    .when(active, |d| d.border_color(theme.foreground))
-                    .when(!active, |d| {
-                        d.border_color(theme.group_box)
-                            .hover(|d| d.border_color(theme.muted_foreground))
-                    })
-                    .active(|s| s.bg(theme.secondary_active))
-                    .focus_visible(move |s| focus_ring(s, ring))
-                    .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
-                    .child(div().size_4().rounded_full().bg(rgb(color)))
-                    .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
-                        if group_key(event, idx + 1, accent_total, window, cx) {
-                            cx.stop_propagation();
-                            if s.appearance_ref().accent.as_deref() != Some(hex) {
-                                s.push_undo();
-                                s.appearance().accent = Some(hex.to_owned());
-                                s.refresh(cx);
-                            }
-                        }
-                    }))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.appearance_ref().accent.as_deref() != Some(hex) {
-                            s.push_undo();
-                            s.appearance().accent = Some(hex.to_owned());
                             s.refresh(cx);
                         }
                     })),
@@ -585,32 +628,9 @@ impl Settings {
             Some("Readability depends on the background behind blur.")
         };
 
-        let preview_controls = SurfaceGroup::new()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap_3()
-                    .px_3p5()
-                    .py_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Preview size"),
-                    )
-                    .child(mode_row),
-            )
-            .child(pages::divider(cx))
-            .child(self.slider_row_opts(
-                SliderId::Blur,
-                "Sample blur",
-                Some("Preview only — Hyprland controls real overlay blur."),
-                None,
-                false,
-                cx,
-            ));
+        let material_card = SurfaceGroup::new().child(div().p_3().child(material_row));
 
-        let bar_controls = SurfaceGroup::new()
+        let surface_card = SurfaceGroup::new()
             .child(self.slider_row_opts(
                 SliderId::Opacity,
                 "Opacity",
@@ -620,35 +640,134 @@ impl Settings {
                 cx,
             ))
             .child(pages::divider(cx))
-            .child(self.slider_row(SliderId::CornerRadius, "Corner radius", cx))
+            .child(self.slider_row_opts(
+                SliderId::Tint,
+                "Glass tint",
+                Some(if a.material == Material::Liquid {
+                    "0% clear light glass · 100% dark smoked glass"
+                } else {
+                    "Only applies to Liquid Glass."
+                }),
+                None,
+                a.material != Material::Liquid,
+                cx,
+            ))
+            .child(pages::divider(cx))
+            .child(pages::row_item(
+                cx,
+                "Glass tone",
+                Some("Subtle color temperature"),
+                self.segmented(
+                    "glass-tone",
+                    &[
+                        ("Neutral", GlassTone::Neutral),
+                        ("Cool", GlassTone::Cool),
+                        ("Warm", GlassTone::Warm),
+                    ],
+                    a.glass_tone,
+                    |s, tone, cx| {
+                        if s.appearance_ref().glass_tone != tone {
+                            s.push_undo();
+                            s.appearance().glass_tone = tone;
+                            s.refresh(cx);
+                        }
+                    },
+                    cx,
+                ),
+            ))
             .child(pages::divider(cx))
             .child(self.slider_row_opts(
-                SliderId::BorderOpacity,
-                "Border opacity",
-                Some("Strength of the outer hairline rim."),
+                SliderId::Sheen,
+                "Diagonal sheen",
+                Some("Top-left specular reflection"),
+                None,
+                a.material != Material::Liquid,
+                cx,
+            ))
+            .child(pages::divider(cx))
+            .child(self.slider_row_opts(
+                SliderId::ComposerFill,
+                "Composer fill",
+                Some("Input pill background strength"),
                 None,
                 false,
                 cx,
             ))
             .child(pages::divider(cx))
+            .child(pages::row_item(
+                cx,
+                "Real blur rule",
+                Some("Add to ~/.config/hypr/hyprland.conf for live compositor blur"),
+                div()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.group_box)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child("layerrule = blur, droppy"),
+            ));
+
+        let borders_card = SurfaceGroup::new()
+            .child(self.slider_row_opts(
+                SliderId::BorderOpacity,
+                "Outer border",
+                Some("Strength of the panel outer hairline rim (0% hides it)"),
+                None,
+                false,
+                cx,
+            ))
+            .child(pages::divider(cx))
+            .child(self.slider_row_opts(
+                SliderId::InnerBorderOpacity,
+                "Inner outlines",
+                Some("Composer, bubble, capsule and code chip outlines"),
+                None,
+                false,
+                cx,
+            ))
+            .child(pages::divider(cx))
+            .child(self.slider_row_opts(
+                SliderId::BorderWidth,
+                "Border width",
+                Some("Outer rim and inner outline thickness (0.5–2.0 px)"),
+                None,
+                false,
+                cx,
+            ))
+            .child(pages::divider(cx))
+            .child(self.slider_row(SliderId::CornerRadius, "Corner radius", cx))
+            .child(pages::divider(cx))
             .child(self.slider_row(SliderId::Shadow, "Shadow", cx));
 
         let (margin_label, margin_desc, margin_disabled) = match a.anchor {
-            Anchor::Top => ("Top margin", "Distance below the top screen edge.", false),
+            Anchor::Top => ("Edge margin", "Distance below the top screen edge.", false),
             Anchor::Bottom => (
-                "Bottom margin",
+                "Edge margin",
                 "Distance above the bottom screen edge.",
                 false,
             ),
             Anchor::Center => ("Edge margin", "Unused when anchored to Center.", true),
         };
 
-        let motion = SurfaceGroup::new()
+        let layout_card = SurfaceGroup::new()
             .child(self.slider_row(SliderId::PanelWidth, "Panel width", cx))
+            .child(pages::divider(cx))
+            .child(self.slider_row_opts(
+                SliderId::MaxHeight,
+                "Max height",
+                Some("Maximum expanded transcript height before scrolling."),
+                None,
+                false,
+                cx,
+            ))
             .child(pages::divider(cx))
             .child(pages::row_item(
                 cx,
-                "Anchor",
+                "Vertical anchor",
                 Some("Vertical position of the overlay on the active monitor."),
                 self.segmented(
                     "panel-anchor",
@@ -669,6 +788,29 @@ impl Settings {
                 ),
             ))
             .child(pages::divider(cx))
+            .child(pages::row_item(
+                cx,
+                "Horizontal anchor",
+                Some("Horizontal position of the overlay on the active monitor."),
+                self.segmented(
+                    "panel-h-anchor",
+                    &[
+                        ("Left", HorizontalAnchor::Left),
+                        ("Center", HorizontalAnchor::Center),
+                        ("Right", HorizontalAnchor::Right),
+                    ],
+                    a.horizontal_anchor,
+                    |s, h_anchor, cx| {
+                        if s.appearance_ref().horizontal_anchor != h_anchor {
+                            s.push_undo();
+                            s.appearance().horizontal_anchor = h_anchor;
+                            s.refresh(cx);
+                        }
+                    },
+                    cx,
+                ),
+            ))
+            .child(pages::divider(cx))
             .child(self.slider_row_opts(
                 SliderId::TopMargin,
                 margin_label,
@@ -676,6 +818,29 @@ impl Settings {
                 None,
                 margin_disabled,
                 cx,
+            ))
+            .child(pages::divider(cx))
+            .child(pages::row_item(
+                cx,
+                "Density",
+                Some("Overall breathing room inside the overlay."),
+                self.segmented(
+                    "panel-density",
+                    &[
+                        ("Compact", Density::Compact),
+                        ("Balanced", Density::Balanced),
+                        ("Airy", Density::Airy),
+                    ],
+                    a.density,
+                    |s, density, cx| {
+                        if s.appearance_ref().density != density {
+                            s.push_undo();
+                            s.appearance().density = density;
+                            s.refresh(cx);
+                        }
+                    },
+                    cx,
+                ),
             ))
             .child(pages::divider(cx))
             .child(self.slider_row_opts(
@@ -691,78 +856,122 @@ impl Settings {
                 cx,
             ));
 
-        let accent_group = SurfaceGroup::new()
+        let type_card = SurfaceGroup::new().child(self.slider_row_opts(
+            SliderId::FontScale,
+            "Font scale",
+            Some("Scales composer, chat, and code text (90%–125%)."),
+            None,
+            false,
+            cx,
+        ));
+
+        let chrome_card = SurfaceGroup::new()
             .child(self.toggle_row(
-                "follow-ryoku-colors",
-                "Follow Ryoku colors",
-                "Uses the active Ryoku palette when no custom accent is picked.",
-                a.follow_ryoku_colors,
-                |s, v| s.appearance().follow_ryoku_colors = v,
+                "show-header-divider",
+                "Header divider",
+                "Show the subtle hairline separating the header and chat.",
+                a.show_header_divider,
+                |s, v| s.appearance().show_header_divider = v,
                 cx,
             ))
             .child(pages::divider(cx))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .min_h_12()
-                    .px_4()
-                    .py_2p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child("Accent color"),
-                    )
-                    .child(accent_row),
-            );
+            .child(self.toggle_row(
+                "show-mascot-glow",
+                "Mascot glow",
+                "Show the soft halo behind the Droppy icon on Liquid Glass.",
+                a.show_mascot_glow,
+                |s, v| s.appearance().show_mascot_glow = v,
+                cx,
+            ))
+            .child(pages::divider(cx))
+            .child(self.toggle_row(
+                "compact-safety-pill",
+                "Compact safety capsule",
+                "Icon-only padlock and shield without the text label.",
+                a.compact_safety_pill,
+                |s, v| s.appearance().compact_safety_pill = v,
+                cx,
+            ))
+            .child(pages::divider(cx))
+            .child(pages::row_item(
+                cx,
+                "× button action",
+                Some("Whether clicking × quits Droppy or hides it in the background."),
+                self.segmented(
+                    "close-button-action",
+                    &[("Quit", false), ("Hide", true)],
+                    self.draft.close_hides,
+                    |s, hides, cx| {
+                        if s.draft.close_hides != hides {
+                            s.push_undo();
+                            s.draft.close_hides = hides;
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ),
+            ))
+            .child(pages::divider(cx))
+            .child(self.toggle_row(
+                "close-on-focus-loss",
+                "Close on focus loss",
+                "Turn off to keep Droppy visible during screenshots (e.g. Super+Shift+S).",
+                self.draft.close_on_focus_loss,
+                |s, v| s.draft.close_on_focus_loss = v,
+                cx,
+            ))
+            .child(pages::divider(cx))
+            .child(self.toggle_row(
+                "follow-ryoku-colors",
+                "Follow Ryoku colors",
+                "Uses the active Ryoku wallpaper palette for UI highlights.",
+                a.follow_ryoku_colors,
+                |s, v| s.appearance().follow_ryoku_colors = v,
+                cx,
+            ));
 
-        v_flex()
-            .gap_4()
-            .child(
+        let tab_body = match self.appearance_tab {
+            AppearanceTab::Glass => v_flex()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(SectionHeader::new("Material"))
+                        .child(material_card),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(SectionHeader::new("Surface"))
+                        .child(surface_card),
+                ),
+            AppearanceTab::Borders => v_flex().gap_4().child(
                 v_flex()
                     .gap_2()
-                    .child(SectionHeader::new("Preview"))
-                    .child(preview_stage)
-                    .child(preview_controls),
-            )
-            .child(
+                    .child(SectionHeader::new("Rims & outlines"))
+                    .child(borders_card),
+            ),
+            AppearanceTab::Layout => v_flex().gap_4().child(
                 v_flex()
                     .gap_2()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(SectionHeader::new("Bar"))
-                            .when(self.draft.appearance.is_some(), |d| {
-                                d.child(
-                                    Button::new("reset-appearance")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Reset appearance")
-                                        .on_click(cx.listener(|s, _, window, cx| {
-                                            s.push_undo();
-                                            s.draft.appearance = None;
-                                            s.sync_controls(window, cx);
-                                        })),
-                                )
-                            }),
-                    )
-                    .child(material_row)
-                    .child(bar_controls),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(SectionHeader::new("Layout and motion"))
-                    .child(motion),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(SectionHeader::new("Colors"))
-                    .child(accent_group),
-            )
-            .child(
+                    .child(SectionHeader::new("Layout & motion"))
+                    .child(layout_card),
+            ),
+            AppearanceTab::TypeChrome => v_flex()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(SectionHeader::new("Typography"))
+                        .child(type_card),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(SectionHeader::new("Header, window & colors"))
+                        .child(chrome_card),
+                ),
+            AppearanceTab::Looks => v_flex().gap_4().child(
                 v_flex()
                     .gap_2()
                     .child(
@@ -776,6 +985,13 @@ impl Settings {
                     )
                     .child(presets_group)
                     .when_some(preset_note, |d, msg| d.child(hint(cx, msg))),
-            )
+            ),
+        };
+
+        v_flex()
+            .gap_4()
+            .child(v_flex().gap_2().child(preview_stage).child(preview_toolbar))
+            .child(tab_bar)
+            .child(tab_body)
     }
 }

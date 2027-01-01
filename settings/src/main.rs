@@ -21,8 +21,8 @@ mod log {
 
 use components::{SectionHeader, SurfaceGroup, choice, focus_ring, form_row};
 use config::{
-    Anchor, Appearance, AppearancePreset, CameraMode, Config, EscapeMode, Material, PromptAttach,
-    QuickPrompt, ScreenMode,
+    Anchor, Appearance, AppearancePreset, CameraMode, Config, Density, EscapeMode, GlassTone,
+    HorizontalAnchor, Material, PromptAttach, QuickPrompt, ScreenMode,
 };
 use gpui_kit::{
     assets::IconName,
@@ -36,7 +36,6 @@ use gpui_kit::{
         slider::{Slider, SliderEvent, SliderState},
         switch::Switch,
         tag::Tag,
-        tooltip::Tooltip,
     },
     prelude::*,
     *,
@@ -64,24 +63,38 @@ pub(crate) enum SliderId {
     CornerRadius = 2,
     Shadow = 3,
     BorderOpacity = 4,
-    TopMargin = 5,
-    PanelWidth = 6,
-    AnimationSpeed = 7,
-    CaptureDelay = 8,
-    JpegQuality = 9,
-    MaxImageWidth = 10,
-    PermissionTimeout = 11,
+    Tint = 5,
+    Sheen = 6,
+    ComposerFill = 7,
+    InnerBorderOpacity = 8,
+    BorderWidth = 9,
+    TopMargin = 10,
+    PanelWidth = 11,
+    MaxHeight = 12,
+    FontScale = 13,
+    AnimationSpeed = 14,
+    CaptureDelay = 15,
+    JpegQuality = 16,
+    MaxImageWidth = 17,
+    PermissionTimeout = 18,
 }
 
-const SLIDER_COUNT: usize = 12;
+const SLIDER_COUNT: usize = 19;
 const ALL_SLIDERS: [SliderId; SLIDER_COUNT] = [
     SliderId::Opacity,
     SliderId::Blur,
     SliderId::CornerRadius,
     SliderId::Shadow,
     SliderId::BorderOpacity,
+    SliderId::Tint,
+    SliderId::Sheen,
+    SliderId::ComposerFill,
+    SliderId::InnerBorderOpacity,
+    SliderId::BorderWidth,
     SliderId::TopMargin,
     SliderId::PanelWidth,
+    SliderId::MaxHeight,
+    SliderId::FontScale,
     SliderId::AnimationSpeed,
     SliderId::CaptureDelay,
     SliderId::JpegQuality,
@@ -101,11 +114,30 @@ impl SliderId {
             ),
             SliderId::Shadow => (0., 100., 1.),
             SliderId::BorderOpacity => (0., 100., 1.),
+            SliderId::Tint => (0., 100., 1.),
+            SliderId::Sheen => (0., 100., 1.),
+            SliderId::ComposerFill => (0., 100., 1.),
+            SliderId::InnerBorderOpacity => (0., 100., 1.),
+            SliderId::BorderWidth => (
+                config::MIN_BORDER_WIDTH as f32,
+                config::MAX_BORDER_WIDTH as f32,
+                1.,
+            ),
             SliderId::TopMargin => (0., config::MAX_TOP_MARGIN as f32, 2.),
             SliderId::PanelWidth => (
                 config::MIN_PANEL_WIDTH as f32,
                 config::MAX_PANEL_WIDTH as f32,
                 10.,
+            ),
+            SliderId::MaxHeight => (
+                config::MIN_MAX_HEIGHT as f32,
+                config::MAX_MAX_HEIGHT as f32,
+                4.,
+            ),
+            SliderId::FontScale => (
+                config::MIN_FONT_SCALE as f32,
+                config::MAX_FONT_SCALE as f32,
+                1.,
             ),
             SliderId::AnimationSpeed => (0., 200., 5.),
             SliderId::CaptureDelay => (0., 5000., 250.),
@@ -124,15 +156,30 @@ impl SliderId {
             SliderId::Opacity
             | SliderId::Shadow
             | SliderId::BorderOpacity
+            | SliderId::Tint
+            | SliderId::Sheen
+            | SliderId::ComposerFill
+            | SliderId::InnerBorderOpacity
+            | SliderId::FontScale
             | SliderId::AnimationSpeed
             | SliderId::JpegQuality => "%",
+            SliderId::BorderWidth => "px",
             SliderId::Blur
             | SliderId::CornerRadius
             | SliderId::TopMargin
             | SliderId::PanelWidth
+            | SliderId::MaxHeight
             | SliderId::MaxImageWidth => "px",
             SliderId::CaptureDelay => "ms",
             SliderId::PermissionTimeout => "min",
+        }
+    }
+
+    pub(crate) fn format_value(self, value: f32) -> String {
+        if self == SliderId::BorderWidth {
+            format!("{:.1} px", value / 10.)
+        } else {
+            format!("{value:.0} {}", self.unit())
         }
     }
 
@@ -145,8 +192,15 @@ impl SliderId {
             SliderId::CornerRadius => a.corner_radius as f32,
             SliderId::Shadow => a.shadow as f32,
             SliderId::BorderOpacity => a.border_opacity as f32,
+            SliderId::Tint => a.tint as f32,
+            SliderId::Sheen => a.sheen as f32,
+            SliderId::ComposerFill => a.composer_fill as f32,
+            SliderId::InnerBorderOpacity => a.inner_border_opacity as f32,
+            SliderId::BorderWidth => a.border_width as f32,
             SliderId::TopMargin => a.top_margin as f32,
             SliderId::PanelWidth => a.panel_width as f32,
+            SliderId::MaxHeight => a.max_height as f32,
+            SliderId::FontScale => a.font_scale as f32,
             SliderId::AnimationSpeed => a.animation_speed as f32,
             SliderId::CaptureDelay => c.capture_delay_ms as f32,
             SliderId::JpegQuality => c.jpeg_quality as f32,
@@ -163,7 +217,14 @@ impl SliderId {
                 | SliderId::CornerRadius
                 | SliderId::Shadow
                 | SliderId::BorderOpacity
+                | SliderId::Tint
+                | SliderId::Sheen
+                | SliderId::ComposerFill
+                | SliderId::InnerBorderOpacity
+                | SliderId::BorderWidth
                 | SliderId::PanelWidth
+                | SliderId::MaxHeight
+                | SliderId::FontScale
         )
     }
 
@@ -175,8 +236,15 @@ impl SliderId {
             SliderId::CornerRadius => a.corner_radius as f32,
             SliderId::Shadow => a.shadow as f32,
             SliderId::BorderOpacity => a.border_opacity as f32,
+            SliderId::Tint => a.tint as f32,
+            SliderId::Sheen => a.sheen as f32,
+            SliderId::ComposerFill => a.composer_fill as f32,
+            SliderId::InnerBorderOpacity => a.inner_border_opacity as f32,
+            SliderId::BorderWidth => a.border_width as f32,
             SliderId::TopMargin => (a.top_margin as f32).clamp(16., 80.),
             SliderId::PanelWidth => a.panel_width as f32,
+            SliderId::MaxHeight => a.max_height as f32,
+            SliderId::FontScale => a.font_scale as f32,
             SliderId::AnimationSpeed => a.animation_speed as f32,
             SliderId::CaptureDelay => cfg.capture_delay_ms as f32,
             SliderId::JpegQuality => cfg.jpeg_quality as f32,
@@ -197,8 +265,15 @@ impl SliderId {
             SliderId::CornerRadius => settings.appearance().corner_radius = n as u8,
             SliderId::Shadow => settings.appearance().shadow = n as u8,
             SliderId::BorderOpacity => settings.appearance().border_opacity = n as u8,
+            SliderId::Tint => settings.appearance().tint = n as u8,
+            SliderId::Sheen => settings.appearance().sheen = n as u8,
+            SliderId::ComposerFill => settings.appearance().composer_fill = n as u8,
+            SliderId::InnerBorderOpacity => settings.appearance().inner_border_opacity = n as u8,
+            SliderId::BorderWidth => settings.appearance().border_width = n as u8,
             SliderId::TopMargin => settings.appearance().top_margin = n as u8,
             SliderId::PanelWidth => settings.appearance().panel_width = n as u16,
+            SliderId::MaxHeight => settings.appearance().max_height = n as u16,
+            SliderId::FontScale => settings.appearance().font_scale = n as u8,
             SliderId::AnimationSpeed => settings.appearance().animation_speed = n as u8,
             SliderId::CaptureDelay => settings.draft.capture_delay_ms = n as u16,
             SliderId::JpegQuality => settings.draft.jpeg_quality = n as u8,
@@ -238,7 +313,7 @@ impl Page {
             Appearance => (
                 "Appearance",
                 IconName::Paintbrush,
-                "appearance material glass smoke clear frost opal solid wallpaper blur opacity border radius shadow margin anchor top center bottom width panel speed animation accent ryoku color theme preset starter look quiet graphite airy clear daylight frost",
+                "appearance material glass smoke clear frost opal solid wallpaper blur opacity border radius shadow margin anchor top center bottom width panel speed animation ryoku color theme preset starter look quiet graphite airy clear daylight frost",
             ),
             General => (
                 "General",
@@ -326,6 +401,7 @@ struct OverlayState {
 
 struct Settings {
     page: Page,
+    appearance_tab: appearance::AppearanceTab,
     draft: Config,
     saved: Config,
     history: Vec<Config>,
@@ -337,6 +413,7 @@ struct Settings {
     search: Entity<InputState>,
     inputs: DraftInputs,
     preview: PreviewState,
+    swatches: Vec<Arc<RenderImage>>,
     overlay: OverlayState,
     providers: providers::ProvidersState,
     diag: diagnostics::DiagnosticsState,
@@ -485,6 +562,7 @@ impl Settings {
             providers::ProvidersState::new(&saved.provider, window, cx, &mut subscriptions);
         Self {
             page: Page::Appearance,
+            appearance_tab: appearance::AppearanceTab::Glass,
             draft: saved.clone(),
             saved,
             history: Vec::new(),
@@ -513,6 +591,7 @@ impl Settings {
                 pending: None,
                 owner: Arc::new(()),
             },
+            swatches: (0..3).map(wallpaper::wallpaper_swatch).collect(),
             overlay: OverlayState {
                 status: None,
                 checking: false,
@@ -901,6 +980,8 @@ impl Settings {
                     }));
                 if auto_on {
                     item = item.child(Tag::warning().outline().small().child("Auto"));
+                } else if active {
+                    item = item.child(div().size_1p5().rounded_full().bg(theme.primary));
                 }
                 nav = nav.child(item);
             }
@@ -996,25 +1077,30 @@ impl Settings {
                     .child(nav.overflow_y_scrollbar()),
             )
             .child(
-                h_flex()
-                    .flex_none()
-                    .justify_between()
-                    .px_4()
-                    .py_2p5()
-                    .border_t_1()
-                    .border_color(theme.sidebar_border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().size_1p5().rounded_full().bg(status_color))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(status_label),
-                            ),
-                    )
-                    .child(status_action),
+                div().flex_none().p_3().child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme.group_box)
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().size_1p5().rounded_full().bg(status_color))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status_label),
+                                ),
+                        )
+                        .child(status_action)
+                        .into_any_element(),
+                ),
             )
     }
 }
@@ -1114,18 +1200,98 @@ impl Render for Settings {
             body = body.child(self.page_content(cx));
         }
 
+        let header_subtitle = (self.page == Page::Appearance).then(|| {
+            let a = self.appearance_ref();
+            let mat = match a.material {
+                Material::Smoke => "Smoke",
+                Material::Liquid => "Liquid Glass",
+                Material::Solid => "Solid",
+                Material::Clear => "Clear",
+                Material::Frost => "Frost",
+                Material::Opal => "Opal",
+            };
+            format!("{mat} · {}%", a.opacity)
+        });
         let header = h_flex()
             .h(rems(theme::CHROME_REM))
             .flex_none()
+            .gap_2()
             .px_6()
             .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             .child(
-                div()
+                v_flex()
                     .flex_1()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(title),
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(title),
+                    )
+                    .when_some(header_subtitle, |d, sub| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(sub),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .pr_1()
+                    .child(div().size_1p5().rounded_full().bg(if dirty {
+                        theme.warning
+                    } else {
+                        theme.success
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if dirty {
+                                theme.warning
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if self.saving {
+                                "Saving…"
+                            } else if dirty {
+                                "Unsaved"
+                            } else {
+                                "Saved"
+                            }),
+                    ),
+            )
+            .when(dirty, |d| {
+                d.child(
+                    Button::new("header-revert")
+                        .ghost()
+                        .small()
+                        .label("Revert")
+                        .disabled(self.saving)
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.push_undo();
+                            let saved = s.saved.clone();
+                            s.message.clear();
+                            s.replace_draft(saved, window, cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new("header-apply")
+                    .primary()
+                    .small()
+                    .label("Apply")
+                    .disabled(
+                        !dirty
+                            || self.saving
+                            || self.load_error.is_some()
+                            || provider_error.is_some(),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.apply(cx))),
             )
             .child(
                 Button::new("close-settings")
@@ -1141,7 +1307,8 @@ impl Render for Settings {
                     })),
             );
 
-        let show_footer = dirty || self.saving || can_undo || can_redo || !status.is_empty();
+        let show_footer =
+            self.saving || can_undo || can_redo || is_error || provider_error.is_some();
         let footer = h_flex()
             .flex_none()
             .h(rems(theme::CHROME_REM))
