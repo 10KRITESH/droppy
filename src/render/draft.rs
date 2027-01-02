@@ -16,12 +16,38 @@ fn expanded_text_width(panel_width: f32) -> f32 {
 // header arrives and the expanded composer fades in continuously to 0.88.
 fn draft_state(e: f32) -> (bool, f32) {
     let open = e > DRAFT_HANDOFF;
-    let alpha = if open {
+    let raw = if open {
         ((e - DRAFT_HANDOFF) / (FIELD_READY - DRAFT_HANDOFF)).clamp(0., 1.)
     } else {
         ((DRAFT_HANDOFF - e) / DRAFT_HANDOFF).clamp(0., 1.)
     };
-    (open, alpha)
+    (open, crate::motion::Ease::Smoothstep.apply(raw))
+}
+
+type PlaceholderState = (usize, u8, &'static str, &'static str, Option<Instant>);
+
+thread_local! {
+    // (ui_ptr, current_key, current_text, prev_text, transition_start)
+    static PH_STATE: std::cell::RefCell<Option<PlaceholderState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn placeholder_for(ui: &Ui) -> (u8, &'static str) {
+    if ui.retry() {
+        (4, "Enter to review failed question…")
+    } else if ui.quote.is_some() {
+        (3, "Ask about the selection…")
+    } else if ui.chat.waiting {
+        (2, "Draft a follow-up…")
+    } else if ui.chat.stopped {
+        (5, "Ask a follow-up…")
+    } else if ui.carried {
+        (1, "New chat · context carried over")
+    } else if !ui.chat.answer.is_empty() {
+        (5, "Ask a follow-up…")
+    } else {
+        (0, "Ask anything…")
+    }
 }
 
 pub(super) fn draw_well(p: &mut Pixmap, b: Bounds, s: &Style, alpha: f32) {
@@ -34,6 +60,32 @@ pub(super) fn draw_well(p: &mut Pixmap, b: Bounds, s: &Style, alpha: f32) {
     let fill_a = alpha * 0.11 * s.composer_fill.clamp(0., 1.);
     if fill_a > 0.001 {
         fill(p, &well, &paint(s.ink, fill_a));
+    }
+    if s.is_liquid() && !s.contrast && s.optical_intensity > 0. {
+        let depth = alpha * s.optical_intensity * (s.inner_border_opacity / 0.32).min(1.);
+        // A shallow inset shade and reflected lower edge follow multiline growth.
+        let stops = vec![
+            GradientStop::new(0., col([0; 3], 0.24 * depth)),
+            GradientStop::new(5. / h, col([0; 3], 0.)),
+            GradientStop::new(1. - 2. / h, col([255; 3], 0.)),
+            GradientStop::new(1., col([255; 3], 0.23 * depth)),
+        ];
+        if let Some(shader) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x, y + h),
+            stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            fill(
+                p,
+                &well,
+                &Paint {
+                    shader,
+                    ..Paint::default()
+                },
+            );
+        }
     }
     let edge_base = if s.is_liquid() && !s.contrast {
         0.16
@@ -202,6 +254,7 @@ impl Layout {
         self.stops_rows
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draft(
         &mut self,
         p: &mut Pixmap,
@@ -210,11 +263,19 @@ impl Layout {
         b: Bounds,
         a: f32,
         e: f32,
+        now: Instant,
     ) {
         let d = &ui.draft;
         let s = &ui.style;
         let (open, fade) = draft_state(e);
         let alpha = a * fade;
+        let typing = if s.speed <= 0. {
+            0.
+        } else {
+            ui.motion
+                .typing_pulse
+                .decay(now, crate::motion::Ease::OutCubic)
+        };
         let (x, y, limit, lines, well_top, well_h) = if open {
             let wt = TOP + b.h - PANEL_INSET - b.field_h;
             if !self
@@ -224,9 +285,71 @@ impl Layout {
             {
                 draw_well(p, b, s, alpha);
             }
+            // #13 Input focus glow & #14 Typing pulse — drawn even when the shell cache owns the base well.
+            let focus_g = if s.speed <= 0. {
+                1.
+            } else {
+                ui.motion.focus_glow.at(now).clamp(0., 1.)
+            };
+            let focus_soft =
+                if ui.approval_focus != Hit::None || ui.picker.open || ui.quick_picker_open {
+                    0.22
+                } else {
+                    1.
+                };
+            let fg = focus_g * focus_soft;
+            let liquid_clean = s.is_liquid() && !s.contrast;
+            let rim_boost = if liquid_clean {
+                // Keep Liquid Glass neutral with zero blue/violet cast.
+                0.045 * fg + 0.14 * typing
+            } else {
+                0.06 * fg + 0.16 * typing
+            };
+            let border_scale = s.inner_border_opacity.clamp(0., 1.);
+            if (fg > 0.01 || typing > 0.01) && rim_boost * border_scale > 0.004 && alpha > 0.01 {
+                let wx = b.x + PANEL_INSET;
+                let ww = b.w - 2. * PANEL_INSET;
+                let wh = b.field_h;
+                let wr = FIELD_RADIUS.min(wh / 2.);
+                let rim_color = if liquid_clean {
+                    s.ink
+                } else if typing > 0.01 {
+                    mix(s.ink, s.info(), (0.35 + 0.45 * typing).clamp(0., 1.))
+                } else {
+                    mix(s.ink, s.info(), 0.28)
+                };
+                stroke(
+                    p,
+                    &round(wx, wt, ww, wh, wr),
+                    &paint(rim_color, alpha * rim_boost * border_scale),
+                    s.border_width.clamp(0.5, 2.0),
+                );
+            }
+            // #17 Message handoff — subtle upward-drifting luminous sweep from composer well top.
+            if s.speed > 0.
+                && let Some(t) = ui.motion.handoff_pulse.progress(now)
+            {
+                let eased = crate::motion::Ease::OutCubic.apply(t);
+                let handoff_a = alpha * 0.16 * (1. - eased);
+                if handoff_a > 0.003 {
+                    let inset = 8. + 18. * eased;
+                    let hw = (b.w - 2. * PANEL_INSET - 2. * inset).max(24.);
+                    let hh = (10. * (1. - 0.55 * eased)).max(3.);
+                    let hx = b.x + PANEL_INSET + inset;
+                    let hy = wt - 26. * eased;
+                    if hy >= TOP + crate::render::tokens::HEADER_H + 2. {
+                        let sweep_rgb = if liquid_clean { s.ink } else { s.info() };
+                        fill(
+                            p,
+                            &round(hx, hy, hw, hh, hh / 2.),
+                            &paint(sweep_rgb, handoff_a),
+                        );
+                    }
+                }
+            }
             let cy = wt + FIELD_RADIUS;
-            widgets::capture_button(p, ui, b, cy, alpha);
-            widgets::send(p, ui, b, alpha);
+            widgets::capture_button(p, ui, b, cy, alpha, now, &self.controls);
+            widgets::send(p, ui, b, alpha, now, &self.controls);
             (
                 b.x + FIELD_LEFT,
                 cy,
@@ -398,29 +521,76 @@ impl Layout {
         }
 
         if d.text.is_empty() {
-            let placeholder = if ui.retry() {
-                "Enter to review failed question…"
-            } else if ui.quote.is_some() {
-                "Ask about the selection…"
-            } else if ui.chat.waiting {
-                "Draft a follow-up…"
-            } else if ui.carried {
-                "New chat · context carried over"
-            } else if !ui.chat.answer.is_empty() {
-                "Ask a follow-up…"
-            } else {
-                "Ask anything…"
+            // #24 Placeholder crossfade transition.
+            let (ph_key, placeholder) = placeholder_for(ui);
+            let mut draw_ph = |text: &str, ph_alpha: f32, dy_off: f32| {
+                if ph_alpha > 0.005 {
+                    label_kind_clipped(
+                        p,
+                        f,
+                        text,
+                        (x, y + 5.5 + dy_off),
+                        super::scaled_composer(),
+                        FaceKind::Regular,
+                        &paint(s.muted(), ph_alpha),
+                        clip,
+                    );
+                }
             };
-            label_kind_clipped(
-                p,
-                f,
-                placeholder,
-                (x, y + 5.5),
-                super::scaled_composer(),
-                FaceKind::Regular,
-                &paint(s.muted(), alpha),
-                clip,
-            );
+            if s.speed > 0.
+                && !ui.motion.placeholder_prev.is_empty()
+                && let Some(t) = ui.motion.placeholder_fade.progress(now)
+            {
+                let eased = crate::motion::Ease::OutCubic.apply(t);
+                draw_ph(
+                    ui.motion.placeholder_prev,
+                    alpha * (1. - eased),
+                    -2. * eased,
+                );
+                draw_ph(placeholder, alpha * eased, 2. * (1. - eased));
+            } else if s.speed > 0. {
+                let ui_id = ui as *const Ui as usize;
+                let dur_ms = crate::motion::durations::PLACEHOLDER_FADE * s.speed;
+                let xfade = PH_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    match *st {
+                        Some((id, key, cur, prev, start)) if id == ui_id => {
+                            if key != ph_key {
+                                *st = Some((ui_id, ph_key, placeholder, cur, Some(now)));
+                                Some((cur, 0_f32))
+                            } else if let Some(s_time) = start {
+                                let elapsed_ms =
+                                    now.saturating_duration_since(s_time).as_secs_f32() * 1000.;
+                                if dur_ms > 0. && elapsed_ms < dur_ms {
+                                    Some((prev, (elapsed_ms / dur_ms).clamp(0., 1.)))
+                                } else {
+                                    *st = Some((ui_id, ph_key, placeholder, "", None));
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => {
+                            *st = Some((ui_id, ph_key, placeholder, "", None));
+                            None
+                        }
+                    }
+                });
+                if let Some((prev_text, t)) = xfade {
+                    let eased = crate::motion::Ease::OutCubic.apply(t);
+                    draw_ph(prev_text, alpha * (1. - eased), -2. * eased);
+                    draw_ph(placeholder, alpha * eased, 2. * (1. - eased));
+                } else {
+                    draw_ph(placeholder, alpha, 0.);
+                }
+            } else {
+                let ui_id = ui as *const Ui as usize;
+                PH_STATE.with(|cell| {
+                    *cell.borrow_mut() = Some((ui_id, ph_key, placeholder, "", None));
+                });
+                draw_ph(placeholder, alpha, 0.);
+            }
         }
 
         // Subtle vertical scrollbar inside expanded well when content overflows 3 lines.
@@ -451,6 +621,23 @@ impl Layout {
                 let ink = s.info();
                 let caret_x =
                     raw_cx.clamp(clip.x0 as f32, (clip.x1 as f32 - 1.6).max(clip.x0 as f32));
+                // #14 subtle brief caret glow pulse as characters are typed.
+                if typing > 0.02 {
+                    let glow_rgb = if s.is_liquid() && !s.contrast {
+                        s.ink
+                    } else {
+                        ink
+                    };
+                    rect_clipped(
+                        p,
+                        caret_x - 1.7,
+                        cy0 - 1.,
+                        5.0,
+                        ch + 2.,
+                        &paint(glow_rgb, alpha * 0.12 * typing),
+                        clip,
+                    );
+                }
                 let sy = cy0.floor() as usize;
                 if caret_x >= 0. && caret_x + 2. <= WIDTH as f32 && sy + 21 <= HEIGHT as usize {
                     let sx = caret_x as usize;
@@ -513,7 +700,7 @@ mod tests {
             let mut baseline = None;
             for cursor in [0, fill_line.len(), ui.draft.text.len()] {
                 ui.draft.cursor = cursor;
-                layout.draft(&mut p, &mut f, &ui, b, 1., e);
+                layout.draft(&mut p, &mut f, &ui, b, 1., e, now);
                 assert_eq!(layout.stops[0].1, expected_x);
                 if let Some(prev) = &baseline {
                     assert_eq!(&layout.stops, prev);
@@ -584,7 +771,7 @@ mod tests {
         ui.draft.anchor = ui.draft.cursor;
         let b = Bounds::with_panel_width(1., 0., 520.);
         layout.prepare(&mut f, &ui.draft, 520.);
-        layout.draft(&mut p, &mut f, &ui, b, 1., 0.);
+        layout.draft(&mut p, &mut f, &ui, b, 1., 0., now);
         // All stops must remain on row y == TOP + 30.
         assert!(
             layout
@@ -660,7 +847,7 @@ mod tests {
                 ui.draft.text = text.into();
                 ui.draft.cursor = text.len();
                 layout.prepare(&mut f, &ui.draft, ui.style.panel_width);
-                layout.draft(&mut p, &mut f, &ui, b, 1., e);
+                layout.draft(&mut p, &mut f, &ui, b, 1., e, now);
                 p
             };
             let bg = render(" ");

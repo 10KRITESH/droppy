@@ -27,8 +27,8 @@ pub enum DocBlock {
         lang: Option<Arc<str>>,
     },
     Table {
-        headers: Vec<String>,
-        rows: Vec<Vec<String>>,
+        headers: Vec<Vec<StyledSpan>>,
+        rows: Vec<Vec<Vec<StyledSpan>>>,
     },
 }
 
@@ -78,6 +78,47 @@ fn push_span(spans: &mut Vec<StyledSpan>, text: &str, style: SpanStyle, url: Opt
     });
 }
 
+fn inline_style(
+    active_link: Option<&Arc<str>>,
+    strong_depth: usize,
+    emphasis_depth: usize,
+    heading_depth: usize,
+) -> (SpanStyle, Option<&Arc<str>>) {
+    if let Some(u) = active_link {
+        (SpanStyle::Link, Some(u))
+    } else if strong_depth > 0 || heading_depth > 0 {
+        (SpanStyle::Bold, None)
+    } else if emphasis_depth > 0 {
+        (SpanStyle::Italic, None)
+    } else {
+        (SpanStyle::Normal, None)
+    }
+}
+
+fn trim_spans(spans: &mut Vec<StyledSpan>) {
+    while let Some(first) = spans.first_mut() {
+        let trimmed = first.text.trim_start();
+        if trimmed.is_empty() {
+            spans.remove(0);
+        } else {
+            let drain = first.text.len() - trimmed.len();
+            if drain > 0 {
+                first.text.drain(..drain);
+            }
+            break;
+        }
+    }
+    while let Some(last) = spans.last_mut() {
+        let trimmed = last.text.trim_end();
+        if trimmed.is_empty() {
+            spans.pop();
+        } else {
+            last.text.truncate(trimmed.len());
+            break;
+        }
+    }
+}
+
 fn flush_prose(blocks: &mut Vec<DocBlock>, spans: &mut Vec<StyledSpan>) {
     while let Some(last) = spans.last_mut() {
         let trimmed = last.text.trim_end_matches('\n');
@@ -118,12 +159,12 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
     let mut active_link: Option<Arc<str>> = None;
     let mut code_block: Option<String> = None;
     let mut code_lang: Option<Arc<str>> = None;
-    let mut table_headers: Option<Vec<String>> = None;
-    let mut table_rows: Vec<Vec<String>> = Vec::new();
-    let mut table_row: Option<Vec<String>> = None;
+    let mut table_headers: Option<Vec<Vec<StyledSpan>>> = None;
+    let mut table_rows: Vec<Vec<Vec<StyledSpan>>> = Vec::new();
+    let mut table_row: Option<Vec<Vec<StyledSpan>>> = None;
     let mut in_table_head = false;
     let mut in_table = false;
-    let mut cell_buf = String::new();
+    let mut cell_spans: Vec<StyledSpan> = Vec::new();
     for event in Parser::new_ext(text, pulldown_cmark::Options::ENABLE_TABLES) {
         if let Some(ref mut code) = code_block {
             match event {
@@ -169,18 +210,55 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                     }
                 }
                 Event::Start(Tag::TableCell) => {
-                    cell_buf.clear();
+                    cell_spans.clear();
                 }
                 Event::End(TagEnd::TableCell) => {
+                    trim_spans(&mut cell_spans);
                     if let Some(ref mut r) = table_row {
-                        r.push(cell_buf.trim().to_owned());
+                        r.push(std::mem::take(&mut cell_spans));
+                    } else {
+                        cell_spans.clear();
                     }
-                    cell_buf.clear();
                 }
-                Event::Text(s) | Event::Code(s) => cell_buf.push_str(&s),
-                Event::SoftBreak | Event::HardBreak => cell_buf.push(' '),
+                Event::Start(Tag::Strong) => strong_depth += 1,
+                Event::End(TagEnd::Strong) => strong_depth = strong_depth.saturating_sub(1),
+                Event::Start(Tag::Emphasis) => emphasis_depth += 1,
+                Event::End(TagEnd::Emphasis) => emphasis_depth = emphasis_depth.saturating_sub(1),
+                Event::Start(Tag::Link { dest_url, .. }) => {
+                    if keep_url(&dest_url) {
+                        active_link = Some(Arc::from(dest_url.as_ref()));
+                    }
+                }
+                Event::End(TagEnd::Link) => {
+                    active_link = None;
+                }
+                Event::Text(s) => {
+                    let (style, url) =
+                        inline_style(active_link.as_ref(), strong_depth, emphasis_depth, 0);
+                    push_span(&mut cell_spans, &s, style, url);
+                }
+                Event::Code(s) => {
+                    push_span(
+                        &mut cell_spans,
+                        &s,
+                        if active_link.is_some() {
+                            SpanStyle::Link
+                        } else {
+                            SpanStyle::Code
+                        },
+                        active_link.as_ref(),
+                    );
+                }
+                Event::SoftBreak | Event::HardBreak => {
+                    let (style, url) =
+                        inline_style(active_link.as_ref(), strong_depth, emphasis_depth, 0);
+                    push_span(&mut cell_spans, " ", style, url);
+                }
                 Event::End(TagEnd::Table) => {
                     in_table = false;
+                    strong_depth = 0;
+                    emphasis_depth = 0;
+                    active_link = None;
                     let headers = table_headers.take().unwrap_or_default();
                     let rows = std::mem::take(&mut table_rows);
                     if !headers.is_empty() || !rows.is_empty() {
@@ -243,18 +321,15 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                 table_rows.clear();
                 table_row = None;
                 in_table_head = false;
-                cell_buf.clear();
+                cell_spans.clear();
             }
             Event::Text(s) => {
-                let (style, url) = if let Some(ref u) = active_link {
-                    (SpanStyle::Link, Some(u))
-                } else if strong_depth > 0 || heading_depth > 0 {
-                    (SpanStyle::Bold, None)
-                } else if emphasis_depth > 0 {
-                    (SpanStyle::Italic, None)
-                } else {
-                    (SpanStyle::Normal, None)
-                };
+                let (style, url) = inline_style(
+                    active_link.as_ref(),
+                    strong_depth,
+                    emphasis_depth,
+                    heading_depth,
+                );
                 push_span(&mut spans, &s, style, url);
             }
             Event::Code(s) => {
@@ -270,22 +345,23 @@ pub fn parse(text: &str) -> Vec<DocBlock> {
                 );
             }
             Event::InlineHtml(_) | Event::Html(_) => {}
-            Event::SoftBreak => push_span(
-                &mut spans,
-                " ",
-                if active_link.is_some() {
-                    SpanStyle::Link
-                } else if strong_depth + heading_depth > 0 {
-                    SpanStyle::Bold
-                } else if emphasis_depth > 0 {
-                    SpanStyle::Italic
-                } else {
-                    SpanStyle::Normal
-                },
-                active_link.as_ref(),
-            ),
+            Event::SoftBreak => {
+                let (style, url) = inline_style(
+                    active_link.as_ref(),
+                    strong_depth,
+                    emphasis_depth,
+                    heading_depth,
+                );
+                push_span(&mut spans, " ", style, url);
+            }
             Event::Start(Tag::BlockQuote(_)) => {
-                push_span(&mut spans, "› ", SpanStyle::Normal, None)
+                let needs_nl = spans.last().is_some_and(|s| {
+                    !s.text.is_empty() && !s.text.ends_with('\n') && !s.text.ends_with("› ")
+                });
+                if needs_nl {
+                    push_span(&mut spans, "\n", SpanStyle::Normal, None);
+                }
+                push_span(&mut spans, "› ", SpanStyle::Normal, None);
             }
             Event::HardBreak | Event::Rule => push_span(&mut spans, "\n", SpanStyle::Normal, None),
             Event::Start(Tag::List(n)) => list.push(n),
@@ -358,10 +434,16 @@ pub fn plain(text: &str) -> String {
             }
             DocBlock::CodeBlock { code, .. } => out.push_str(&code),
             DocBlock::Table { headers, rows } => {
-                out.push_str(&headers.join(" | "));
+                let join_row = |row: &[Vec<StyledSpan>]| -> String {
+                    row.iter()
+                        .map(|cell| cell.iter().map(|s| s.text.as_str()).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                };
+                out.push_str(&join_row(&headers));
                 for r in rows {
                     out.push('\n');
-                    out.push_str(&r.join(" | "));
+                    out.push_str(&join_row(&r));
                 }
             }
         }
@@ -473,6 +555,39 @@ fn emphasis_is_tracked_and_parsed_without_markers() {
             .is_some_and(|s| s.text.ends_with("done") && s.style == SpanStyle::Normal)
     );
     assert_eq!(plain("*a **b** c* _d_"), "a b c d");
+}
+
+#[test]
+fn blockquote_emits_newline_when_preceding_span_lacks_one_and_preserves_nested() {
+    assert_eq!(plain("- item\n> quote"), "• item\n› quote");
+    assert_eq!(plain("> > nested"), "› › nested");
+}
+
+#[test]
+fn table_cells_preserve_links_and_inline_styles() {
+    let md = "| Name | Info |\n|---|---|\n| **Alice** | [Docs](https://example.com) *note* `x` |\n| Bob | [Bad](file:///etc/passwd) |";
+    let blocks = parse(md);
+    let DocBlock::Table { headers, rows } = &blocks[0] else {
+        panic!("expected table");
+    };
+    assert_eq!(headers[0][0].text, "Name");
+    assert_eq!(headers[1][0].text, "Info");
+    assert_eq!(rows[0][0][0].text, "Alice");
+    assert_eq!(rows[0][0][0].style, SpanStyle::Bold);
+    assert!(rows[0][1].iter().any(|s| s.text == "Docs"
+        && s.style == SpanStyle::Link
+        && s.url.as_deref() == Some("https://example.com")));
+    assert!(
+        rows[0][1]
+            .iter()
+            .any(|s| s.text == "note" && s.style == SpanStyle::Italic)
+    );
+    assert!(
+        rows[0][1]
+            .iter()
+            .any(|s| s.text == "x" && s.style == SpanStyle::Code)
+    );
+    assert!(rows[1][1].iter().all(|s| s.url.is_none()));
 }
 
 #[cfg(test)]

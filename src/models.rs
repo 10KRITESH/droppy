@@ -75,8 +75,14 @@ fn validate_catalog_id(id: &str) -> bool {
 }
 
 mod storage;
-use storage::{location, save, saved};
+use storage::{cache_location, load_catalog, location, save, save_catalog, saved};
 pub type Catalog = Vec<Vec<Choice>>;
+
+pub fn persist_catalog(groups: Catalog) -> std::io::Result<crate::worker::Worker<bool>> {
+    crate::worker::Worker::spawn("droppy-model-cache-save", move || {
+        cache_location().is_some_and(|path| save_catalog(&path, &groups).is_ok())
+    })
+}
 pub fn parse(text: &str) -> Catalog {
     let mut groups: Catalog = vec![];
     let mut ids = std::collections::HashSet::new();
@@ -155,7 +161,52 @@ pub fn parse(text: &str) -> Catalog {
     }
     groups
 }
+pub fn pi_display_name(model: &str) -> String {
+    let name = model.strip_prefix("droppy-").unwrap_or(model);
+    if let Some((base, tag)) = name.rsplit_once(':')
+        && let Some(num) = tag.strip_suffix('k')
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base.to_owned();
+    }
+    name.to_owned()
+}
+
+pub fn pi_choice(model: &str, thinking: bool) -> Choice {
+    let effort = if thinking { "Think" } else { "Fast" };
+    Choice {
+        id: format!("{model}#{effort}"),
+        family: pi_display_name(model),
+        effort: effort.into(),
+    }
+}
+
+fn pi_catalog(bytes: &[u8]) -> Result<Catalog> {
+    #[derive(Deserialize)]
+    struct Response {
+        ok: bool,
+        models: Vec<String>,
+    }
+    let response: Response = serde_json::from_slice(bytes)?;
+    if !response.ok {
+        bail!("Ollama model lookup failed");
+    }
+    Ok(response
+        .models
+        .into_iter()
+        .filter(|name| {
+            crate::config::validate_provider_model(name).is_ok()
+                && !name.contains('#')
+                && !name.to_ascii_lowercase().contains("cloud")
+        })
+        .take(1024)
+        .map(|name| vec![pi_choice(&name, false), pi_choice(&name, true)])
+        .collect())
+}
+
 pub struct Discovery {
+    pi: bool,
     child: Option<Child>,
     exit_status: Option<std::process::ExitStatus>,
     pub out: Option<ChildStdout>,
@@ -165,9 +216,17 @@ pub struct Discovery {
     start: Instant,
 }
 impl Discovery {
-    pub fn start() -> Result<Self> {
-        let mut child = crate::agy::command()?
-            .arg("models")
+    pub fn start(pi: bool) -> Result<Self> {
+        let mut command = if pi {
+            let mut cmd = std::process::Command::new(std::env::current_exe()?);
+            cmd.arg("--ollama-models");
+            cmd
+        } else {
+            let mut cmd = crate::agy::command()?;
+            cmd.arg("models");
+            cmd
+        };
+        let mut child = command
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -186,6 +245,7 @@ impl Discovery {
             bail!("Could not configure model discovery pipes");
         }
         Ok(Self {
+            pi,
             child: Some(child),
             exit_status: None,
             out,
@@ -272,8 +332,11 @@ impl Discovery {
             }
             bail!("Model lookup failed: {msg}");
         }
-        let text = String::from_utf8_lossy(&self.data);
-        let catalog = parse(&text);
+        let catalog = if self.pi {
+            pi_catalog(&self.data)?
+        } else {
+            parse(&String::from_utf8_lossy(&self.data))
+        };
         if catalog.is_empty() {
             bail!("No available models")
         }
@@ -292,6 +355,7 @@ pub struct Picker {
     pub groups: Catalog,
     pub open: bool,
     pub failed: bool,
+    pub cache_stale: bool,
     pub family: usize,
     pub level: usize,
     pub first: usize,
@@ -299,10 +363,17 @@ pub struct Picker {
 }
 impl Picker {
     pub fn load() -> Self {
-        Self {
+        let (groups, cache_stale) = load_catalog().unwrap_or_else(|| (Vec::new(), true));
+        let mut picker = Self {
             active: saved().unwrap_or_default(),
+            groups,
+            cache_stale,
             ..Self::default()
+        };
+        if !picker.groups.is_empty() {
+            picker.align();
         }
+        picker
     }
     pub fn align(&mut self) {
         self.family = self
@@ -365,6 +436,17 @@ impl Picker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pi_catalog_keeps_local_tags_separate_from_agy() {
+        let result = pi_catalog(
+            br#"{"ok":true,"models":["qwen3.5:4b","bad id","remote:cloud","droppy-qwen:16k"]}"#,
+        )
+        .unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0][0], pi_choice("qwen3.5:4b", false));
+        assert_eq!(result[1][1], pi_choice("droppy-qwen:16k", true));
+        assert!(!result[0][0].valid());
+    }
     #[test]
     fn catalog_and_paging() {
         assert_eq!(Choice::default().id, "gemini-helium-low");
@@ -464,6 +546,7 @@ mod tests {
         fcntl_setfl(&out, OFlags::NONBLOCK).unwrap();
         fcntl_setfl(&err, OFlags::NONBLOCK).unwrap();
         let mut disc = Discovery {
+            pi: false,
             child: Some(child),
             exit_status: None,
             out: Some(out),
@@ -543,6 +626,7 @@ mod tests {
         fcntl_setfl(&out, OFlags::NONBLOCK).unwrap();
         fcntl_setfl(&err, OFlags::NONBLOCK).unwrap();
         let mut disc = Discovery {
+            pi: false,
             child: Some(child),
             exit_status: None,
             out: Some(out),
@@ -614,6 +698,7 @@ mod tests {
                     level: 0,
                     active: Choice::default(),
                     failed: false,
+                    cache_stale: false,
                     first: 0,
                 };
                 for step in steps {

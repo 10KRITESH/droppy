@@ -84,6 +84,14 @@ pub enum HorizontalAnchor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum IconStyle {
+    #[default]
+    Classic,
+    Glass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum GlassTone {
     #[default]
     Neutral,
@@ -122,7 +130,7 @@ pub const MAX_CORNER_RADIUS: u8 = 32;
 pub const MIN_PANEL_WIDTH: u16 = 420;
 pub const MAX_PANEL_WIDTH: u16 = 580;
 pub const MIN_MAX_HEIGHT: u16 = 160;
-pub const MAX_MAX_HEIGHT: u16 = 340;
+pub const MAX_MAX_HEIGHT: u16 = 256;
 pub const MIN_BORDER_WIDTH: u8 = 5;
 pub const MAX_BORDER_WIDTH: u8 = 20;
 pub const MIN_FONT_SCALE: u8 = 90;
@@ -228,21 +236,29 @@ pub struct Appearance {
     /// Darkness tint for Liquid Glass (0 = clear light glass, 100 = dark smoked glass).
     pub tint: u8,
     pub glass_tone: GlassTone,
+    /// Optional hex color tint applied across all materials and states (`#RRGGBB`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_tint: Option<String>,
+    /// Blend strength of `color_tint` (0..=100).
+    pub color_tint_strength: u8,
     /// Top-left diagonal glass sheen strength (0..=100).
     pub sheen: u8,
+    /// Static Liquid Glass edge lighting and depth (0..=100).
+    pub optical_intensity: u8,
     /// Composer well fill strength (0..=100).
     pub composer_fill: u8,
     pub top_margin: u8,
     pub anchor: Anchor,
     pub horizontal_anchor: HorizontalAnchor,
     pub panel_width: u16,
-    /// Maximum extra expanded transcript height in logical pixels (160..=340).
+    /// Maximum extra expanded transcript height in logical pixels (160..=256).
     pub max_height: u16,
     pub density: Density,
     /// Text scale percentage (90..=125).
     pub font_scale: u8,
     pub show_header_divider: bool,
     pub show_mascot_glow: bool,
+    pub icon_style: IconStyle,
     pub compact_safety_pill: bool,
     /// Percentage of the base animation speed (0..=200). `reduce_motion` always forces 0.
     pub animation_speed: u8,
@@ -264,7 +280,10 @@ impl Default for Appearance {
             border_width: 10,
             tint: 100,
             glass_tone: GlassTone::Neutral,
+            color_tint: None,
+            color_tint_strength: 0,
             sheen: 35,
+            optical_intensity: 0,
             composer_fill: 50,
             top_margin: 16,
             anchor: Anchor::Top,
@@ -275,6 +294,7 @@ impl Default for Appearance {
             font_scale: 100,
             show_header_divider: true,
             show_mascot_glow: true,
+            icon_style: IconStyle::Classic,
             compact_safety_pill: false,
             animation_speed: 100,
             follow_ryoku_colors: true,
@@ -284,7 +304,26 @@ impl Default for Appearance {
     }
 }
 
+pub fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
 impl Appearance {
+    pub fn effective_opacity(&self) -> u8 {
+        if self.high_contrast || self.material == Material::Solid {
+            100
+        } else {
+            self.opacity.min(100)
+        }
+    }
+
     pub fn valid(&self) -> bool {
         self.opacity <= 100
             && self.blur <= 64
@@ -294,7 +333,13 @@ impl Appearance {
             && self.inner_border_opacity <= 100
             && (MIN_BORDER_WIDTH..=MAX_BORDER_WIDTH).contains(&self.border_width)
             && self.tint <= 100
+            && self.color_tint_strength <= 100
+            && self
+                .color_tint
+                .as_deref()
+                .is_none_or(|c| parse_hex_rgb(c).is_some())
             && self.sheen <= 100
+            && self.optical_intensity <= 100
             && self.composer_fill <= 100
             && self.top_margin <= MAX_TOP_MARGIN
             && (MIN_PANEL_WIDTH..=MAX_PANEL_WIDTH).contains(&self.panel_width)
@@ -400,7 +445,7 @@ impl ProviderKind {
     pub fn supports_tools(self) -> bool {
         matches!(
             self,
-            Self::Agy | Self::OpenCode | Self::Codex | Self::Claude | Self::Pi
+            Self::Agy | Self::OpenCode | Self::Codex | Self::Claude
         )
     }
 
@@ -580,6 +625,15 @@ pub fn validate_key_name(name: &str) -> Result<(), &'static str> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi_project: Option<String>,
+    pub pi_edit: bool,
+    pub pi_files_only: bool,
+    pub pi_web: bool,
+    pub pi_desktop: bool,
+    pub pi_auto_allow: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi_local: Option<PiLocal>,
     pub active: ProviderKind,
     pub endpoint: Option<String>,
     pub model: Option<String>,
@@ -587,6 +641,118 @@ pub struct ProviderConfig {
     pub key_name: Option<String>,
     /// Opt-in fallback to the provider's single standard env var when keyring is unset.
     pub env_fallback: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PiLocal {
+    pub model: String,
+    pub context: u32,
+    pub reply: u32,
+    pub temperature: u8,
+    pub top_p: u8,
+    pub thinking: bool,
+}
+
+impl Default for PiLocal {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            context: 4096,
+            reply: 1024,
+            temperature: 7,
+            top_p: 95,
+            thinking: false,
+        }
+    }
+}
+
+impl PiLocal {
+    pub fn context_for(name: &str) -> u32 {
+        match name.rsplit_once(':') {
+            Some((base, tag)) if base.starts_with("droppy-") => match tag {
+                "8k" => 8192,
+                "16k" => 16384,
+                "32k" => 32768,
+                _ => 4096,
+            },
+            _ => 4096,
+        }
+    }
+
+    fn valid(&self) -> Result<(), &'static str> {
+        if self.model.is_empty() {
+            return Err("Select an installed Ollama model for Pi.");
+        }
+        validate_provider_model(&self.model)?;
+        if self.model.trim() != self.model
+            || self.model.to_ascii_lowercase().contains("cloud")
+            || self.model.contains('#')
+        {
+            return Err("Choose a local Ollama model.");
+        }
+        if !matches!(self.context, 4096 | 8192 | 16384 | 32768)
+            || !matches!(self.reply, 512 | 1024 | 2048 | 4096)
+            || self.reply > self.context / 2
+            || self.temperature > 15
+            || !(1..=100).contains(&self.top_p)
+        {
+            return Err("Invalid Pi context, reply length or sampling settings.");
+        }
+        Ok(())
+    }
+}
+
+/// The effective Pi policy. No action approvals are stored here.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct PiAccess {
+    pub folder: Option<String>,
+    pub files_only: bool,
+    pub edit: bool,
+    pub web: bool,
+    pub desktop: bool,
+    pub auto_allow: bool,
+}
+impl PiAccess {
+    pub fn terminal(&self) -> bool {
+        self.folder.is_some() && !self.files_only
+    }
+    pub fn tools(&self) -> Vec<&'static str> {
+        let mut tools = Vec::with_capacity(18);
+        if self.folder.is_some() {
+            tools.extend([
+                "list",
+                "read",
+                "search",
+                "find_files",
+                "git_status",
+                "git_diff",
+            ]);
+            if self.desktop {
+                tools.push("open_file");
+            }
+            if self.terminal() {
+                tools.push("run");
+            }
+            if self.edit {
+                tools.extend(["write", "edit"]);
+            }
+        }
+        if self.desktop {
+            tools.extend([
+                "system_info",
+                "resource_usage",
+                "list_windows",
+                "open_application",
+                "clipboard_read",
+                "screenshot",
+            ]);
+        }
+        if self.web {
+            tools.extend(["search_web", "read_url_content"]);
+        }
+        tools
+    }
 }
 
 impl ProviderConfig {
@@ -603,6 +769,7 @@ impl ProviderConfig {
 
     pub fn is_local(&self) -> bool {
         match self.active {
+            ProviderKind::Pi => self.pi_local.is_some(),
             ProviderKind::Ollama => self
                 .effective_endpoint()
                 .is_none_or(|ep| is_loopback_endpoint(&ep)),
@@ -613,7 +780,54 @@ impl ProviderConfig {
         }
     }
 
+    pub fn pi_access(&self) -> PiAccess {
+        if self.active != ProviderKind::Pi {
+            return PiAccess::default();
+        }
+        PiAccess {
+            folder: self.pi_project.clone(),
+            files_only: self.pi_files_only,
+            edit: self.pi_edit,
+            web: self.pi_web,
+            desktop: self.pi_desktop,
+            auto_allow: self.pi_auto_allow,
+        }
+    }
+
     pub fn valid(&self) -> Result<(), &'static str> {
+        if let Some(folder) = &self.pi_project {
+            let path = Path::new(folder);
+            if self.active != ProviderKind::Pi
+                || !path.is_absolute()
+                || path.parent().is_none()
+                || folder.len() > 1024
+                || folder
+                    .chars()
+                    .any(|c| c.is_control() || has_bidi_control(c))
+                || path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err("Choose an absolute Pi project folder, not the filesystem root.");
+            }
+        } else if self.pi_edit {
+            return Err("Choose a project folder before enabling Pi edits.");
+        }
+        if self.pi_desktop && self.active != ProviderKind::Pi {
+            return Err("Desktop access requires Pi.");
+        }
+        if self.pi_auto_allow && self.active != ProviderKind::Pi {
+            return Err("Always allow requires Pi.");
+        }
+        if self.pi_web && self.active != ProviderKind::Pi {
+            return Err("Web access requires the Pi provider.");
+        }
+        if let Some(local) = &self.pi_local {
+            if self.active != ProviderKind::Pi {
+                return Err("Pi settings require the Pi provider.");
+            }
+            local.valid()?;
+        }
         if let Some(ep) = non_empty(self.endpoint.as_deref()) {
             validate_endpoint_url(ep)?;
         }
@@ -766,6 +980,19 @@ impl Config {
         }
         let mut cfg: Config =
             toml::from_str(text).map_err(|_| "Invalid config.toml; safe mode enabled")?;
+        // Clamp legacy max_height values (257..=340) to the overlay ceiling so existing configs load cleanly.
+        const LEGACY_MAX_MAX_HEIGHT: u16 = 340;
+        if let Some(a) = cfg.appearance.as_mut()
+            && (MAX_MAX_HEIGHT + 1..=LEGACY_MAX_MAX_HEIGHT).contains(&a.max_height)
+        {
+            a.max_height = MAX_MAX_HEIGHT;
+        }
+        for preset in &mut cfg.presets {
+            if (MAX_MAX_HEIGHT + 1..=LEGACY_MAX_MAX_HEIGHT).contains(&preset.appearance.max_height)
+            {
+                preset.appearance.max_height = MAX_MAX_HEIGHT;
+            }
+        }
         if cfg.appearance.as_ref().is_some_and(|a| !a.valid()) {
             return Err("Invalid appearance; safe mode enabled");
         }
@@ -876,6 +1103,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opacity_overrides_preserve_the_translucent_setting() {
+        let mut a = Appearance {
+            material: Material::Solid,
+            opacity: 24,
+            ..Default::default()
+        };
+        assert_eq!(a.effective_opacity(), 100);
+        a.material = Material::Liquid;
+        a.high_contrast = true;
+        assert_eq!(a.effective_opacity(), 100);
+        a.high_contrast = false;
+        assert_eq!(a.effective_opacity(), 24);
+    }
+
+    #[test]
     fn parses_partial_and_clamps() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_owned();
@@ -899,7 +1141,13 @@ mod tests {
     #[test]
     fn validates_appearance_and_keeps_legacy_style_opt_in() {
         assert!(Config::parse("").unwrap().appearance.is_none());
-        for appearance in ["opacity=101", "blur=65", "material='glass'", "opactiy=1"] {
+        for appearance in [
+            "opacity=101",
+            "optical_intensity=101",
+            "blur=65",
+            "material='glass'",
+            "opactiy=1",
+        ] {
             let text = format!("auto_approve_default=true\n[appearance]\n{appearance}");
             assert!(Config::parse(&text).is_err());
         }
@@ -909,6 +1157,7 @@ mod tests {
             .unwrap();
         assert_eq!(appearance.material, Material::Clear);
         assert_eq!(appearance.opacity, 65);
+        assert_eq!(appearance.optical_intensity, 0);
         assert_eq!(appearance.corner_radius, 26);
         assert_eq!(appearance.shadow, 100);
         assert_eq!(appearance.top_margin, 16);
@@ -942,6 +1191,8 @@ mod tests {
             "[appearance]\nborder_opacity=101",
             "[appearance]\npanel_width=400",
             "[appearance]\npanel_width=600",
+            "[appearance]\nmax_height=159",
+            "[appearance]\nmax_height=341",
             "capture_delay_ms=5001",
             "[[presets]]\nname=''\n[presets.appearance]",
             "[[quick_prompts]]\nname=\"bad\\nname\"\nprompt='hi'",
@@ -949,6 +1200,15 @@ mod tests {
         ] {
             assert!(Config::parse(bad).is_err(), "expected error for: {bad}");
         }
+        let legacy_height = Config::parse(
+            "[appearance]\nmax_height=340\n[[presets]]\nname='Tall'\n[presets.appearance]\nmax_height=300\n",
+        )
+        .unwrap();
+        assert_eq!(legacy_height.appearance.unwrap().max_height, MAX_MAX_HEIGHT);
+        assert_eq!(
+            legacy_height.presets[0].appearance.max_height,
+            MAX_MAX_HEIGHT
+        );
         let rich = Config::parse(
             "new_chat_on_open=true\nconfirm_quit_active=true\nprewarm_session=false\ncapture_delay_ms=750\n[appearance]\nmaterial='solid'\nborder_opacity=40\nanchor='center'\npanel_width=560\nfollow_ryoku_colors=false\n[[presets]]\nname='Focus'\n[presets.appearance]\nmaterial='smoke'\n[[quick_prompts]]\nname='Explain'\nprompt='Explain this clearly.'\nattach='full'\n",
         )

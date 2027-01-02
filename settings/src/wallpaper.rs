@@ -5,8 +5,8 @@ use gpui_kit::RenderImage;
 use image::{Rgba, RgbaImage, imageops};
 use std::sync::{Arc, OnceLock};
 
-pub const PREVIEW_WIDTH: u32 = 960;
-pub const PREVIEW_HEIGHT: u32 = 268;
+pub const PREVIEW_WIDTH: u32 = 1080;
+pub const PREVIEW_HEIGHT: u32 = 320;
 pub const MATERIAL_CARD_WIDTH: u32 = 180;
 pub const MATERIAL_CARD_HEIGHT: u32 = 56;
 

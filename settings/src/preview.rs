@@ -436,7 +436,9 @@ fn composite(bg: &RgbaImage, layer: &RgbaImage, blur: u8) -> RgbaImage {
         let blurred = imageops::fast_blur(bg, blur as f32);
         for (i, j, pixel) in layer.enumerate_pixels() {
             // Exclude the soft shadow from the simulated compositor blur.
-            if pixel[3] > 80
+            // The shell shadow is pure black. Low-opacity glass (24% in
+            // Optical Glass) still needs blur behind the entire surface.
+            if (pixel[3] > 80 || (pixel[3] > 0 && pixel.0[..3] != [0; 3]))
                 && let (Ok(u), Ok(v)) = (u32::try_from(i as i64 + x), u32::try_from(j as i64 + y))
                 && let Some(dst) = result.get_pixel_mut_checked(u, v)
             {
@@ -601,6 +603,12 @@ mod tests {
     fn blur_stays_inside_overlay() {
         let bg = wallpaper(2, 120, 80);
         let layer = RgbaImage::from_pixel(48, 36, image::Rgba([0, 0, 0, 128]));
+        let mut low = RgbaImage::from_pixel(48, 36, image::Rgba([16, 18, 22, 61]));
+        low.put_pixel(0, 0, image::Rgba([0, 0, 0, 42]));
+        let clear = composite(&bg, &low, 0);
+        let blurred = composite(&bg, &low, 10);
+        assert_ne!(clear, blurred);
+        assert_eq!(clear[(36, 22)], blurred[(36, 22)]);
         let sharp = composite(&bg, &layer, 0);
         let soft = composite(&bg, &layer, 10);
         assert_ne!(sharp, soft);

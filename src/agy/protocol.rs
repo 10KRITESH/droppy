@@ -317,21 +317,34 @@ fn tool_info_from_update(update: &Value) -> Option<crate::agy::ToolInfo> {
     }
     .or_else(|| (!title.is_empty()).then_some(title))
     .or_else(|| (!raw_name.is_empty()).then_some(raw_name))?;
-    // Keep only the basename when displaying long absolute paths so narrow overlays stay readable.
-    let compact = if target.starts_with('/') && !target.contains(' ') {
-        let mut parts = target.rsplit('/').filter(|p| !p.is_empty());
-        match (parts.next(), parts.next()) {
-            (Some(file), Some(dir)) => format!("{dir}/{file}"),
-            (Some(file), None) => file.to_owned(),
-            _ => target.to_owned(),
-        }
+    let raw_command = if !raw_name.is_empty() && verb_source_is_cmd(raw_name, target) {
+        clean_text(target, 160)
+    } else if !raw_name.is_empty() {
+        clean_text(raw_name, 80)
     } else {
-        target.to_owned()
+        clean_text(title, 120)
     };
+    let args_preview = if args.is_object() {
+        clean_text(&args.to_string(), 200)
+    } else if raw.is_object() {
+        clean_text(&raw.to_string(), 200)
+    } else {
+        String::new()
+    };
+    let (human_verb, human_target) =
+        crate::agy::humanize_tool_label(if !raw_name.is_empty() { raw_name } else { verb }, target);
     Some(crate::agy::ToolInfo {
-        verb: verb.into(),
-        target: clean_text(&compact, 48),
+        verb: human_verb,
+        target: clean_text(&human_target, 48),
+        raw_command,
+        args_preview,
     })
+}
+
+fn verb_source_is_cmd(raw_name: &str, target: &str) -> bool {
+    let lower = raw_name.to_ascii_lowercase();
+    (lower.contains("command") || lower.contains("bash") || lower.contains("exec"))
+        && !target.trim().is_empty()
 }
 
 fn describe_tool(tool_call: &Value) -> (String, String, Option<usize>) {
@@ -796,6 +809,9 @@ impl Protocol {
         {
             if let Some(pending) = self.permission.take() {
                 Self::write_cancelled_permission(out, pending.id);
+            }
+            if let Err(err) = self.cancel(out) {
+                crate::log::line(&format!("acp: failed to queue session/cancel: {err}"));
             }
             self.clear_turn_state();
             events.push(Event::Failed("Approval request timed out.".into()));

@@ -20,7 +20,9 @@ impl State {
             return None;
         }
         let bottom = TOP + self.bounds.h - self.bounds.field_h - self.bounds.chip_h - 27.;
-        if self.pointer.1 < TOP + 61. && ui.chat.scroll > self.layout.min_scroll {
+        if self.pointer.1 < TOP + crate::render::tokens::TRANSCRIPT_TOP
+            && ui.chat.scroll > self.layout.min_scroll
+        {
             Some(-1)
         } else if self.pointer.1 > bottom && ui.chat.scroll < self.layout.max_scroll {
             Some(1)
@@ -93,7 +95,9 @@ impl State {
             let sym = s.key_get_one_sym(xkb::Keycode::new(raw_code)).raw();
             if matches!(sym, k::KEY_Escape | k::KEY_Return | k::KEY_KP_Enter)
                 || (sym == k::KEY_space
-                    && (self.app.ui.approval_focus != Hit::None || self.app.ui.picker.open))
+                    && (self.app.ui.keyboard_focus != Hit::None
+                        || self.app.ui.approval_focus != Hit::None
+                        || self.app.ui.picker.open))
             {
                 return false;
             }
@@ -105,6 +109,13 @@ impl State {
     }
 
     pub(super) fn tick_background(&mut self, view_present: bool, now: Instant) {
+        let was_exiting = self.app.ui.motion.attachment_exiting || self.app.ui.motion.quote_exiting;
+        self.app.ui.motion.reap_settled(now);
+        if was_exiting
+            && !(self.app.ui.motion.attachment_exiting || self.app.ui.motion.quote_exiting)
+        {
+            self.app.dirty = true;
+        }
         if !view_present || self.app.ui.closing() {
             self.app.paste = None;
         } else if let Some(outcome) = PasteJob::finish(&mut self.app.paste, &self.app.ui.draft) {
@@ -147,9 +158,13 @@ impl State {
             self.app.ui.caret_on = !self.app.ui.caret_on;
             self.blink_pending = true;
         }
+        if view_present && !self.frame && self.layout.pip_deadline().is_some_and(|at| now >= at) {
+            self.app.dirty = true;
+        }
         self.check_helpers();
         let waiting = self.app.ui.chat.waiting;
         let approval = self.app.ui.chat.approval.as_ref().map(|a| a.id);
+        self.app.finish_browse();
         self.app.check_job();
         if view_present
             && !self.frame
@@ -278,6 +293,13 @@ impl State {
             self.bounds
         } else {
             self.app.flush_stream();
+            let gaze = if self.pointer_over_panel() {
+                Some(self.pointer)
+            } else {
+                self.desktop_gaze
+                    .map(|(x, y)| (x, y - self.panel_offset as f32))
+            };
+            self.layout.pip_pointer(gaze);
             self.layout.draw(canvas, face, &self.app.ui, now)
         };
         if self.app.ui.auto_scroll
@@ -338,6 +360,7 @@ impl State {
             || waiting_anim
             || self.app.ui.moving(now)
             || self.layout.animating(now)
+            || self.layout.effects_active(now)
             || (self.layout.needs_measure(&self.app.ui)
                 && !self.layout.measure_blocked(&self.app.ui));
         if self.frame {
@@ -345,8 +368,7 @@ impl State {
             surface.frame(q, self.frame_gen);
         }
         surface.commit();
-        if focus.is_none()
-            && !self.app.ui.closing()
+        if self.should_grab_focus(focus.is_some())
             && let Some(manager) = grab_manager
         {
             self.focus_gen = self.focus_gen.wrapping_add(1);
@@ -427,6 +449,10 @@ impl State {
                 .filter(|_| view_present)
                 .map(|_| self.selection_scroll_at.saturating_duration_since(now_poll)),
             stream_due,
+            (view_present && self.configured && !self.frame && !self.app.dirty)
+                .then(|| self.layout.pip_deadline())
+                .flatten()
+                .map(|at| at.saturating_duration_since(now_poll)),
             background_due,
             self.app
                 .job
@@ -444,6 +470,13 @@ impl State {
     }
 
     pub(super) fn sync_quick_prompts(&mut self) {
+        if self.app.ui.tools_menu.is_some() && self.app.ui.quick_picker_open {
+            self.app
+                .ui
+                .quick_prompts
+                .clone_from(&self.app.config.quick_prompts);
+            return;
+        }
         if self.app.ui.quick_prompts != self.app.config.quick_prompts {
             // A saved prompt can change its capture policy between press and release.
             self.bounds.quick_rows.fill(None);
@@ -481,11 +514,25 @@ impl State {
         view_present: bool,
         capturing: bool,
     ) -> ipc::Reply {
+        self.handle_ipc_with_loader(
+            incoming,
+            view_present,
+            capturing,
+            crate::config::Config::load_with_reason,
+        )
+    }
+
+    pub(super) fn handle_ipc_with_loader(
+        &mut self,
+        incoming: ipc::Command,
+        view_present: bool,
+        capturing: bool,
+        load_config: impl FnOnce() -> (Option<crate::config::Config>, Option<&'static str>),
+    ) -> ipc::Reply {
         match incoming {
             ipc::Command::Reload => {
-                let (cfg, reason) = crate::config::Config::load_with_reason();
+                let (cfg, reason) = load_config();
                 let Some(cfg) = cfg else {
-                    self.app.ui.style = configured_style(&crate::config::Config::default());
                     self.app.reload_live_config(None, reason);
                     self.sync_quick_prompts();
                     return ipc::Reply::Error {
@@ -519,8 +566,10 @@ impl State {
                     self.app
                         .config
                         .provider
-                        .model
-                        .as_deref()
+                        .pi_local
+                        .as_ref()
+                        .map(|p| p.model.as_str())
+                        .or(self.app.config.provider.model.as_deref())
                         .map(str::trim)
                         .filter(|m| !m.is_empty())
                         .unwrap_or("default")
@@ -535,6 +584,16 @@ impl State {
                     .supports_approvals()
                     .then(|| self.app.ui.sandbox()),
                 active_grants: self.app.active_grant_count(),
+                pi_tools: (self.app.config.provider.active == crate::config::ProviderKind::Pi)
+                    .then(|| {
+                        self.app
+                            .ui
+                            .pi_access
+                            .tools()
+                            .into_iter()
+                            .map(String::from)
+                            .collect()
+                    }),
             },
             ipc::Command::Toggle | ipc::Command::ToggleWithScreen | ipc::Command::ToggleRegion => {
                 if capturing || self.pending_capture.is_some() {
@@ -544,9 +603,10 @@ impl State {
                     }
                     return ipc::Reply::Busy;
                 }
-                if self.app.ui.closing() || incoming != ipc::Command::Toggle {
-                    let reopening_from_hidden = !view_present || self.app.ui.closing();
-                    let (cfg, reason) = crate::config::Config::load_with_reason();
+                let hidden = !view_present || self.app.ui.closing();
+                if hidden || incoming != ipc::Command::Toggle {
+                    let reopening_from_hidden = hidden;
+                    let (cfg, reason) = load_config();
                     let config_ok = cfg.is_some();
                     self.app.reload_live_config(cfg, reason);
                     self.sync_quick_prompts();
@@ -570,10 +630,23 @@ impl State {
                         self.app.ui.set_expanded(Instant::now(), true);
                     }
                     self.pending_capture = capture_request(incoming, &self.app.config, config_ok);
+                    if config_ok
+                        && matches!(
+                            incoming,
+                            ipc::Command::ToggleWithScreen | ipc::Command::ToggleRegion
+                        )
+                        && !self.app.config.provider.active.supports_images()
+                    {
+                        self.app.ui.notify(crate::app::unsupported_image_notice(
+                            self.app.config.provider.active,
+                            false,
+                        ));
+                    }
                     if self.pending_capture.is_none() {
                         if self.app.job.is_none() {
                             self.app.warmed = false;
                         }
+                        self.grab_released_while_open = false;
                         self.app.ui.reopen(Instant::now());
                     }
                 } else {

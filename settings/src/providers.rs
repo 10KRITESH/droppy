@@ -1,3 +1,4 @@
+mod pi;
 use super::*;
 use crate::{
     config::{
@@ -10,6 +11,7 @@ use crate::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderField {
+    Project,
     Endpoint,
     Model,
     KeyName,
@@ -17,6 +19,7 @@ pub(crate) enum ProviderField {
 
 pub(crate) struct ProvidersState {
     pub endpoint: Entity<InputState>,
+    pub project: Entity<InputState>,
     pub model: Entity<InputState>,
     pub key_name: Entity<InputState>,
     pub api_key: Entity<InputState>,
@@ -74,31 +77,61 @@ fn optional_trimmed(value: &str) -> Option<String> {
 
 fn capability_cell(cx: &App, label: &'static str, supported: bool) -> Div {
     let theme = cx.theme();
-    v_flex()
-        .flex_1()
-        .min_w_0()
+    h_flex()
         .items_center()
-        .justify_center()
-        .gap_1()
-        .py_3()
-        .px_2()
+        .gap_1p5()
+        .px_2p5()
+        .py_1()
+        .rounded_full()
+        .bg(theme.secondary)
+        .border_1()
+        .border_color(theme.border)
         .child(
             div()
                 .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(label),
+                .text_color(if supported {
+                    theme.success
+                } else {
+                    theme.muted_foreground
+                })
+                .child(if supported { "✓" } else { "—" }),
         )
         .child(
             div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
+                .text_xs()
                 .text_color(if supported {
                     theme.foreground
                 } else {
                     theme.muted_foreground
                 })
-                .child(if supported { "Yes" } else { "No" }),
+                .child(label),
         )
+}
+
+fn provider_tagline(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Agy => "Persistent ACP session with interactive approvals",
+        ProviderKind::OpenCode => "OpenCode CLI streaming session",
+        ProviderKind::Codex => "OpenAI Codex CLI isolated runner",
+        ProviderKind::Claude => "Anthropic Claude Code CLI runner",
+        ProviderKind::Pi => "Chat with Pi or work in a selected project",
+        ProviderKind::Ollama => "Private local models over loopback HTTP",
+        ProviderKind::OpenAiCompat => "Any OpenAI-compatible HTTPS API endpoint",
+        ProviderKind::Anthropic => "Direct Anthropic Messages API over HTTPS",
+    }
+}
+
+fn provider_monogram(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Agy => "A",
+        ProviderKind::OpenCode => "O",
+        ProviderKind::Codex => "X",
+        ProviderKind::Claude => "C",
+        ProviderKind::Pi => "π",
+        ProviderKind::Ollama => "L",
+        ProviderKind::OpenAiCompat => "↗",
+        ProviderKind::Anthropic => "A",
+    }
 }
 
 impl ProvidersState {
@@ -108,6 +141,37 @@ impl ProvidersState {
         cx: &mut Context<Settings>,
         subscriptions: &mut Vec<Subscription>,
     ) -> Self {
+        let project = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("/absolute/path/to/project");
+            if let Some(path) = &initial.pi_project {
+                input.set_value(path.clone(), window, cx);
+            }
+            input
+        });
+        subscriptions.push(
+            cx.subscribe(&project, |this, input, event: &InputEvent, cx| {
+                if this.providers.syncing_inputs || this.draft.provider.active != ProviderKind::Pi {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => {
+                        let next = optional_trimmed(&input.read(cx).value());
+                        if this.draft.provider.pi_project != next {
+                            if this.providers.last_field_undo != Some(ProviderField::Project) {
+                                this.push_undo();
+                                this.providers.last_field_undo = Some(ProviderField::Project);
+                            }
+                            this.draft.provider.pi_project = next;
+                            this.draft.provider.pi_edit = false;
+                            this.providers.test_result = None;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Blur => this.providers.last_field_undo = None,
+                    _ => {}
+                }
+            }),
+        );
         let ep_val = initial.endpoint.clone().unwrap_or_default();
         let ep_ph = initial.active.default_endpoint().unwrap_or("https://...");
         let endpoint = cx.new(|cx| {
@@ -248,6 +312,7 @@ impl ProvidersState {
         }));
 
         Self {
+            project,
             endpoint,
             model,
             key_name,
@@ -268,6 +333,10 @@ impl ProvidersState {
             binary_paths: Vec::new(),
             drafts: Vec::new(),
         }
+    }
+
+    pub(crate) fn clear_drafts(&mut self) {
+        self.drafts.clear();
     }
 
     fn binary_path(&self, name: &str) -> Option<&str> {
@@ -298,6 +367,9 @@ impl Settings {
         self.providers.syncing_inputs = true;
         self.providers.last_field_undo = None;
 
+        self.providers.project.update(cx, |input, cx| {
+            input.set_value(cfg.pi_project.unwrap_or_default(), window, cx)
+        });
         let ep_val = cfg.endpoint.unwrap_or_default();
         let ep_ph = cfg.active.default_endpoint().unwrap_or("https://...");
         self.providers.endpoint.update(cx, |s, cx| {
@@ -365,6 +437,13 @@ impl Settings {
             model: None,
             key_name: None,
             env_fallback: false,
+            pi_local: None,
+            pi_project: None,
+            pi_edit: false,
+            pi_files_only: false,
+            pi_web: false,
+            pi_desktop: false,
+            pi_auto_allow: false,
         });
         self.clear_key_confirm = false;
         self.providers.test_result = None;
@@ -596,6 +675,7 @@ impl Settings {
         if self.providers.detecting_models {
             return;
         }
+        let kind = self.draft.provider.active;
         let endpoint = self.draft.provider.effective_endpoint();
         if let Some(ep) = endpoint.as_deref()
             && let Err(err) = validate_endpoint_url(ep)
@@ -614,7 +694,8 @@ impl Settings {
                     .await;
             let _ = this.update(cx, |s, cx| {
                 s.providers.detecting_models = false;
-                if s.draft.provider.active != ProviderKind::Ollama
+                if s.draft.provider.active != kind
+                    || (kind == ProviderKind::Pi && s.draft.provider.pi_local.is_none())
                     || s.draft.provider.effective_endpoint() != endpoint_check
                 {
                     cx.notify();
@@ -691,8 +772,9 @@ impl Settings {
         .detach();
     }
 
-    pub(super) fn providers_page(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn providers_page(&self, stacked: bool, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
+        let ring = theme.ring;
         let cfg = &self.draft.provider;
         let active = cfg.active;
 
@@ -712,23 +794,87 @@ impl Settings {
             .effective_key_name()
             .and_then(|k| validate_key_name(k).err());
 
-        // 1. Provider picker
-        let mut picker = h_flex().gap_2().flex_wrap();
-        for (idx, kind) in ProviderKind::ALL.into_iter().enumerate() {
-            let selected = active == kind;
-            picker = picker.child(
-                choice(h_flex(), ("provider-kind", idx), kind.label(), selected, cx)
-                    .gap_2()
-                    .h_9()
+        // 1. Frameless grouped provider directory rail
+        let sections: &[(&str, &[ProviderKind])] = &[
+            (
+                "AGENTIC / CLI",
+                &[
+                    ProviderKind::Agy,
+                    ProviderKind::OpenCode,
+                    ProviderKind::Codex,
+                    ProviderKind::Claude,
+                    ProviderKind::Pi,
+                ],
+            ),
+            ("LOCAL", &[ProviderKind::Ollama]),
+            (
+                "HOSTED API",
+                &[ProviderKind::OpenAiCompat, ProviderKind::Anthropic],
+            ),
+        ];
+        let mut rail = v_flex()
+            .when(stacked, |d| d.w_full().pb_4().border_b_1())
+            .when(!stacked, |d| d.w(rems(17.5)).pr_6().border_r_1())
+            .flex_none()
+            .self_stretch()
+            .gap_4()
+            .border_color(theme.border);
+        let mut flat_idx = 0usize;
+        for (heading, items) in sections {
+            let mut group = v_flex().gap_1().child(
+                div()
+                    .px_2p5()
+                    .pb_1()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .child(*heading),
+            );
+            for &kind in *items {
+                let idx = flat_idx;
+                flat_idx += 1;
+                let selected = active == kind;
+                let installed = kind
+                    .binary_name()
+                    .is_some_and(|bin| self.providers.binary_path(bin).is_some());
+                let dot_color = if installed {
+                    theme.success
+                } else {
+                    theme.muted_foreground
+                };
+                let row_el = h_flex()
+                    .id(("provider-kind", idx))
+                    .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label(kind.label())
+                    .aria_selected(selected)
+                    .h_10()
                     .px_3()
-                    .text_color(if selected {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
+                    .gap_2p5()
+                    .items_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(theme.accent).border_1().border_color(theme.primary)
                     })
+                    .when(!selected, |d| {
+                        d.border_1()
+                            .border_color(transparent_black())
+                            .hover(|s| s.bg(theme.secondary))
+                    })
+                    .focus_visible(move |s| focus_ring(s, ring))
+                    .child(div().size_1p5().rounded_full().flex_none().bg(dot_color))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_sm()
+                            .text_color(if selected {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
                             .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
                             .child(kind.label()),
                     )
@@ -746,21 +892,16 @@ impl Settings {
                     }))
                     .on_click(cx.listener(move |s, _, window, cx| {
                         s.select_provider(kind, window, cx);
-                    })),
-            );
+                    }));
+                group = group.child(row_el);
+            }
+            rail = rail.child(group);
         }
 
         // 2. Connection card
         let mut conn = SurfaceGroup::new();
         if let Some(bin) = active.binary_name() {
             let found = self.providers.binary_path(bin);
-            let status_tag = if self.providers.scan.is_some() {
-                Tag::secondary().outline().small().child("Checking…")
-            } else if found.is_some() {
-                Tag::success().outline().small().child("Installed")
-            } else {
-                Tag::warning().outline().small().child("Missing")
-            };
             let desc = if self.providers.scan.is_some() {
                 div().text_xs().child(bin)
             } else if let Some(path) = found {
@@ -780,22 +921,20 @@ impl Settings {
                     ))
             };
             conn = conn.child(
-                form_row()
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child(format!("{bin} binary")),
-                            )
-                            .child(desc),
-                    )
-                    .child(status_tag),
+                form_row().child(
+                    v_flex()
+                        .gap_0p5()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.foreground)
+                                .child(format!("{bin} binary")),
+                        )
+                        .child(desc),
+                ),
             );
         } else {
             conn = conn.child(row_item(
@@ -850,7 +989,12 @@ impl Settings {
         }
 
         conn = conn.child(divider(cx));
-        if active == ProviderKind::Agy {
+        if active == ProviderKind::Pi {
+            conn = conn.child(self.pi_source(cx)).child(divider(cx));
+        }
+        if let Some(local) = &cfg.pi_local {
+            conn = conn.child(self.pi_controls(local, cx));
+        } else if active == ProviderKind::Agy {
             let active_model = self.overlay.status.as_ref().and_then(|s| match s.provider {
                 Some(ProviderKind::Agy) => s.model.as_deref(),
                 Some(_) => None,
@@ -1221,124 +1365,227 @@ impl Settings {
                 .child(card)
         });
 
-        // 4. Test connection bar
+        // 4. Unified hero header action & quiet health footer
         let invalid_config = cfg.valid().is_err();
         let check_label = if active.binary_name().is_some() {
-            "Check installation"
+            "Check"
         } else {
-            "Test connection"
+            "Test"
         };
-        let test_card = SurfaceGroup::new().child(
-            v_flex()
-                .px_4()
-                .py_2p5()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.foreground)
-                                        .child(check_label),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Checks the current draft settings without saving."),
-                                ),
-                        )
-                        .child(
-                            Button::new("test-provider")
-                                .outline()
-                                .small()
-                                .label(if self.providers.testing {
-                                    if active.binary_name().is_some() {
-                                        "Checking…"
-                                    } else {
-                                        "Testing…"
-                                    }
-                                } else {
-                                    check_label
-                                })
-                                .disabled(self.providers.testing || invalid_config)
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.test_provider_connection(cx);
-                                })),
-                        ),
-                )
-                .when_some(self.providers.test_result.as_ref(), |d, (ok, msg)| {
-                    d.child(
-                        h_flex()
-                            .gap_2()
-                            .child(if *ok {
-                                Tag::success().outline().small().child("Check passed")
-                            } else {
-                                Tag::danger().outline().small().child("Failed")
-                            })
+        let active_status_pill = if let Some(bin) = active.binary_name() {
+            if self.providers.scan.is_some() {
+                Tag::secondary().outline().small().child("Checking…")
+            } else if self.providers.binary_path(bin).is_some() {
+                Tag::success().outline().small().child("• Installed")
+            } else {
+                Tag::warning().outline().small().child("• Missing")
+            }
+        } else if cfg.is_local() {
+            Tag::secondary().outline().small().child("Local")
+        } else {
+            Tag::secondary().outline().small().child("HTTPS")
+        };
+
+        let hero_header = h_flex()
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(px(38.))
+                            .h(px(38.))
+                            .flex_none()
+                            .rounded_lg()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(provider_monogram(active)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(active.label()),
+                                    )
+                                    .child(active_status_pill),
+                            )
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
                                     .text_xs()
-                                    .text_color(if *ok { theme.foreground } else { theme.danger })
-                                    .child(msg.clone()),
+                                    .text_color(theme.muted_foreground)
+                                    .child(provider_tagline(active)),
                             ),
-                    )
-                }),
-        );
-
-        // 5. Capabilities honest summary strip
-        let vsep = || {
-            div()
-                .w(px(theme::HAIRLINE_PX))
-                .self_stretch()
-                .bg(theme.border)
-        };
-        let caps = SurfaceGroup::new().child(
-            h_flex()
-                .child(capability_cell(cx, "Tools", active.supports_tools()))
-                .child(vsep())
-                .child(capability_cell(
-                    cx,
-                    "Approvals",
-                    active.supports_approvals(),
-                ))
-                .child(vsep())
-                .child(capability_cell(cx, "Images", active.supports_images()))
-                .child(vsep())
-                .child(capability_cell(cx, "Local", cfg.is_local())),
-        );
-
-        v_flex()
-            .gap_5()
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(SectionHeader::new("Provider"))
-                    .child(picker),
+                    ),
             )
+            .child(
+                Button::new("test-provider")
+                    .outline()
+                    .small()
+                    .label(if self.providers.testing {
+                        if active.binary_name().is_some() {
+                            "Checking…"
+                        } else {
+                            "Testing…"
+                        }
+                    } else {
+                        check_label
+                    })
+                    .disabled(self.providers.testing || invalid_config)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.test_provider_connection(cx);
+                    })),
+            );
+
+        // Inline capability pills
+        let caps = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .child(capability_cell(
+                cx,
+                "Tools",
+                active.supports_tools() || !cfg.pi_access().tools().is_empty(),
+            ))
+            .child(capability_cell(
+                cx,
+                "Approvals",
+                active.supports_approvals() || !cfg.pi_access().tools().is_empty(),
+            ))
+            .child(capability_cell(cx, "Images", active.supports_images()))
+            .child(capability_cell(cx, "Local", cfg.is_local()));
+
+        // Read-only Safety summary linking to Privacy (single source of truth)
+        let safety_card = (active.supports_approvals() || active.supports_tools()).then(|| {
+            let desc = if active.supports_approvals() {
+                "Interactive approvals and sandbox defaults are managed in Privacy."
+            } else {
+                "Tool execution is isolated by provider safety flags."
+            };
+            v_flex()
+                .gap_2()
+                .child(SectionHeader::new("Safety & permissions"))
+                .child(
+                    SurfaceGroup::new().child(row_item(
+                        cx,
+                        "Default policy",
+                        Some(desc),
+                        Button::new("open-privacy-from-providers")
+                            .ghost()
+                            .small()
+                            .label("Manage in Privacy →")
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                s.select_page(Page::Privacy, window, cx);
+                            })),
+                    )),
+                )
+        });
+
+        // Quiet bottom verification / diagnostics line
+        let health_footer = h_flex()
+            .pt_1()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .child(
+                if let Some((ok, msg)) = self.providers.test_result.as_ref() {
+                    h_flex()
+                        .gap_2()
+                        .flex_1()
+                        .min_w_0()
+                        .child(if *ok {
+                            Tag::success().outline().small().child("Check passed")
+                        } else {
+                            Tag::danger().outline().small().child("Failed")
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(if *ok {
+                                    theme.muted_foreground
+                                } else {
+                                    theme.danger
+                                })
+                                .child(msg.clone()),
+                        )
+                } else {
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div().size_1p5().rounded_full().bg(
+                                if active
+                                    .binary_name()
+                                    .is_some_and(|bin| self.providers.binary_path(bin).is_some())
+                                {
+                                    theme.success
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Checks current draft settings without saving."),
+                        )
+                },
+            )
+            .child(
+                Button::new("open-diagnostics-from-providers")
+                    .ghost()
+                    .small()
+                    .label("Open diagnostics →")
+                    .on_click(cx.listener(|s, _, window, cx| {
+                        s.select_page(Page::Diagnostics, window, cx);
+                    })),
+            );
+
+        let inspector = v_flex()
+            .when(stacked, |d| d.w_full().pt_4())
+            .when(!stacked, |d| d.flex_1().min_w_0().pl_8())
+            .gap_5()
+            .child(v_flex().gap_3().child(hero_header).child(caps))
             .child(
                 v_flex()
                     .gap_2()
                     .child(SectionHeader::new("Connection"))
                     .child(conn),
             )
+            .when(active == ProviderKind::Pi, |d| {
+                d.child(self.pi_project_controls(cx))
+            })
             .when_some(creds_section, |d, section| d.child(section))
-            .child(test_card)
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(SectionHeader::new("Capabilities"))
-                    .child(caps),
-            )
+            .when_some(safety_card, |d, section| d.child(section))
+            .child(health_footer);
+
+        (if stacked { v_flex() } else { h_flex() })
+            .w_full()
+            .items_start()
+            .child(rail)
+            .child(inspector)
     }
 }

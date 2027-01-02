@@ -543,9 +543,21 @@ fn pending_permission_times_out_and_cancels() {
     p.permission_deadline = Some(Instant::now() - Duration::from_secs(1));
     assert_eq!(p.timeout(), Some(Duration::ZERO));
     p.poll(&mut out, &mut events);
-    let reply: Value = serde_json::from_slice(&out).unwrap();
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected cancelled reply and session/cancel: {lines:?}"
+    );
+    let reply = &lines[0];
     assert_eq!(reply["id"], "ttl-1");
     assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(lines[1]["method"], "session/cancel");
+    assert_eq!(lines[1]["params"]["sessionId"], "s");
     assert!(p.permission.is_none());
     assert!(p.permission_deadline.is_none());
     assert_eq!(

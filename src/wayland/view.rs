@@ -194,7 +194,6 @@ impl View {
         self.panel
             .set_anchor(layer_anchor(anchor) | horizontal_layer_anchor(horizontal_anchor));
         self.panel.set_margin(top, right, bottom, left);
-        self.surface.commit();
     }
 }
 impl Drop for View {

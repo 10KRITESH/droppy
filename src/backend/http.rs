@@ -509,14 +509,23 @@ pub(crate) fn parse_openai_sse_data_redacted(data: &str, secret: Option<&str>) -
     let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(trimmed) else {
         return SseOutcome::Error("Malformed provider event".into());
     };
-    if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
-        return SseOutcome::Error(crate::policy::redact_and_sanitize_error(
-            msg,
-            secret,
-            crate::policy::MAX_ERROR_CHARS,
-        ));
-    }
-    if let Some(msg) = val.get("error").and_then(Value::as_str) {
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| err.as_str().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                err.get("type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                err.get("code")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Provider stream error");
         return SseOutcome::Error(crate::policy::redact_and_sanitize_error(
             msg,
             secret,
@@ -1038,6 +1047,13 @@ fn model_count(body: &str) -> Result<usize> {
     Ok(models.len())
 }
 
+fn format_http_status_error(code: u16, body: &str, secret: Option<&str>) -> String {
+    match extract_error_message_redacted(body, secret) {
+        Some(detail) => format!("HTTP {code}: {detail}"),
+        None => format!("HTTP {code}"),
+    }
+}
+
 pub fn test_connection(provider: &ProviderConfig) -> Result<String> {
     provider.valid().map_err(|e| anyhow::anyhow!(e))?;
     match provider.active {
@@ -1091,10 +1107,10 @@ pub fn test_connection(provider: &ProviderConfig) -> Result<String> {
                 key.as_deref().map(String::as_str),
             )?;
             if !(200..300).contains(&code) {
-                let detail =
-                    extract_error_message_redacted(&body, key.as_deref().map(String::as_str))
-                        .unwrap_or_else(|| format!("HTTP {code}"));
-                bail!("HTTP {code}: {detail}");
+                bail!(
+                    "{}",
+                    format_http_status_error(code, &body, key.as_deref().map(String::as_str))
+                );
             }
             let count = model_count(&body)?;
             Ok(format!(
@@ -1124,6 +1140,18 @@ pub fn test_connection(provider: &ProviderConfig) -> Result<String> {
                 .chars()
                 .take(120)
                 .collect::<String>();
+            if let Some(folder) = &provider.pi_project {
+                super::cli::check_pi_project(folder)?;
+            }
+            if let Some(local) = &provider.pi_local {
+                if !list_ollama_models(None)?.contains(&local.model) {
+                    bail!("Model missing from local Ollama. Refresh models in Pi settings.");
+                }
+                return Ok(format!(
+                    "Pi {first_line} · {} available in Ollama",
+                    local.model
+                ));
+            }
             if first_line.is_empty() {
                 Ok(format!("{} installed", provider.active.label()))
             } else {
@@ -1295,6 +1323,45 @@ mod tests {
         assert_eq!(
             parse_openai_sse_data(r#"{"error":{"message":"Invalid API key"}}"#),
             SseOutcome::Error("Invalid API key".into())
+        );
+        assert_eq!(
+            parse_openai_sse_data_redacted(
+                r#"{"error":{"type":"auth_sk-secret-123"}}"#,
+                Some("sk-secret-123")
+            ),
+            SseOutcome::Error("auth_[redacted]".into())
+        );
+        assert_eq!(
+            parse_openai_sse_data(r#"{"error":{"code":"rate_limit_exceeded"}}"#),
+            SseOutcome::Error("rate_limit_exceeded".into())
+        );
+        assert_eq!(
+            parse_openai_sse_data(r#"{"error":{}}"#),
+            SseOutcome::Error("Provider stream error".into())
+        );
+        assert_eq!(
+            parse_openai_sse_data(r#"{"error":"plain string error"}"#),
+            SseOutcome::Error("plain string error".into())
+        );
+        assert_eq!(
+            parse_openai_sse_data(r#"{"error":null,"choices":[{"delta":{"content":"ok"}}]}"#),
+            SseOutcome::Delta("ok".into())
+        );
+    }
+
+    #[test]
+    fn http_status_error_does_not_duplicate_code_on_non_json_body() {
+        assert_eq!(
+            format_http_status_error(401, "<html>Unauthorized</html>", None),
+            "HTTP 401"
+        );
+        assert_eq!(
+            format_http_status_error(
+                401,
+                r#"{"error":{"message":"bad key sk-secret-123"}}"#,
+                Some("sk-secret-123")
+            ),
+            "HTTP 401: bad key [redacted]"
         );
     }
 

@@ -562,7 +562,8 @@ impl Session {
     ) -> Result<PermissionOutcome> {
         match self {
             Self::Agy(job) => job.respond_permission(decision),
-            Self::Pi(_) | Self::Stream(_) => Ok(PermissionOutcome::Stale),
+            Self::Pi(job) => job.respond_permission(decision),
+            Self::Stream(_) => Ok(PermissionOutcome::Stale),
         }
     }
 
@@ -587,8 +588,10 @@ impl Session {
     }
 
     pub fn set_permission_timeout(&mut self, timeout: Duration) {
-        if let Self::Agy(job) = self {
-            job.set_permission_timeout(timeout);
+        match self {
+            Self::Agy(job) => job.set_permission_timeout(timeout),
+            Self::Pi(job) => job.set_permission_timeout(timeout),
+            Self::Stream(_) => {}
         }
     }
 

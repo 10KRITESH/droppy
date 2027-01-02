@@ -2,7 +2,7 @@ use super::{Feedback, accent_button, text_width};
 use crate::{
     font::Font,
     render::{
-        Clip, fill, fitted, label, label_kind_clipped, mix, paint, round, stroke,
+        Clip, fill, fitted, label, label_kind_clipped, line, mix, paint, round, stroke,
         tokens::{
             ALPHA_HOVER, ALPHA_PRESSED, APPROVAL_BAR_MIN_W_ALWAYS, APPROVAL_ROW_H, FOCUS_STROKE,
             FONT_BADGE, FONT_SMALL, MIN_TARGET, PANEL_INSET, RADIUS_BAR, RADIUS_LG, RADIUS_MD,
@@ -11,6 +11,7 @@ use crate::{
     },
     ui::{Approval, Bounds, Hit, TOP, Ui},
 };
+use std::time::Instant;
 use tiny_skia::Pixmap;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -256,30 +257,128 @@ pub fn approval(
     b: &mut Bounds,
     a: f32,
     layout: &ApprovalLayout,
+    now: Instant,
 ) {
-    let Some(req) = ui.chat.approval.as_ref() else {
-        return;
-    };
     b.approval_text_rect = None;
     b.approve_rect = None;
     b.approve_always_rect = None;
     b.deny_rect = None;
+    let Some(req) = ui.chat.approval.as_ref() else {
+        // #42 Permission granted & #43 Permission denied resolving feedback pill (no hit targets).
+        if ui.style.speed > 0.
+            && a > 0.
+            && let Some(t) = ui.motion.approval_resolve.progress(now)
+        {
+            let s = &ui.style;
+            let eased = crate::motion::Ease::OutCubic.apply(t);
+            let fade = a * (1. - eased);
+            if fade > 0.01 {
+                let field_top = TOP + b.h - PANEL_INSET - b.field_h;
+                let pill_h = 30.;
+                let w = (b.w - 2. * PANEL_INSET).min(180.);
+                let x = b.x + PANEL_INSET + ((b.w - 2. * PANEL_INSET - w) * 0.5).max(0.);
+                let base_y = field_top - SPACE_MD - pill_h;
+                let y = if ui.motion.approval_granted {
+                    base_y - 4. * eased
+                } else {
+                    base_y + 10. * eased
+                };
+                if w >= 96. && y >= TOP + crate::render::tokens::HEADER_H + 2. {
+                    let pill = round(x, y, w, pill_h, RADIUS_BAR);
+                    let tint = if ui.motion.approval_granted {
+                        s.success()
+                    } else {
+                        s.ink
+                    };
+                    let bg = mix(
+                        s.surface,
+                        tint,
+                        if ui.motion.approval_granted {
+                            0.16
+                        } else {
+                            0.08
+                        },
+                    );
+                    fill(p, &pill, &paint(bg, fade));
+                    stroke(
+                        p,
+                        &pill,
+                        &paint(
+                            tint,
+                            fade * if ui.motion.approval_granted {
+                                0.42
+                            } else {
+                                0.18
+                            },
+                        ),
+                        RULE,
+                    );
+                    let cy = y + pill_h / 2.;
+                    let cx = x + 16.;
+                    if ui.motion.approval_granted {
+                        let fg = s.success();
+                        line(
+                            p,
+                            &[
+                                (cx - 4.2, cy + 0.2),
+                                (cx - 1.2, cy + 3.4),
+                                (cx + 4.8, cy - 3.2),
+                            ],
+                            1.7,
+                            &paint(fg, fade),
+                        );
+                        let (txt, _) = fitted(f, "Allowed", FONT_SMALL, w - 34.);
+                        label(p, f, &txt, x + 28., cy + 4.2, FONT_SMALL, &paint(fg, fade));
+                    } else {
+                        let fg_paint = paint(s.ink, fade * 0.72);
+                        for sign in [-1., 1.] {
+                            line(
+                                p,
+                                &[(cx - 3.4 * sign, cy - 3.4), (cx + 3.4 * sign, cy + 3.4)],
+                                1.5,
+                                &fg_paint,
+                            );
+                        }
+                        let (txt, _) = fitted(f, "Denied", FONT_SMALL, w - 34.);
+                        label(p, f, &txt, x + 28., cy + 4.2, FONT_SMALL, &fg_paint);
+                    }
+                }
+            }
+        }
+        return;
+    };
     if a <= 0. {
+        return;
+    }
+    // #41 Permission request: spring rise above composer, strictly below header.
+    let k = if ui.style.speed <= 0. {
+        1.
+    } else if ui.motion.approval_spring.active(now) || ui.motion.approval_spring.to > 0.5 {
+        ui.motion.approval_spring.at(now)
+    } else {
+        1.
+    };
+    let eff_a = a * k.clamp(0., 1.);
+    if eff_a <= 0.01 {
         return;
     }
     let s = &ui.style;
     let field_top = TOP + b.h - PANEL_INSET - b.field_h;
     let bar_h = (b.approval_h - SPACE_MD).max(34.);
-    let bar_y = field_top - SPACE_MD - bar_h;
+    let rest_bar_y = field_top - SPACE_MD - bar_h;
+    let bar_y = rest_bar_y + ((1. - k) * 14.).max(-6.);
     let x = b.x + PANEL_INSET;
     let w = b.w - 2. * PANEL_INSET;
-    if w < 200. || bar_y < TOP + 58. {
+    if w < 200.
+        || rest_bar_y < TOP + crate::render::tokens::HEADER_H + 2.
+        || bar_y < TOP + crate::render::tokens::HEADER_H + 2.
+    {
         return;
     }
     let pill = round(x, bar_y, w, bar_h, RADIUS_BAR);
     // Keep windows behind the overlay from showing through the decision itself.
-    fill(p, &pill, &paint(mix(s.surface, s.ink, 0.085), a));
-    stroke(p, &pill, &paint(s.warning(), a * 0.30), RULE);
+    fill(p, &pill, &paint(mix(s.surface, s.ink, 0.085), eff_a));
+    stroke(p, &pill, &paint(s.warning(), eff_a * 0.30), RULE);
     let allow_w = APPROVAL_ALLOW_W;
     let always_w = APPROVAL_ALWAYS_W;
     let deny_w = APPROVAL_DENY_W;
@@ -294,7 +393,11 @@ pub fn approval(
         bar_h
     };
     let btn_y = bar_y + (content_h - btn_h) / 2.;
-    let actions = Actions::new(b.w);
+    let mut actions = Actions::new(b.w);
+    if ui.provider_kind == crate::config::ProviderKind::Pi {
+        actions.always = None;
+        actions.deny = actions.allow - 6. - APPROVAL_DENY_W;
+    }
     let allow_x = x + actions.allow;
     let deny_x = x + actions.deny;
     let text_x = x + SPACE_LG;
@@ -319,7 +422,7 @@ pub fn approval(
             text_x,
             bar_y + bar_h - 7.,
             FONT_BADGE,
-            &paint(s.warning(), a),
+            &paint(s.warning(), eff_a),
         );
         (&layout.review[start..end], None)
     } else {
@@ -354,7 +457,7 @@ pub fn approval(
             && let Some(m) = marker
         {
             if let Some(prefix) = text.strip_suffix(m) {
-                draw(text_x, prefix, s.ink, a * 0.9);
+                draw(text_x, prefix, s.ink, eff_a * 0.9);
                 let suffix_x = text_x + text_width(f, prefix, FONT_SMALL);
                 label_kind_clipped(
                     p,
@@ -363,23 +466,25 @@ pub fn approval(
                     (suffix_x, y),
                     FONT_SMALL,
                     crate::font::FaceKind::Regular,
-                    &paint(s.warning(), a),
+                    &paint(s.warning(), eff_a),
                     clip,
                 );
             } else {
-                draw(text_x, text, s.warning(), a);
+                draw(text_x, text, s.warning(), eff_a);
             }
         } else {
-            draw(text_x, text, s.ink, a * 0.9);
+            draw(text_x, text, s.ink, eff_a * 0.9);
         }
     }
-    b.approval_text_rect =
-        (b.approval_pages > 0).then_some((text_x - 4., bar_y + 2., limit + 8., bar_h - 4.));
+    let interactive = k > 0.5;
+    if interactive && b.approval_pages > 0 {
+        b.approval_text_rect = Some((text_x - 4., bar_y + 2., limit + 8., bar_h - 4.));
+    }
     if b.approval_pages > 0 && ui.hover == Hit::ApprovalDetail {
         fill(
             p,
             &round(text_x - 4., bar_y + 3., limit + 8., bar_h - 6., RADIUS_MD),
-            &paint(s.ink, a * 0.055),
+            &paint(s.ink, eff_a * 0.055),
         );
     }
     let deny_path = round(deny_x, btn_y, deny_w, btn_h, RADIUS_MD);
@@ -388,7 +493,7 @@ pub fn approval(
         &deny_path,
         &paint(
             s.ink,
-            a * Feedback::for_hit(ui, Hit::Deny).alpha(ALPHA_HOVER, 0.14, 0.20),
+            eff_a * Feedback::for_hit(ui, Hit::Deny).alpha(ALPHA_HOVER, 0.14, 0.20),
         ),
     );
     let (deny_label, deny_w_text) = fitted(f, "Deny", FONT_SMALL, deny_w - 10.);
@@ -399,23 +504,23 @@ pub fn approval(
         deny_x + (deny_w - deny_w_text) / 2.,
         btn_y + 16.5,
         FONT_SMALL,
-        &paint(s.ink, a * 0.86),
+        &paint(s.ink, eff_a * 0.86),
     );
     if let Some(always) = actions.always {
         let always_x = x + always;
         let always_path = round(always_x, btn_y, always_w, btn_h, RADIUS_MD);
         let pill_bg = mix(s.surface, s.ink, 0.085);
         let (always_bg, always_tint) = if Feedback::for_hit(ui, Hit::ApproveAlways).down {
-            (mix(pill_bg, s.blue, 0.28), paint(s.blue, a * 0.28))
+            (mix(pill_bg, s.blue, 0.28), paint(s.blue, eff_a * 0.28))
         } else if ui.hover == Hit::ApproveAlways {
             (
                 mix(pill_bg, s.blue, ALPHA_PRESSED),
-                paint(s.blue, a * ALPHA_PRESSED),
+                paint(s.blue, eff_a * ALPHA_PRESSED),
             )
         } else {
             (
                 mix(pill_bg, s.ink, ALPHA_HOVER),
-                paint(s.ink, a * ALPHA_HOVER),
+                paint(s.ink, eff_a * ALPHA_HOVER),
             )
         };
         fill(p, &always_path, &always_tint);
@@ -428,9 +533,11 @@ pub fn approval(
             always_x + (always_w - always_w_text) / 2.,
             btn_y + 16.5,
             FONT_SMALL,
-            &paint(always_fg, a),
+            &paint(always_fg, eff_a),
         );
-        b.approve_always_rect = Some((always_x, btn_y, always_w, btn_h));
+        if interactive {
+            b.approve_always_rect = Some((always_x, btn_y, always_w, btn_h));
+        }
     }
     let Feedback {
         hot: allow_hot,
@@ -439,7 +546,7 @@ pub fn approval(
     let (allow_bg, allow_fg) =
         accent_button(s.blue, allow_hot, if allow_pressed { 0.24 } else { 0.14 });
     let allow_path = round(allow_x, btn_y, allow_w, btn_h, RADIUS_MD);
-    fill(p, &allow_path, &paint(allow_bg, a));
+    fill(p, &allow_path, &paint(allow_bg, eff_a));
     let (allow_label, allow_w_text) = fitted(f, "Allow", FONT_SMALL, allow_w - 10.);
     label(
         p,
@@ -448,10 +555,12 @@ pub fn approval(
         allow_x + (allow_w - allow_w_text) / 2.,
         btn_y + 16.5,
         FONT_SMALL,
-        &paint(allow_fg, a),
+        &paint(allow_fg, eff_a),
     );
-    b.approve_rect = Some((allow_x, btn_y, allow_w, btn_h));
-    b.deny_rect = Some((deny_x, btn_y, deny_w, btn_h));
+    if interactive {
+        b.approve_rect = Some((allow_x, btn_y, allow_w, btn_h));
+        b.deny_rect = Some((deny_x, btn_y, deny_w, btn_h));
+    }
     let focus = match ui.approval_focus {
         Hit::ApprovalDetail if b.approval_pages > 0 => b.approval_text_rect,
         Hit::Approve => b.approve_rect,
@@ -463,7 +572,7 @@ pub fn approval(
         stroke(
             p,
             &round(x - 2., y - 2., w + 4., h + 4., RADIUS_LG),
-            &paint(s.ink, a),
+            &paint(s.ink, eff_a),
             FOCUS_STROKE,
         );
     }

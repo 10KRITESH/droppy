@@ -1,7 +1,9 @@
 mod blocks;
 mod draft;
+mod feedback;
+mod focus;
 mod measure;
-mod orb;
+mod pip;
 #[cfg(test)]
 mod reference;
 mod selection;
@@ -19,7 +21,9 @@ use std::time::Instant;
 use tiny_skia::*;
 
 use blocks::{Block, Kind, build_doc_blocks_with_width, build_plain_block_with_width};
-use tokens::{DRAFT_ROW_H, FONT_BODY, MENU_ROW_H, RESIZE_MS, TRANSCRIPT_ROW_H};
+#[cfg(test)]
+use tokens::FONT_BODY;
+use tokens::{DRAFT_ROW_H, MENU_ROW_H};
 use transcript::TranscriptCache;
 pub use transcript::{CopyTarget, LinkTarget, StepsTarget};
 
@@ -71,12 +75,6 @@ pub(super) fn with_font_scale<R>(scale: f32, f: impl FnOnce() -> R) -> R {
 pub fn mix(a: Rgb, b: Rgb, f: f32) -> Rgb {
     let f = f.clamp(0., 1.);
     std::array::from_fn(|i| (a[i] as f32 * (1. - f) + b[i] as f32 * f + 0.5) as u8)
-}
-
-#[inline]
-pub fn lerp_u8(a: u8, b: u8, w: u8) -> u8 {
-    let w = w as u32;
-    ((a as u32 * (255 - w) + b as u32 * w + 127) / 255) as u8
 }
 
 pub fn col(c: Rgb, a: f32) -> Color {
@@ -550,7 +548,7 @@ fn wrap_bounded(
     if max_rows == 0 {
         return (Vec::new(), 0., !text.is_empty());
     }
-    let scale = FONT_BODY / f.em;
+    let scale = scaled_body() / f.em;
     let mut rows = Vec::new();
     let mut longest = 0_f32;
     let flush = |row: &mut String,
@@ -673,8 +671,12 @@ pub struct Layout {
     prev_damage: Damage,
     caret: Option<draft::Caret>,
     shell_cache: Option<shell::ShellCache>,
-    pip: Option<Pixmap>,
-    orb_cache: Option<orb::OrbCache>,
+    pip: pip::Pip,
+    feedback: feedback::Motion,
+    picker_motion: widgets::PickerMotion,
+    focus: focus::Glide,
+    copy_pulse: crate::motion::Pulse,
+    controls: widgets::ControlMotion,
     header_cache: Option<widgets::HeaderCache>,
     approval_layout: Option<widgets::ApprovalLayout>,
     transcript_cache: Option<TranscriptCache>,
@@ -698,7 +700,10 @@ pub struct Layout {
     stops_rows: usize,
     stops_total_rows: usize,
     stops: Vec<(usize, f32, f32)>,
-    resize: Option<Motion>,
+    resize: Option<crate::motion::Spring>,
+    field_spring: Option<crate::motion::Spring>,
+    scroll_spring: Option<crate::motion::Spring>,
+    transcript_anim_until: Option<Instant>,
     phase: f32,
     since: Option<Instant>,
     seconds: u64,
@@ -716,8 +721,12 @@ impl Default for Layout {
             prev_damage: Damage::FULL,
             caret: None,
             shell_cache: None,
-            pip: Pixmap::decode_png(include_bytes!("../../assets/droppy-44.png")).ok(),
-            orb_cache: None,
+            pip: pip::Pip::default(),
+            feedback: Default::default(),
+            picker_motion: Default::default(),
+            focus: Default::default(),
+            copy_pulse: Default::default(),
+            controls: widgets::ControlMotion::default(),
             header_cache: None,
             approval_layout: None,
             transcript_cache: None,
@@ -742,6 +751,9 @@ impl Default for Layout {
             stops_total_rows: 1,
             stops: Vec::new(),
             resize: None,
+            field_spring: None,
+            scroll_spring: None,
+            transcript_anim_until: None,
             phase: 0.,
             since: None,
             seconds: 0,
@@ -750,8 +762,30 @@ impl Default for Layout {
 }
 
 impl Layout {
+    pub fn pip_deadline(&self) -> Option<Instant> {
+        self.pip.next.into_iter().chain(self.feedback.next).min()
+    }
+    // Cosmetic transitions request frames without blocking guarded input.
+    pub fn effects_active(&self, now: Instant) -> bool {
+        self.feedback.active
+            || self.copy_pulse.active(now)
+            || self.focus.active(now)
+            || self.picker_motion.active(now)
+            || self.controls.active(now)
+            || self.header_cache.as_ref().is_some_and(|c| c.active(now))
+    }
+    pub fn request_gaze_frame(&mut self) {
+        self.pip.request_gaze_frame();
+    }
+    pub fn pip_pointer(&mut self, pointer: Option<(f32, f32)>) {
+        self.pip.pointer = pointer;
+    }
     pub fn animating(&self, now: Instant) -> bool {
         self.resize.as_ref().is_some_and(|r| r.active(now))
+            || self.field_spring.as_ref().is_some_and(|s| s.active(now))
+            || self.scroll_spring.as_ref().is_some_and(|s| s.active(now))
+            || self.transcript_anim_until.is_some_and(|until| now < until)
+            || transcript::drawer_animating(now)
     }
     pub fn nearest(&self, draft: &Draft, x: f32, y: f32) -> usize {
         if draft.text != self.stops_text {
@@ -814,8 +848,13 @@ impl Layout {
 
     fn draw_inner(&mut self, p: &mut Pixmap, f: &mut Font, ui: &Ui, now: Instant) -> Bounds {
         use tokens::{FIELD_H, PANEL_INSET, motion};
+        self.copy_pulse = ui.copy_pulse;
+        self.feedback.update(ui, now);
+        self.controls.update(ui, now);
+        self.pip.next = None;
         self.caret = None;
         self.transcript_visible = false;
+        self.transcript_anim_until = None;
         self.copy_targets.clear();
         self.link_targets.clear();
         self.steps_targets.clear();
@@ -826,8 +865,14 @@ impl Layout {
         } else {
             0.
         };
-        let show = ui.show.at(now);
-        let e = ui.expand.at(now);
+        let show = ui.motion.show_spring.clamped_at(now);
+        let e_raw = ui.motion.expand_spring.at(now);
+        let e = e_raw.clamp(0., 1.);
+        let e_phys = if ui.style.speed > 0. {
+            e_raw.clamp(0., 1.025)
+        } else {
+            e
+        };
         self.seconds = ui
             .started
             .map_or(0, |start| now.saturating_duration_since(start).as_secs());
@@ -858,7 +903,7 @@ impl Layout {
         let rows = self.prepare(f, &ui.draft, panel_w);
         let quick_open = !ui.picker.open
             && ui.quick_picker_open
-            && !ui.quick_prompts.is_empty()
+            && !ui.menu_rows().is_empty()
             && ui.chat.approval.is_none();
         let chip_h = if !ui.picker.open && !quick_open {
             tokens::ATTACHMENT_SLOT
@@ -881,7 +926,14 @@ impl Layout {
             self.approval_layout = None;
             0.
         };
-        let max_extra = ui.style.max_height.min(HEIGHT as f32 - 140.).max(160.);
+        let canvas_max_extra =
+            HEIGHT as f32 - TOP - tokens::HEADER_H - tokens::RULE - FIELD_H - 2. * PANEL_INSET;
+        // All six tool actions must remain reachable even at the minimum transcript height.
+        let max_extra = if quick_open && ui.tools_menu.is_some() {
+            canvas_max_extra
+        } else {
+            ui.style.max_height.min(canvas_max_extra).max(160.)
+        };
         let capacity =
             (max_extra - tokens::SPACE_XL - chip_h - approval_h - (rows - 1) as f32 * DRAFT_ROW_H)
                 .max(40.);
@@ -895,33 +947,81 @@ impl Layout {
                 .clamp(1, crate::models::VISIBLE);
             MENU_ROW_H * count as f32 - 11.
         } else if quick_open {
-            let count = ui.quick_prompts.len().clamp(1, QUICK_VISIBLE);
+            let count = ui.menu_rows().len().clamp(1, QUICK_VISIBLE);
             (MENU_ROW_H * count as f32 + 6.).min(max_extra)
         } else if view > 0. {
             view + tokens::SPACE_XL
         } else {
             0.
         };
-        let resize = self.resize.get_or_insert_with(|| Motion::zero(now));
-        resize.go(now, extra / max_extra, RESIZE_MS * ui.style.speed);
+        let resize = self.resize.get_or_insert_with(|| {
+            crate::motion::Spring::zero(crate::motion::SpringParams::RESIZE, now)
+        });
+        resize.set_target(now, extra / max_extra, ui.style.speed);
         let mut b = Bounds::with_panel_width(show, e, panel_w);
         b.chip_h = chip_h;
         b.approval_h = approval_h;
         b.compact_safety_pill = ui.style.compact_safety_pill;
+        let target_field_h = if !ui.picker.open && !quick_open {
+            FIELD_H + (rows - 1) as f32 * DRAFT_ROW_H
+        } else {
+            FIELD_H
+        };
+        let field_spring = self.field_spring.get_or_insert_with(|| {
+            crate::motion::Spring::settled(target_field_h, crate::motion::SpringParams::FIELD, now)
+        });
+        if ui.style.speed <= 0. {
+            field_spring.snap(target_field_h, now);
+        } else {
+            field_spring.set_target(now, target_field_h, ui.style.speed);
+        }
         if !ui.picker.open && !quick_open {
-            let target_field_h = FIELD_H + (rows - 1) as f32 * DRAFT_ROW_H;
-            b.field_h = target_field_h;
+            b.field_h = field_spring.at(now).max(FIELD_H);
         }
         let min_extra = b.field_h - FIELD_H + chip_h + approval_h;
         let max_transcript_extra = (max_extra - min_extra).max(0.);
-        let transcript_extra = (resize.at(now) * max_extra).min(max_transcript_extra);
+        let transcript_extra = (resize.at(now).clamp(0., 1.03) * max_extra)
+            .max(0.)
+            .min(max_transcript_extra);
         let density_pad = match ui.style.density {
             crate::config::Density::Compact => -4.,
             crate::config::Density::Balanced => 0.,
             crate::config::Density::Airy => 6.,
         };
-        b.h +=
-            ((transcript_extra + min_extra + density_pad).clamp(0., max_extra) * show * e).round();
+        let ceiling = if approval_h > 0. {
+            canvas_max_extra.max(max_extra)
+        } else {
+            max_extra
+        };
+        b.h += ((transcript_extra + min_extra + density_pad).clamp(0., ceiling) * show * e).round();
+        // Apply subtle spring overshoot on pill↔panel morph (#03–#07) clamped inside canvas.
+        if e_phys > 1.0005 && show > 0. {
+            let over = e_phys - 1.;
+            let max_w = (WIDTH as f32).max(b.w);
+            let max_h = (HEIGHT as f32 - TOP).max(b.h);
+            b.w = (b.w + (b.w * over * 0.45).round()).clamp(0., max_w);
+            b.h = (b.h + (b.h * over * 0.45).round()).clamp(0., max_h);
+            b.x = ((WIDTH as f32 - b.w) / 2.)
+                .round()
+                .clamp(0., (WIDTH as f32 - b.w).max(0.));
+        }
+        // Position-aware entrance (#09): offset from configured anchor while summoning/dismissing.
+        let entrance_dy = if show > 0. && show < 0.999 && ui.style.speed > 0. {
+            let inv = 1. - crate::motion::Ease::OutCubic.apply(show);
+            let dx = match ui.style.horizontal_anchor {
+                crate::config::HorizontalAnchor::Left => -16. * inv,
+                crate::config::HorizontalAnchor::Right => 16. * inv,
+                crate::config::HorizontalAnchor::Center => 0.,
+            };
+            b.x = (b.x + dx).round().clamp(0., (WIDTH as f32 - b.w).max(0.));
+            match ui.style.anchor {
+                crate::config::Anchor::Top => (-12. * inv).round() as i32,
+                crate::config::Anchor::Bottom => (12. * inv).round() as i32,
+                crate::config::Anchor::Center => 0,
+            }
+        } else {
+            0
+        };
         // Never let multiline composer height push past the live animated panel bounds.
         if !ui.picker.open && !quick_open {
             b.field_h = b.field_h.min((b.h - 2. * PANEL_INSET).max(FIELD_H));
@@ -932,20 +1032,22 @@ impl Layout {
             b.chrome_visible && e > motion::CONTENT_START && b.w >= 380. && b.h >= 127.;
         b.menu = ui.picker.open && menu_ready;
         b.quick_menu = quick_open && menu_ready;
+        self.picker_motion.update(ui, &b, now);
         b.header_busy = ui.notice.is_some() || ui.chat.approval.is_some() || ui.chat.waiting;
         b.auto_approve = ui.auto_approve;
         b.badge_visible &= ui.provider_kind.supports_approvals();
         b.refreshing = ui.refreshing;
         // Anchor the new turn at a stable position. Leave a few lines of
         // previous context visible, even while the first words arrive.
+        let row_h = scaled_row_h();
         let anchor = if ui.auto_scroll {
             self.latest.min((self.total - view).max(0.))
         } else {
-            (self.latest - 3. * TRANSCRIPT_ROW_H).max(0.)
+            (self.latest - 3. * row_h).max(0.)
         };
         let overflow = (self.total - view).max(anchor);
-        self.min_scroll = -(anchor / TRANSCRIPT_ROW_H).ceil() as isize;
-        self.max_scroll = ((overflow - anchor).max(0.) / TRANSCRIPT_ROW_H).ceil() as isize;
+        self.min_scroll = -(anchor / row_h).ceil() as isize;
+        self.max_scroll = ((overflow - anchor).max(0.) / row_h).ceil() as isize;
         let effective_scroll =
             if ui.auto_scroll && !ui.chat.manual_scroll && (ui.chat.waiting || ui.chat.follow_tail)
             {
@@ -953,10 +1055,44 @@ impl Layout {
             } else {
                 ui.chat.scroll
             };
-        let curr_damage = if show == 0. {
+        let target_offset =
+            (anchor.min(overflow) + effective_scroll as f32 * row_h).clamp(0., overflow);
+        let scroll_spring = self.scroll_spring.get_or_insert_with(|| {
+            crate::motion::Spring::settled(target_offset, crate::motion::SpringParams::SCROLL, now)
+        });
+        let scroll_offset_px = if ui.style.speed <= 0. || ui.chat.manual_scroll || self.total <= 0.
+        {
+            scroll_spring.snap(target_offset, now);
+            None
+        } else {
+            scroll_spring.set_target(now, target_offset, ui.style.speed);
+            let s_px = scroll_spring.at(now).clamp(0., overflow);
+            if (s_px - target_offset).abs() > 0.25 {
+                Some(s_px)
+            } else {
+                None
+            }
+        };
+        let base_damage = if show == 0. {
             Damage::EMPTY
         } else {
             Damage::from_bounds(b)
+        };
+        let curr_damage = if entrance_dy == 0 || base_damage.is_empty() {
+            base_damage
+        } else {
+            let y0 = (base_damage.y as i32 + entrance_dy)
+                .min(base_damage.y as i32)
+                .clamp(0, HEIGHT as i32) as u32;
+            let y1 = ((base_damage.y + base_damage.h) as i32 + entrance_dy)
+                .max((base_damage.y + base_damage.h) as i32)
+                .clamp(0, HEIGHT as i32) as u32;
+            Damage {
+                x: base_damage.x,
+                y: y0,
+                w: base_damage.w,
+                h: y1.saturating_sub(y0),
+            }
         };
         let dirty = self.prev_damage.union(curr_damage);
         self.last_damage = dirty;
@@ -978,52 +1114,22 @@ impl Layout {
         let a =
             ((show - motion::SHOW_CONTENT_START) / (1. - motion::SHOW_CONTENT_START)).clamp(0., 1.);
         if !b.chrome_visible {
+            shift_region_y(p, base_damage, entrance_dy);
             return b;
         }
-        let x = b.x as i32 + tokens::HEADER_CY as i32;
-        let y = TOP as i32 + tokens::HEADER_CY as i32;
-        if ui.chat.approval.is_some() {
-            // Calm amber decision indicator while paused waiting for human approval.
-            let warn = ui.style.warning();
-            if let Some(outer) = PathBuilder::from_circle(x as f32, y as f32, 13.) {
-                fill(p, &outer, &paint(warn, a * 0.16));
-                stroke(p, &outer, &paint(warn, a * 0.55), 1.25);
-            }
-            if let Some(dot) = PathBuilder::from_circle(x as f32, y as f32, 4.5) {
-                fill(p, &dot, &paint(warn, a * 0.95));
-            }
-        } else if ui.chat.waiting {
-            orb::draw(
-                p,
-                x,
-                y,
-                1. - show + e + 0.32 * self.phase.sin(),
-                &ui.style,
-                a,
-                &mut self.orb_cache,
-            );
-        } else if let Some(pip) = &self.pip {
-            if ui.style.is_liquid() && !ui.style.contrast && ui.style.show_mascot_glow {
-                if let Some(halo) = PathBuilder::from_circle(x as f32, y as f32, 16.) {
-                    fill(p, &halo, &paint([255, 255, 255], a * 0.08));
-                }
-                if let Some(core) = PathBuilder::from_circle(x as f32, y as f32, 13.) {
-                    fill(p, &core, &paint([255, 255, 255], a * 0.06));
-                }
-            }
-            p.draw_pixmap(
-                x - pip.width() as i32 / 2,
-                y - pip.height() as i32 / 2,
-                pip.as_ref(),
-                &PixmapPaint {
-                    opacity: a,
-                    ..Default::default()
-                },
-                Transform::identity(),
-                None,
-            );
-        }
-        widgets::header(p, f, ui, &mut b, a, e, &mut self.header_cache);
+        let (pip_x, pip_y) = b.header_center();
+        self.pip.draw(p, ui, now, pip_x, pip_y, a);
+        widgets::header(
+            p,
+            f,
+            ui,
+            &mut b,
+            a,
+            e,
+            &mut self.header_cache,
+            now,
+            &self.controls,
+        );
         if ui.picker.open {
             if b.menu {
                 b.family_count = ui
@@ -1037,14 +1143,30 @@ impl Layout {
                     .groups
                     .get(ui.picker.family)
                     .map_or(0, |g| g.len().min(crate::models::VISIBLE));
-                widgets::menu(p, f, ui, b, a * motion::content_alpha(e));
+                widgets::menu(
+                    p,
+                    f,
+                    ui,
+                    b,
+                    a * motion::content_alpha(e),
+                    &self.picker_motion,
+                );
             }
+            shift_region_y(p, base_damage, entrance_dy);
             return b;
         }
         if quick_open {
             if b.quick_menu {
-                widgets::quick_picker(p, f, ui, &mut b, a * motion::content_alpha(e));
+                widgets::quick_picker(
+                    p,
+                    f,
+                    ui,
+                    &mut b,
+                    a * motion::content_alpha(e),
+                    &self.picker_motion,
+                );
             }
+            shift_region_y(p, base_damage, entrance_dy);
             return b;
         }
         let chat_alpha =
@@ -1063,23 +1185,110 @@ impl Layout {
                     latest: anchor,
                     revision: self.revision,
                     scroll: effective_scroll,
+                    scroll_offset_px,
                     seconds: self.seconds,
                     phase: self.phase,
+                    now,
                     cache: &mut self.transcript_cache,
                     copy_targets: &mut self.copy_targets,
                     link_targets: &mut self.link_targets,
                     steps_targets: &mut self.steps_targets,
+                    anim_until: &mut self.transcript_anim_until,
                 },
             );
+            if self.transcript_visible {
+                self.feedback.scrollbar(
+                    p,
+                    ui,
+                    b,
+                    chat_alpha,
+                    (self.total, anchor, effective_scroll, scroll_offset_px),
+                    now,
+                );
+            }
+        }
+        // New chat reset dissolve shimmer (#12) across vacated content lane.
+        if ui.style.speed > 0.
+            && self.blocks.is_empty()
+            && self.history_blocks.is_empty()
+            && let Some(t) = ui.motion.reset_pulse.progress(now)
+            && chat_alpha > 0.
+        {
+            let fade = 1. - crate::motion::Ease::OutCubic.apply(t);
+            let lane_y = TOP + tokens::HEADER_H + 2.;
+            let lane_h = (b.h - b.field_h - 72.).max(0.);
+            let x0 = b.x + tokens::SPACE_LG;
+            let w0 = (b.w - 2. * tokens::SPACE_LG).max(0.);
+            if w0 > 20. {
+                let sweep_y = if lane_h > 8. {
+                    lane_y + lane_h * (0.2 + 0.6 * t)
+                } else {
+                    lane_y - 1.
+                };
+                let band_h = if lane_h > 8. {
+                    (lane_h * 0.45).clamp(6., 28.)
+                } else {
+                    3.
+                };
+                let shimmer = round(
+                    x0,
+                    sweep_y.min(TOP + b.h - b.field_h - 10.),
+                    w0,
+                    band_h,
+                    band_h / 2.,
+                );
+                fill(p, &shimmer, &paint(ui.style.ink, chat_alpha * 0.08 * fade));
+                if lane_h > 12. {
+                    let wash = round(x0, lane_y, w0, lane_h, tokens::RADIUS_MD);
+                    fill(p, &wash, &paint(ui.style.ink, chat_alpha * 0.03 * fade));
+                }
+            }
         }
         let chip_alpha = a * ((e - 0.55) / 0.33).clamp(0., 1.);
-        widgets::attachment_chip(p, f, ui, &mut b, chip_alpha);
+        widgets::attachment_chip(p, f, ui, &mut b, chip_alpha, now);
         if let Some(layout) = &self.approval_layout {
-            widgets::approval(p, f, ui, &mut b, chat_alpha, layout);
+            widgets::approval(p, f, ui, &mut b, chat_alpha, layout, now);
         }
         b.composer_visible = e > motion::DRAFT_HANDOFF && b.w >= 300. && b.h > 96.;
-        self.draft(p, f, ui, b, a, e);
+        self.draft(p, f, ui, b, a, e, now);
+        self.focus.draw(p, ui, b, now, a);
+        self.feedback.overlay(p, f, ui, &mut b, chip_alpha);
+        shift_region_y(p, base_damage, entrance_dy);
         b
+    }
+}
+
+fn shift_region_y(p: &mut Pixmap, rect: Damage, dy: i32) {
+    if dy == 0 || rect.is_empty() {
+        return;
+    }
+    let rows = p.pixels_mut().as_chunks_mut::<{ WIDTH as usize }>().0;
+    let x0 = rect.x as usize;
+    let x1 = (rect.x + rect.w).min(WIDTH) as usize;
+    let sy0 = rect.y as i32;
+    let sy1 = (rect.y + rect.h).min(HEIGHT) as i32;
+    let dst_y0 = (sy0 + dy).min(sy0).clamp(0, HEIGHT as i32);
+    let dst_y1 = (sy1 + dy).max(sy1).clamp(0, HEIGHT as i32);
+    if dy > 0 {
+        for y in (dst_y0..dst_y1).rev() {
+            let src_y = y - dy;
+            if src_y >= sy0 && src_y < sy1 {
+                let (above, below) = rows.split_at_mut(y as usize);
+                below[0][x0..x1].copy_from_slice(&above[src_y as usize][x0..x1]);
+            } else {
+                rows[y as usize][x0..x1].fill(PremultipliedColorU8::TRANSPARENT);
+            }
+        }
+    } else {
+        for y in dst_y0..dst_y1 {
+            let src_y = y - dy;
+            if src_y >= sy0 && src_y < sy1 {
+                let (above, below) = rows.split_at_mut(src_y as usize);
+                above[y as usize][x0..x1].copy_from_slice(&below[0][x0..x1]);
+            } else {
+                rows[y as usize][x0..x1].fill(PremultipliedColorU8::TRANSPARENT);
+            }
+        }
     }
 }
 
@@ -1247,16 +1456,18 @@ mod tests {
         ui.insert(now, "Hi");
         ui.submitted(now);
         ui.answered("Hello!".into(), false);
-        assert!(ui.history.is_empty());
+        assert_eq!(ui.history.len(), 1);
+        assert!(ui.history[0].error);
         layout.draw(&mut p, &mut f, &ui, now);
-        assert_eq!(&*layout.copy_targets[0].text, "Hello!");
+        assert_eq!(layout.copy_targets.len(), 2);
+        assert_eq!(&*layout.copy_targets[1].text, "Hello!");
         ui.insert(now, "Next");
         ui.submitted(now);
         ui.answered("A long answer. ".repeat(180), false);
         let tall = layout.draw(&mut p, &mut f, &ui, now);
         assert!(tall.h > b.h && tall.h + TOP < HEIGHT as f32);
         assert!(layout.max_scroll > 0 && layout.min_scroll < 0);
-        assert_eq!(ui.history.len(), 1);
+        assert_eq!(ui.history.len(), 2);
     }
     #[test]
     fn approval_only_makes_the_decision_bar_opaque() {
@@ -1683,5 +1894,53 @@ mod tests {
         let b = layout.draw(&mut p, &mut f, &ui, now);
         assert_eq!(b.approval_pages, 0);
         assert!(b.approval_text_rect.is_none());
+    }
+    #[test]
+    fn wrap_bounded_scales_with_font_scale() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let text = "The quick brown fox jumps over the lazy dog";
+        let (rows_1x, w_1x, _) = with_font_scale(1.0, || wrap_bounded(&mut f, text, 600., 8));
+        let (rows_big, w_big, _) = with_font_scale(1.25, || wrap_bounded(&mut f, text, 600., 8));
+        assert_eq!(rows_1x.len(), 1);
+        assert_eq!(rows_big.len(), 1);
+        assert!(
+            w_big > w_1x,
+            "expected scaled width > unscaled width: {w_big} vs {w_1x}"
+        );
+    }
+
+    #[test]
+    fn expanded_approval_stays_visible_with_low_max_height_and_multiline_draft() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        let now = Instant::now();
+        let mut style = Style::test_default();
+        style.max_height = 160.;
+        style.speed = 0.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "line one\nline two\nline three");
+        ui.set_approval_prompt(
+            "Run command".into(),
+            "step1\nstep2\nstep3\nstep4\nstep5\nstep6\nstep7".into(),
+            None,
+        );
+        ui.approval_expanded = true;
+
+        let b = layout.draw(&mut p, &mut f, &ui, now);
+        assert!(b.approval_id.is_some());
+        assert!(b.approval_pages > 0);
+        assert!(b.approval_text_rect.is_some());
+        assert!(b.h + TOP <= HEIGHT as f32);
+
+        let approve = b.approve_rect.expect("approve button must stay visible");
+        let deny = b.deny_rect.expect("deny button must stay visible");
+        assert_eq!(
+            b.hit(approve.0 + approve.2 / 2., approve.1 + approve.3 / 2.),
+            Hit::Approve
+        );
+        assert_eq!(b.hit(deny.0 + deny.2 / 2., deny.1 + deny.3 / 2.), Hit::Deny);
     }
 }

@@ -108,11 +108,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 st.repeat = repeat.then(|| (key, Instant::now() + st.repeat_delay));
             }
             Key { key, .. } if st.repeat.is_some_and(|v| v.0 == key) => st.repeat = None,
+            Enter { .. } => {
+                st.app.ui.sync_focus_glow(true, Instant::now());
+                st.app.dirty = true;
+            }
             Leave { .. } => {
+                st.app.ui.keyboard_focus = Hit::None;
+                st.app.ui.approval_focus = Hit::None;
                 st.repeat = None;
                 if let Some(c) = &mut st.compose {
                     c.reset();
                 }
+                st.app.ui.sync_focus_glow(false, Instant::now());
+                st.app.dirty = true;
             }
             _ => {}
         }
@@ -145,9 +153,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 ..
             } => st.motion(surface_x, surface_y),
             Leave { .. } => {
-                st.scroll_accum = 0.;
-                st.saw_value120 = false;
-                st.pending_axis = None;
                 st.reset_pointer_interaction();
             }
             AxisValue120 {
@@ -315,11 +320,6 @@ impl Dispatch<grab::HyprlandFocusGrabV1, u64> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if *grab_gen == st.focus_gen {
-            st.grab_cleared = true;
-            if st.app.config.close_on_focus_loss {
-                st.dismiss(Instant::now());
-            }
-        }
+        st.on_focus_grab_cleared(*grab_gen, Instant::now());
     }
 }

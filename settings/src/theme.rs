@@ -10,7 +10,6 @@ pub(crate) const FONT_PX: f32 = 14.;
 pub(crate) const RADIUS_PX: f32 = 8.;
 pub(crate) const HAIRLINE_PX: f32 = 1.;
 pub(crate) const SIDEBAR_REM: f32 = 15.5;
-pub(crate) const CONTENT_REM: f32 = 60.;
 pub(crate) const CHROME_REM: f32 = 3.75;
 pub(crate) const MIN_WINDOW: (f32, f32) = (940., 660.);
 pub(crate) const DEFAULT_WINDOW: (f32, f32) = (1280., 860.);

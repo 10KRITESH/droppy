@@ -1,12 +1,12 @@
 use super::{
-    tokens::{self, CODE_PAD, COPY_ICON_SIZE, FONT_BODY, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS},
+    tokens::{self, CODE_PAD, COPY_ICON_SIZE, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS},
     wrap_bounded,
 };
 use crate::{
     font::{FaceKind, Font},
     format::{DocBlock, SpanStyle, StyledSpan},
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 // Shared by fresh layout, history reflow and painting. Keep the optical insets
@@ -51,9 +51,17 @@ pub enum Kind {
 pub(super) struct StepRow {
     pub verb: String,
     pub target: String,
+    pub raw_command: String,
+    pub args_preview: String,
+    pub output_preview: String,
+    pub exit_status: Option<String>,
+    pub expanded: bool,
     pub running: bool,
     pub failed: bool,
+    pub cancelled: bool,
     pub elapsed_ms: u64,
+    pub completed_at: Option<Instant>,
+    pub failed_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,8 +69,12 @@ pub(super) struct StepsMeta {
     pub turn_index: usize,
     pub expanded: bool,
     pub running: bool,
+    pub awaiting_approval: bool,
     pub total_ms: u64,
     pub has_failed: bool,
+    pub has_cancelled: bool,
+    pub arrived_at: Option<Instant>,
+    pub collapsed_at: Option<Instant>,
     pub rows: Vec<StepRow>,
 }
 
@@ -72,6 +84,7 @@ pub struct SpanPiece {
     // On the final piece of a row, None means a real newline. A soft
     // break restores only the spaces removed by the wrapping algorithm.
     pub(super) wrap_spaces: Option<u32>,
+    pub(super) col: Option<usize>,
     pub style: SpanStyle,
     pub url: Option<Arc<str>>,
     pub x: f32,
@@ -93,6 +106,7 @@ pub struct Block {
     pub(super) code_lines: Vec<std::ops::Range<usize>>,
     pub(super) code_lang: Option<Arc<str>>,
     pub raw_text: Option<Arc<str>>,
+    pub(super) submitted_at: Option<Instant>,
     pub width: f32,
     pub top: f32,
 }
@@ -101,10 +115,11 @@ impl Block {
     pub const COPY_GAP: f32 = SPACE_XS;
     pub const COPY_SIZE: f32 = COPY_ICON_SIZE;
     pub const CODE_HEADER_H: f32 = Self::COPY_SIZE + SPACE_XS;
-    pub const STEPS_HEADER_H: f32 = 28.;
-    pub const STEPS_ROW_H: f32 = 25.;
+    pub const STEPS_HEADER_H: f32 = 30.;
+    pub const STEPS_ROW_H: f32 = 31.;
+    pub const STEPS_DETAIL_H: f32 = 52.;
     pub const STEPS_COMPACT_H: f32 = 44.;
-    pub const STEPS_PILL_H: f32 = 26.;
+    pub const STEPS_PILL_H: f32 = 28.;
     pub fn history_gap(&self, index: usize) -> f32 {
         if self.kind == Kind::CopyButton {
             Self::COPY_GAP
@@ -125,6 +140,7 @@ impl Block {
             code_lines: Vec::new(),
             code_lang: None,
             raw_text: None,
+            submitted_at: None,
             width,
             top,
         }
@@ -144,6 +160,7 @@ impl Block {
             code_lines: Vec::new(),
             code_lang: None,
             raw_text: Some(Arc::from(text)),
+            submitted_at: None,
             width: Self::COPY_SIZE,
             top: *top,
         };
@@ -155,7 +172,14 @@ impl Block {
             Kind::CopyButton => Self::COPY_SIZE,
             Kind::Steps => match &self.steps {
                 Some(meta) if meta.expanded => {
-                    Self::STEPS_HEADER_H + meta.rows.len() as f32 * Self::STEPS_ROW_H + 8.
+                    let rows_h: f32 = meta
+                        .rows
+                        .iter()
+                        .map(|r| {
+                            Self::STEPS_ROW_H + if r.expanded { Self::STEPS_DETAIL_H } else { 0. }
+                        })
+                        .sum();
+                    Self::STEPS_HEADER_H + rows_h + 10.
                 }
                 Some(meta) if meta.running => Self::STEPS_COMPACT_H,
                 Some(_) => Self::STEPS_PILL_H,
@@ -202,6 +226,7 @@ fn plain_rows(
             vec![SpanPiece {
                 text: s,
                 wrap_spaces,
+                col: None,
                 style: SpanStyle::Normal,
                 url: None,
                 x: 0.,
@@ -316,7 +341,11 @@ fn detect_line_prefix(f: &mut Font, text: &str, max_w: f32) -> (f32, bool) {
             .sum()
     };
     if text.starts_with("› ") {
-        return (measure(f, "› ").min(max_w * 0.25), true);
+        let mut len = 0;
+        while text[len..].starts_with("› ") {
+            len += "› ".len();
+        }
+        return (measure(f, &text[..len]).min(max_w * 0.45), true);
     }
     let spaces = text.bytes().take_while(|&b| b == b' ').count();
     let after = &text[spaces..];
@@ -396,6 +425,12 @@ pub(super) fn styled_rows(
                 last.w = (last.w - spaces * f.advance_kind(' ', kind) * size / f.em).max(0.);
                 last.text.truncate(trimmed.len());
             }
+            if last.text.is_empty() {
+                let ws = current.pop().and_then(|p| p.wrap_spaces);
+                if let Some(prev) = current.last_mut() {
+                    prev.wrap_spaces = ws;
+                }
+            }
         }
         let end_x = current.last().map_or(0., |p| p.x + p.w);
         *longest = (*longest).max(end_x);
@@ -437,17 +472,19 @@ pub(super) fn styled_rows(
                 line_quote = false;
                 at_para_start = true;
             }
+            let mut stripped_quote = false;
             if at_para_start && !para.is_empty() {
                 let (ind, qt) = detect_line_prefix(f, para, max_w);
                 line_indent = ind;
                 line_quote = qt;
+                stripped_quote = qt;
                 at_para_start = false;
                 if qt {
                     x = ind;
                 }
             }
-            let para = if line_quote && para.starts_with("› ") {
-                &para["› ".len()..]
+            let para = if stripped_quote {
+                para.trim_start_matches("› ")
             } else {
                 para
             };
@@ -507,6 +544,7 @@ pub(super) fn styled_rows(
                         if !piece_text.is_empty() {
                             current.push(SpanPiece {
                                 wrap_spaces: None,
+                                col: None,
                                 text: std::mem::take(&mut piece_text),
                                 style: span.style,
                                 url: span.url.clone(),
@@ -552,6 +590,7 @@ pub(super) fn styled_rows(
                     } else {
                         current.push(SpanPiece {
                             wrap_spaces: None,
+                            col: None,
                             text: piece_text,
                             style: span.style,
                             url: span.url.clone(),
@@ -581,10 +620,25 @@ pub(super) fn styled_rows(
     (rows, row_quotes, longest.ceil(), used_cost, truncated)
 }
 
+fn with_default_style(spans: &[StyledSpan], default: SpanStyle) -> Vec<StyledSpan> {
+    spans
+        .iter()
+        .map(|s| StyledSpan {
+            text: s.text.clone(),
+            style: if s.style == SpanStyle::Normal {
+                default
+            } else {
+                s.style
+            },
+            url: s.url.clone(),
+        })
+        .collect()
+}
+
 fn build_table_block(
     f: &mut Font,
-    headers: &[String],
-    body_rows: &[Vec<String>],
+    headers: &[Vec<StyledSpan>],
+    body_rows: &[Vec<Vec<StyledSpan>>],
     top: f32,
     max_w: f32,
     budget: usize,
@@ -603,6 +657,7 @@ fn build_table_block(
                 code_lines: Vec::new(),
                 code_lang: None,
                 raw_text: None,
+                submitted_at: None,
                 width: 0.,
                 top,
             },
@@ -627,25 +682,19 @@ fn build_table_block(
                     truncated = true;
                     break;
                 }
-                let key = headers.get(ci).map(String::as_str).unwrap_or("");
-                let mut spans = Vec::with_capacity(2);
-                if !key.is_empty() {
-                    spans.push(StyledSpan {
-                        text: if record.is_some() {
-                            format!("{key}: ")
-                        } else {
-                            key.to_owned()
-                        },
-                        style: SpanStyle::Bold,
-                        url: None,
-                    });
+                let mut spans = Vec::new();
+                if let Some(key) = headers.get(ci).filter(|k| !k.is_empty()) {
+                    spans.extend(with_default_style(key, SpanStyle::Bold));
+                    if record.is_some() {
+                        spans.push(StyledSpan {
+                            text: ": ".to_owned(),
+                            style: SpanStyle::Bold,
+                            url: None,
+                        });
+                    }
                 }
                 if let Some(val) = record.and_then(|r| r.get(ci)) {
-                    spans.push(StyledSpan {
-                        text: val.clone(),
-                        style: SpanStyle::Normal,
-                        url: None,
-                    });
+                    spans.extend(val.iter().cloned());
                 }
                 let (wrapped, _, _, _, cut) =
                     styled_rows(f, &spans, max_w - SPACE_MD, budget - out_rows.len());
@@ -666,8 +715,24 @@ fn build_table_block(
         // Reserve each column's minimum *before* fitting large cells. Sharing
         // only the spare width keeps a long URL from collapsing its neighbours.
         let mut col_w = vec![TABLE_COL_MIN; cols];
-        let measure_cell = |f: &mut Font, s: &str, style: SpanStyle| {
-            measure_span_text(f, s, style) + TABLE_GUTTER + SPACE_XS
+        let measure_cell = |f: &mut Font, spans: &[StyledSpan], default: SpanStyle| {
+            let text_w: f32 = spans
+                .iter()
+                .map(|s| {
+                    let style = if s.style == SpanStyle::Normal {
+                        default
+                    } else {
+                        s.style
+                    };
+                    let pad = if style == SpanStyle::Code {
+                        2. * CODE_PAD
+                    } else {
+                        0.
+                    };
+                    measure_span_text(f, &s.text, style) + pad
+                })
+                .sum();
+            text_w + TABLE_GUTTER + SPACE_XS
         };
         for (ci, h) in headers.iter().enumerate() {
             col_w[ci] = col_w[ci].max(measure_cell(f, h, SpanStyle::Bold));
@@ -692,7 +757,7 @@ fn build_table_block(
         }
 
         let push_grid_row = |f: &mut Font,
-                             cells: &[String],
+                             cells: &[Vec<StyledSpan>],
                              style: SpanStyle,
                              out_rows: &mut Vec<Vec<SpanPiece>>|
          -> bool {
@@ -700,15 +765,16 @@ fn build_table_block(
             let mut max_lines = 1usize;
             let mut cell_cut = false;
             for (ci, &cw) in col_w.iter().enumerate() {
-                let text = cells.get(ci).map(String::as_str).unwrap_or("");
-                let sp = [StyledSpan {
-                    text: text.to_owned(),
-                    style,
-                    url: None,
-                }];
+                let empty = [];
+                let cell_spans = cells.get(ci).map(Vec::as_slice).unwrap_or(&empty);
+                let styled = if style == SpanStyle::Normal {
+                    std::borrow::Cow::Borrowed(cell_spans)
+                } else {
+                    std::borrow::Cow::Owned(with_default_style(cell_spans, style))
+                };
                 let (wrapped, _, _, _, cut) = styled_rows(
                     f,
-                    &sp,
+                    &styled,
                     cw - TABLE_GUTTER,
                     budget.saturating_sub(out_rows.len()).max(1),
                 );
@@ -725,6 +791,7 @@ fn build_table_block(
                     if let Some(pieces) = col_lines.get(li) {
                         for piece in pieces {
                             let mut shifted = piece.clone();
+                            shifted.col = Some(ci);
                             shifted.x += col_x[ci] + TABLE_CELL_INSET;
                             row_pieces.push(shifted);
                         }
@@ -767,6 +834,7 @@ fn build_table_block(
             code_lines: Vec::new(),
             code_lang: None,
             raw_text: None,
+            submitted_at: None,
             width: max_w,
             top,
         },
@@ -855,6 +923,7 @@ pub fn build_doc_blocks_with_width(
                         code_lines: Vec::new(),
                         code_lang: None,
                         raw_text: None,
+                        submitted_at: None,
                         width,
                         top,
                     },
@@ -875,6 +944,7 @@ pub fn build_doc_blocks_with_width(
                         code_lines: lines,
                         code_lang: lang,
                         raw_text: Some(code),
+                        submitted_at: None,
                         width: code_w,
                         top,
                     },
@@ -917,6 +987,7 @@ pub fn build_doc_blocks_with_width(
             code_lines: Vec::new(),
             code_lang: None,
             raw_text: None,
+            submitted_at: None,
             width,
             top,
         };
@@ -959,6 +1030,7 @@ pub fn build_question_block_with_width(
     let quote_row = vec![SpanPiece {
         text: fitted_q,
         wrap_spaces: None,
+        col: None,
         style: SpanStyle::Normal,
         url: None,
         x: QUESTION_QUOTE_INDENT,
@@ -990,11 +1062,12 @@ fn build_plain_block_inner(
             .chars()
             .map(|c| f.advance_kind(c, FaceKind::Regular))
             .sum::<f32>()
-            * FONT_BODY
+            * super::scaled_body()
             / f.em;
         width = width.max(marker_w.ceil());
         let note = vec![SpanPiece {
             wrap_spaces: None,
+            col: None,
             text: marker.into(),
             style: SpanStyle::Normal,
             url: None,
@@ -1020,6 +1093,7 @@ fn build_plain_block_inner(
         code_lines: Vec::new(),
         code_lang: None,
         raw_text: None,
+        submitted_at: None,
         width,
         top,
     }
@@ -1194,12 +1268,57 @@ mod tests {
     fn grid_reports_truncation_when_the_last_cell_exhausts_the_budget() {
         let data = crate::font::load().unwrap();
         let mut f = Font::new(&data).unwrap();
-        let headers = ["Name".into(), "Description".into()];
-        let rows = [vec!["Local".into(), "long description ".repeat(8)]];
+        let cell = |s: &str| {
+            vec![StyledSpan {
+                text: s.into(),
+                style: SpanStyle::Normal,
+                url: None,
+            }]
+        };
+        let headers = [cell("Name"), cell("Description")];
+        let rows = [vec![cell("Local"), cell(&"long description ".repeat(8))]];
         let (table, cost, truncated) = build_table_block(&mut f, &headers, &rows, 0., 356., 2);
         assert_eq!(table.rows.len(), 2);
         assert_eq!(cost, 2);
         assert!(truncated);
+    }
+
+    #[test]
+    fn flush_row_pops_empty_trailing_span_piece() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let spans = [
+            StyledSpan {
+                text: "hello".into(),
+                style: SpanStyle::Bold,
+                url: None,
+            },
+            StyledSpan {
+                text: " ".into(),
+                style: SpanStyle::Normal,
+                url: None,
+            },
+        ];
+        let (rows, _, _, _, _) = styled_rows(&mut f, &spans, 400., 16);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].iter().all(|p| !p.text.is_empty()),
+            "expected no empty SpanPiece after trimming trailing spaces"
+        );
+    }
+
+    #[test]
+    fn nested_blockquote_strips_repeated_prefixes_and_indents() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let (single, _) = build_doc_blocks_with_width(&mut f, "> single quote", 0., 320., 300.);
+        let (nested, _) = build_doc_blocks_with_width(&mut f, "> > nested quote", 0., 320., 300.);
+        assert_eq!(nested[0].row_texts().collect::<Vec<_>>(), ["nested quote"]);
+        assert!(nested[0].row_quotes.iter().all(|&q| q));
+        assert!(
+            nested[0].rows[0][0].x > single[0].rows[0][0].x,
+            "nested blockquote should indent further than single blockquote"
+        );
     }
 
     #[test]

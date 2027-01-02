@@ -77,9 +77,11 @@ pub(crate) enum SliderId {
     JpegQuality = 16,
     MaxImageWidth = 17,
     PermissionTimeout = 18,
+    ColorTintStrength = 19,
+    OpticalIntensity = 20,
 }
 
-const SLIDER_COUNT: usize = 19;
+const SLIDER_COUNT: usize = 21;
 const ALL_SLIDERS: [SliderId; SLIDER_COUNT] = [
     SliderId::Opacity,
     SliderId::Blur,
@@ -100,6 +102,8 @@ const ALL_SLIDERS: [SliderId; SLIDER_COUNT] = [
     SliderId::JpegQuality,
     SliderId::MaxImageWidth,
     SliderId::PermissionTimeout,
+    SliderId::ColorTintStrength,
+    SliderId::OpticalIntensity,
 ];
 
 impl SliderId {
@@ -115,7 +119,9 @@ impl SliderId {
             SliderId::Shadow => (0., 100., 1.),
             SliderId::BorderOpacity => (0., 100., 1.),
             SliderId::Tint => (0., 100., 1.),
+            SliderId::ColorTintStrength => (0., 100., 1.),
             SliderId::Sheen => (0., 100., 1.),
+            SliderId::OpticalIntensity => (0., 100., 1.),
             SliderId::ComposerFill => (0., 100., 1.),
             SliderId::InnerBorderOpacity => (0., 100., 1.),
             SliderId::BorderWidth => (
@@ -157,7 +163,9 @@ impl SliderId {
             | SliderId::Shadow
             | SliderId::BorderOpacity
             | SliderId::Tint
+            | SliderId::ColorTintStrength
             | SliderId::Sheen
+            | SliderId::OpticalIntensity
             | SliderId::ComposerFill
             | SliderId::InnerBorderOpacity
             | SliderId::FontScale
@@ -193,7 +201,9 @@ impl SliderId {
             SliderId::Shadow => a.shadow as f32,
             SliderId::BorderOpacity => a.border_opacity as f32,
             SliderId::Tint => a.tint as f32,
+            SliderId::ColorTintStrength => a.color_tint_strength as f32,
             SliderId::Sheen => a.sheen as f32,
+            SliderId::OpticalIntensity => a.optical_intensity as f32,
             SliderId::ComposerFill => a.composer_fill as f32,
             SliderId::InnerBorderOpacity => a.inner_border_opacity as f32,
             SliderId::BorderWidth => a.border_width as f32,
@@ -218,7 +228,9 @@ impl SliderId {
                 | SliderId::Shadow
                 | SliderId::BorderOpacity
                 | SliderId::Tint
+                | SliderId::ColorTintStrength
                 | SliderId::Sheen
+                | SliderId::OpticalIntensity
                 | SliderId::ComposerFill
                 | SliderId::InnerBorderOpacity
                 | SliderId::BorderWidth
@@ -237,11 +249,13 @@ impl SliderId {
             SliderId::Shadow => a.shadow as f32,
             SliderId::BorderOpacity => a.border_opacity as f32,
             SliderId::Tint => a.tint as f32,
+            SliderId::ColorTintStrength => a.color_tint_strength as f32,
             SliderId::Sheen => a.sheen as f32,
+            SliderId::OpticalIntensity => a.optical_intensity as f32,
             SliderId::ComposerFill => a.composer_fill as f32,
             SliderId::InnerBorderOpacity => a.inner_border_opacity as f32,
             SliderId::BorderWidth => a.border_width as f32,
-            SliderId::TopMargin => (a.top_margin as f32).clamp(16., 80.),
+            SliderId::TopMargin => (a.top_margin as f32).clamp(0., 80.),
             SliderId::PanelWidth => a.panel_width as f32,
             SliderId::MaxHeight => a.max_height as f32,
             SliderId::FontScale => a.font_scale as f32,
@@ -266,7 +280,9 @@ impl SliderId {
             SliderId::Shadow => settings.appearance().shadow = n as u8,
             SliderId::BorderOpacity => settings.appearance().border_opacity = n as u8,
             SliderId::Tint => settings.appearance().tint = n as u8,
+            SliderId::ColorTintStrength => settings.appearance().color_tint_strength = n as u8,
             SliderId::Sheen => settings.appearance().sheen = n as u8,
+            SliderId::OpticalIntensity => settings.appearance().optical_intensity = n as u8,
             SliderId::ComposerFill => settings.appearance().composer_fill = n as u8,
             SliderId::InnerBorderOpacity => settings.appearance().inner_border_opacity = n as u8,
             SliderId::BorderWidth => settings.appearance().border_width = n as u8,
@@ -397,6 +413,7 @@ struct PreviewState {
 struct OverlayState {
     status: Option<OverlayStatus>,
     checking: bool,
+    refresh_pending: bool,
 }
 
 struct Settings {
@@ -595,6 +612,7 @@ impl Settings {
             overlay: OverlayState {
                 status: None,
                 checking: false,
+                refresh_pending: false,
             },
             providers,
             diag: diagnostics::DiagnosticsState::default(),
@@ -676,6 +694,7 @@ impl Settings {
     ) {
         let prev_provider = self.draft.provider.clone();
         self.draft = next;
+        self.providers.clear_drafts();
         if self.draft.provider != prev_provider {
             self.providers.test_result = None;
         }
@@ -750,18 +769,26 @@ impl Settings {
 
     pub(crate) fn check_overlay(&mut self, cx: &mut Context<Self>) {
         if self.overlay.checking {
+            self.overlay.refresh_pending = true;
             return;
         }
         self.overlay.checking = true;
+        self.overlay.refresh_pending = false;
         cx.spawn(async move |this, cx| {
             let status = cx
                 .background_executor()
                 .spawn(async move { preview::overlay_status() })
                 .await;
             let _ = this.update(cx, |s, cx| {
+                let pending = s.overlay.refresh_pending;
                 s.overlay.checking = false;
+                s.overlay.refresh_pending = false;
                 s.overlay.status = Some(status);
-                cx.notify();
+                if pending {
+                    s.check_overlay(cx);
+                } else {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1156,7 +1183,7 @@ pub(crate) fn hint(cx: &App, label: impl Into<SharedString>) -> Div {
 }
 
 impl Render for Settings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (title, _, _) = self.page.info();
         let dirty = self.saved != self.draft;
@@ -1166,6 +1193,7 @@ impl Render for Settings {
         let is_error = self.load_error.is_some()
             || provider_error.is_some()
             || self.message.starts_with("Couldn’t");
+        let needs_restart = self.message.starts_with("Saved — restart");
 
         let status = if let Some(reason) = self.load_error {
             reason.to_string()
@@ -1181,11 +1209,7 @@ impl Render for Settings {
             self.message.clone()
         };
 
-        let mut body = v_flex()
-            .w_full()
-            .max_w(rems(theme::CONTENT_REM))
-            .mx_auto()
-            .gap_5();
+        let mut body = v_flex().w_full().gap_5();
         if let Some(err) = self.load_error {
             body = body.child(
                 Alert::error("config-load-error", err)
@@ -1197,21 +1221,42 @@ impl Render for Settings {
             body = body.child(self.reload_button(cx));
         }
         if self.load_error.is_none() || self.page == Page::Diagnostics {
-            body = body.child(self.page_content(cx));
+            body = body.child(self.page_content(window.viewport_size().width, cx));
         }
 
-        let header_subtitle = (self.page == Page::Appearance).then(|| {
-            let a = self.appearance_ref();
-            let mat = match a.material {
-                Material::Smoke => "Smoke",
-                Material::Liquid => "Liquid Glass",
-                Material::Solid => "Solid",
-                Material::Clear => "Clear",
-                Material::Frost => "Frost",
-                Material::Opal => "Opal",
-            };
-            format!("{mat} · {}%", a.opacity)
-        });
+        let header_subtitle = match self.page {
+            Page::Appearance => {
+                let a = self.appearance_ref();
+                let mat = match a.material {
+                    Material::Smoke => "Smoke",
+                    Material::Liquid => "Liquid Glass",
+                    Material::Solid => "Solid",
+                    Material::Clear => "Clear",
+                    Material::Frost => "Frost",
+                    Material::Opal => "Opal",
+                };
+                format!("{mat} · {}%", a.effective_opacity())
+            }
+            Page::General => "Window behavior, focus and config files".into(),
+            Page::Accessibility => "Contrast, motion and readability".into(),
+            Page::Providers => format!(
+                "{} available · {} active",
+                crate::config::ProviderKind::ALL.len(),
+                self.draft.provider.active.label()
+            ),
+            Page::Capture => "Screen capture mode, delay and encoding".into(),
+            Page::Prompts => {
+                let count = self.draft.quick_prompts.len();
+                format!(
+                    "{count} saved {}",
+                    if count == 1 { "prompt" } else { "prompts" }
+                )
+            }
+            Page::Privacy => "Approvals, sandbox defaults and protected windows".into(),
+            Page::Notifications => "Task completion and permission alerts".into(),
+            Page::Keys => "Overlay and settings keybindings".into(),
+            Page::Diagnostics => "Dependencies, compositor blur and logs".into(),
+        };
         let header = h_flex()
             .h(rems(theme::CHROME_REM))
             .flex_none()
@@ -1229,14 +1274,12 @@ impl Render for Settings {
                             .text_color(theme.foreground)
                             .child(title),
                     )
-                    .when_some(header_subtitle, |d, sub| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(sub),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(header_subtitle),
+                    ),
             )
             .child(
                 h_flex()
@@ -1307,8 +1350,12 @@ impl Render for Settings {
                     })),
             );
 
-        let show_footer =
-            self.saving || can_undo || can_redo || is_error || provider_error.is_some();
+        let show_footer = self.saving
+            || can_undo
+            || can_redo
+            || is_error
+            || !self.message.is_empty()
+            || provider_error.is_some();
         let footer = h_flex()
             .flex_none()
             .h(rems(theme::CHROME_REM))
@@ -1324,7 +1371,7 @@ impl Render for Settings {
                     .text_xs()
                     .text_color(if is_error {
                         theme.danger
-                    } else if dirty {
+                    } else if dirty || needs_restart {
                         theme.warning
                     } else {
                         theme.muted_foreground
@@ -1381,22 +1428,7 @@ impl Render for Settings {
                             s.replace_draft(saved, window, cx);
                         })),
                 )
-            })
-            .child(
-                Button::new("apply-settings")
-                    .primary()
-                    .small()
-                    .label("Apply")
-                    .accessibility_label("Apply settings changes")
-                    .tooltip("Save and reload (Ctrl+S)")
-                    .disabled(
-                        !dirty
-                            || self.saving
-                            || self.load_error.is_some()
-                            || provider_error.is_some(),
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| s.apply(cx))),
-            );
+            });
 
         let content = v_flex()
             .id(("page", self.page as usize))
@@ -1502,6 +1534,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{NAV_SECTIONS, contains_ascii_ci};
+
+    #[test]
+    fn slider_indices_match_their_controls() {
+        for (index, id) in super::ALL_SLIDERS.into_iter().enumerate() {
+            assert_eq!(id as usize, index);
+        }
+    }
+
+    #[test]
+    fn top_margin_read_allows_full_zero_to_eighty_range() {
+        let mut cfg = super::Config::default();
+        for val in [0u8, 8, 16, 40, 80] {
+            cfg.appearance
+                .get_or_insert_with(Default::default)
+                .top_margin = val;
+            assert_eq!(super::SliderId::TopMargin.read_from(&cfg), val as f32);
+        }
+    }
 
     #[test]
     fn sidebar_keywords_are_lowercase_ascii_with_title_prefix() {
@@ -1699,6 +1749,54 @@ mod ui_tests {
                 assert_eq!(s.draft.provider.model, None);
                 s.select_provider(crate::config::ProviderKind::OpenAiCompat, window, cx);
                 assert_eq!(s.draft.provider.model.as_deref(), Some("gpt-4o-mini"));
+
+                // Switching away stashes OpenAiCompat; replace_draft clears stashed drafts.
+                s.select_provider(crate::config::ProviderKind::Ollama, window, cx);
+                s.replace_draft(s.saved.clone(), window, cx);
+                s.select_provider(crate::config::ProviderKind::OpenAiCompat, window, cx);
+                assert_eq!(s.draft.provider.model, None);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn color_tint_pick_syncs_slider_and_skips_noop_undo(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut settings = None;
+        let handle = cx.open_window(
+            size(px(760.), px(540.)),
+            |window, cx: &mut Context<Root>| {
+                let view = cx.new(|cx| Settings::from_config(Config::default(), None, window, cx));
+                settings = Some(view.clone());
+                Root::new(view, window, cx)
+            },
+        );
+        let view = settings.unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |s, cx| {
+                s.appearance().color_tint = None;
+                s.appearance().color_tint_strength = 0;
+                s.clear_history();
+
+                // Re-selecting None is a no-op and pushes no undo snapshot.
+                s.pick_color_tint(None, window, cx);
+                assert!(s.history.is_empty());
+
+                // Picking a tint with strength 0 auto-sets strength to 35 and syncs the slider.
+                s.pick_color_tint(Some("#7c6af0".into()), window, cx);
+                assert_eq!(s.history.len(), 1);
+                assert_eq!(s.appearance_ref().color_tint.as_deref(), Some("#7c6af0"));
+                assert_eq!(s.appearance_ref().color_tint_strength, 35);
+                let slider_val = s.inputs.sliders[super::SliderId::ColorTintStrength as usize]
+                    .read(cx)
+                    .value()
+                    .start();
+                assert_eq!(slider_val, 35.);
+
+                // Re-selecting the same tint is a no-op.
+                s.pick_color_tint(Some("#7c6af0".into()), window, cx);
+                assert_eq!(s.history.len(), 1);
             });
         })
         .unwrap();

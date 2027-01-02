@@ -35,7 +35,7 @@ Measured on Linux (`x86_64`, release build):
 ## Features
 
 - **Wayland overlay** — `zwlr_layer_shell_v1` panel with Hyprland focus-grab click-outside dismissal, pointer/keyboard input, and `Super + I` toggle.
-- **Multi-provider backends** — **AGY** (ACP stdio, default, supports images & approvals), **Pi** (isolated RPC, supports images), **OpenCode**, **Codex**, **Claude** (streaming CLI JSON, text-only), **Ollama**, **OpenAI-compatible**, and **Anthropic** (HTTP SSE via `curl`, supports images).
+- **Multi-provider backends** — **AGY** (ACP stdio, default, supports images & approvals), **Pi** (RPC, images and optional reviewed project tools), **OpenCode**, **Codex**, **Claude** (streaming CLI JSON, text-only), **Ollama**, **OpenAI-compatible**, and **Anthropic** (HTTP SSE via `curl`, supports images).
 - **Companion settings app** — Standalone `droppy-settings` GUI (`Ctrl + ,` or `droppy --settings`) with live preview, provider setup, OS keyring UI, quick prompts, and diagnostics.
 - **Privacy-aware screen capture** — Manual by default (`screen_capture = "manual"`), with focused-output, window, or region capture (`zwlr_screencopy_manager_v1`, `grim`/`slurp` fallback), Hyprland private-window checks, and a removable thumbnail chip.
 - **Rich transcript** — Markdown rendering, fenced code blocks with **Copy**, clickable HTTPS links, error **Details**, prompt history, and draft undo/redo.
@@ -113,6 +113,53 @@ Invalid or unreadable configs fall back to safe mode (disabling automatic captur
 
 ---
 
+## Pi with local Ollama models
+
+In **Settings → Providers → Pi**, choose **Ollama**, select an installed model and click **Apply**. Use **Refresh** after adding models. **Pi default** returns to Pi’s own provider configuration. Both modes use the same tool controls. Web access works independently of a project folder.
+
+The local mode uses a private temporary Pi model registry and the Ollama service at `127.0.0.1:11434`. It leaves Pi’s global settings and credentials alone. Use a locally stored model. The **Check** button verifies Pi and the installed model list. It does not send a prompt.
+
+- Pi budgets 4K tokens for an ordinary model. **Create 8K**, **Create 16K** or **Create 32K** immediately adds a separate Ollama model profile sharing the source weights. The profile stays in Ollama even if you discard the Settings draft. Larger contexts can increase memory use. Check the loaded context with `ollama ps`.
+- **Thinking** requests reasoning on compatible models. Thinking consumes part of the reply limit. Lower temperature for more consistent answers. Top P narrows the range of tokens the model can choose.
+- Changes take effect on a new Pi session. Applying changes can reset conversation history.
+
+### Switching local Pi models
+
+Use **Ctrl + M** or click the model name. Choose an installed Ollama model, then **Fast** or **Think**. Changing either starts a fresh Pi session. The selection survives hiding and reopening the overlay until you quit or change the local model preferences in Settings. It leaves the saved AGY catalog and model unchanged.
+
+### Working on a project with Pi
+
+Click **Tools** in the expanded header or press **Ctrl+T**. Open **Folder**, navigate with the arrow keys and Enter, then choose **Use folder** for files and offline commands or **Files only** for listing, reading and searching. **Terminal**, **File changes**, **Desktop** and **Web** are independent switches. **Disconnect** removes the folder and file changes. Pick a narrow project directory without secrets. Tool results go to your selected model, which can be remote with Pi default.
+
+Droppy recognizes common requests such as “run ls” and “find my resume” locally. When access is missing it offers a review before submission. Choose **Send draft** to continue or Esc to keep editing. For other wording open **Ctrl+T** directly. Changes take effect immediately, reset Pi’s backend conversation and survive hiding the panel. **Ctrl+N** starts a new chat with the saved defaults. **--revoke-grants** also restores those defaults. **--status** lists the enabled Pi tool names without disclosing the directory.
+
+For persistent defaults use **Providers → Pi → Project tools** and **Apply**. Turn off **Terminal** to set `pi_files_only = true`. Existing project configurations keep terminal support. **Check** verifies the directory and dependencies.
+
+Every action requires a separate approval. Click the request or press Page Down to inspect it before choosing Allow or Deny. Commands run offline with a read-only project mount. Commands such as `curl` cannot access the web and builds that write to the project may fail. **File changes** enables separate create and unique-text replacement tools. It never gives the shell write access.
+
+Project mode requires Linux with Bubblewrap user namespaces, Node.js, ripgrep and util-linux installed under /usr/bin. Use a current Pi with RPC extension dialogs and the no-builtin-tools flag. Tested with Pi 1.12.0. Run `node --test scripts/test-pi-tools.mjs` to exercise the sandbox against temporary files.
+
+### Pi desktop and research tools
+
+Press **Ctrl+T** and enable **Desktop** for one chat, or set a default in **Settings → Providers → Pi**. Desktop starts off. Review the request before approving it, especially if you use a hosted Pi model.
+
+| Try asking | Required access | What happens after approval |
+| --- | --- | --- |
+| “Check RAM usage” | Desktop | Samples CPU and RAM and queries NVIDIA usage when available. |
+| “What Linux kernel am I running?” | Desktop | Reads distribution, kernel, CPU and uptime. |
+| “List windows” | Desktop | Lists mapped Hyprland app classes without window titles. |
+| “Open the editor” | Desktop | Requests a fixed desktop entry via gtk-launch. Options are Mousepad, Nautilus, Firefox and GNOME Calculator when installed. |
+| “Read my clipboard” | Desktop | Sends up to 8 KiB of clipboard text to the model. Larger input is rejected. |
+| “Take a screenshot” | Desktop | Select a region with the pointer or press Esc to cancel. The selected image goes directly to the model. Region selection skips window exclusions. |
+| “Find files named notes” | Folder | Searches filenames without following symlinks. Skips .git and node_modules, with limits of 20 levels, 20,000 entries and 80 matches. |
+| “Show Git status and diff” | Folder | Reads branch status and tracked changes against HEAD through separate reviewed tools. |
+| “Open notes.txt” | Folder and Desktop | Opens a local Zenity text preview of the first 12 KiB. Close it to continue. |
+| “Search the web for Rust documentation” | Web | Combines Bing web results, DuckDuckGo Instant Answers and Wikipedia. Returns up to eight ranked links and snippets. |
+
+Web results are cached in memory for two minutes in the current Pi session. Repeated searches still require approval. A page request can list up to three URLs for one review. Each page is bounded to 256 KiB and a 15-second network deadline. PDF extraction requires Bubblewrap, prlimit and pdftotext and reads up to eight pages. Private addresses are blocked, including on redirects.
+
+A denial ends tool use for the current turn. A new question can request access again. The per-turn limit is 24 tool calls. To check a local model's routing with Pi, set **DROPPY_EVAL_MODEL** to an installed local Ollama tag and run `cargo test --locked local_tool_routing -- --ignored --nocapture`. This opt-in test sends synthetic prompts to the local model. It allows only a fixture file read and system information, and denies search and shell execution.
+
 ## CLI & IPC
 
 | Command | Effect |
@@ -141,7 +188,7 @@ Invalid or unreadable configs fall back to safe mode (disabling automatic captur
 | `Super + I` / outside click | Toggle or hide overlay |
 | `Enter` / `Shift + Enter` | Send / newline |
 | `Ctrl + ,` | Open `droppy-settings` |
-| `Ctrl + M` | Open model & reasoning picker |
+| `Ctrl + M` | Open model & reasoning picker (AGY or local Pi) |
 | `Ctrl + P` | Open saved quick prompts |
 | `Ctrl + Shift + S` / `R` / `X` | Full capture / region capture / dismiss screenshot |
 | Drag across a reply | Highlight text, then choose **Copy** or **Ask** |

@@ -243,13 +243,13 @@ impl Settings {
             }))
     }
 
-    pub(super) fn page_content(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn page_content(&self, width: Pixels, cx: &Context<Self>) -> Div {
         let cfg = &self.draft;
         let a = self.appearance_ref();
         let theme = cx.theme();
         match self.page {
             Page::Appearance => self.appearance_page(a, cx),
-            Page::Providers => self.providers_page(cx),
+            Page::Providers => self.providers_page(width < px(crate::theme::MIN_WINDOW.0), cx),
             Page::General => v_flex()
                 .gap_5()
                 .child(self.profiles_section(cx))
@@ -581,7 +581,7 @@ impl Settings {
                     ("Toggle overlay", "Super + I"),
                     ("Open settings", "Ctrl + ,"),
                     ("New chat", "Ctrl + N"),
-                    ("Choose model (AGY only)", "Ctrl + M"),
+                    ("Choose model (AGY or local Pi)", "Ctrl + M"),
                     ("Quick prompts", "Ctrl + P"),
                     ("Capture monitor", "Ctrl + Shift + S"),
                     ("Select region", "Ctrl + Shift + R"),

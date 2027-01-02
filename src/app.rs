@@ -43,10 +43,14 @@ pub struct App {
     deferred: Option<Option<crate::capture::Screenshot>>,
     had_auto_approve: bool,
     had_always_allow: bool,
+    pub(crate) pi_saved: Option<crate::config::PiAccess>,
+    pub(crate) folders: Option<crate::worker::Worker<crate::pi_access::Menu>>,
+    pi_default: Option<crate::config::PiLocal>,
     pub conversation: Option<String>,
     pub ui: Ui,
     pub copied_at: Option<Instant>,
     pub saving: Option<crate::worker::Worker<bool>>,
+    pub cache_saving: Option<crate::worker::Worker<bool>>,
     pub opener: crate::clipboard::UrlOpener,
     pub copy: Option<CopyJob>,
     pub paste: Option<PasteJob>,
@@ -59,6 +63,9 @@ impl App {
             job: None,
             stopping: None,
             pending_provider: None,
+            pi_saved: None,
+            folders: None,
+            pi_default: None,
             deferred: None,
             had_auto_approve: false,
             had_always_allow: false,
@@ -74,6 +81,7 @@ impl App {
             ui,
             copied_at: None,
             saving: None,
+            cache_saving: None,
             opener: crate::clipboard::UrlOpener::default(),
             copy: None,
             paste: None,
@@ -109,6 +117,7 @@ impl App {
         }
         self.stream_sanitized = self.stream.len();
         if reset || added > 0 {
+            self.ui.motion.stream_prev_len = self.ui.chat.answer.len();
             self.ui.revision += 1;
         }
     }
@@ -185,8 +194,6 @@ impl App {
             let had_deferred = self.deferred.is_some();
             let had_always_allow = self.has_always_allow();
             if self.ui.auto_approve || !self.ui.sandbox() || had_deferred || had_always_allow {
-                self.set_approval(false);
-                self.set_sandbox(true);
                 if self.ui.chat.waiting || had_deferred {
                     self.finish_abandoned(
                         "Stopped because the configuration is invalid.".into(),
@@ -195,6 +202,8 @@ impl App {
                 } else if had_always_allow {
                     self.abandon_session();
                 }
+                self.set_approval(false);
+                self.set_sandbox(true);
             }
             if let Some(reason) = reason {
                 self.ui.notify(reason);
@@ -216,7 +225,40 @@ impl App {
         self.apply_ui_prefs();
     }
 
-    fn update_provider(&mut self, provider: crate::config::ProviderConfig, notify: bool) {
+    fn update_provider(&mut self, mut provider: crate::config::ProviderConfig, notify: bool) {
+        if let Some(saved) = &self.pi_saved {
+            if provider.active == crate::config::ProviderKind::Pi && provider.pi_access() == *saved
+            {
+                self.config.provider.pi_access().apply(&mut provider);
+            } else {
+                self.pi_saved = None;
+            }
+        }
+        if provider.pi_access() != self.config.provider.pi_access()
+            || provider.active != self.config.provider.active
+        {
+            self.close_tools();
+        }
+        // Keep the temporary Pi picker choice across hide/reopen while settings are unchanged.
+        if let Some(default) = &self.pi_default {
+            if provider.pi_local.as_ref() == Some(default) {
+                provider.pi_local.clone_from(&self.config.provider.pi_local);
+            } else {
+                self.pi_default = None;
+            }
+        }
+        // A revoked project or web permission must never stay usable while an old Pi request waits.
+        let old = self.config.provider.pi_access();
+        let next = provider.pi_access();
+        let next_tools = next.tools();
+        if self.ui.chat.waiting
+            && ((old.folder.is_some() && old.folder != next.folder)
+                || old.tools().iter().any(|name| !next_tools.contains(name)))
+        {
+            self.pending_provider = None;
+            self.cancel_turn();
+            self.ui.notify("Pi stopped · tool access changed");
+        }
         self.pending_provider = (provider != self.config.provider).then_some(provider);
         if self.ui.chat.waiting && self.pending_provider.is_some() && notify {
             self.ui.notify("Provider will switch after this reply");
@@ -230,7 +272,18 @@ impl App {
         {
             self.reset_provider_session();
             let changed_kind = self.config.provider.active != provider.active;
+            let switch_catalog =
+                self.config.provider.pi_local.is_some() != provider.pi_local.is_some();
             self.config.provider = provider;
+            if switch_catalog {
+                self.discovery = None;
+                self.ui.refreshing = false;
+                self.ui.picker = if self.config.provider.pi_local.is_some() {
+                    Default::default()
+                } else {
+                    crate::models::Picker::load()
+                };
+            }
             if changed_kind {
                 self.ui.sandbox_requested = self.config.sandbox_default;
             }
@@ -251,13 +304,20 @@ impl App {
         self.ui.show_tool_activity = self.config.show_tool_activity;
         self.ui.auto_scroll = self.config.auto_scroll;
         self.ui.show_attachment_size = self.config.show_attachment_size;
+        self.ui.pi_access = self.config.provider.pi_access();
         self.ui.provider_kind = self.config.provider.active;
         self.ui.provider_local = self.config.provider.is_local();
+        if let Some(p) = &self.config.provider.pi_local {
+            self.ui.picker.active = crate::models::pi_choice(&p.model, p.thinking);
+            self.ui.picker.align();
+        }
         self.ui.provider_model = self
             .config
             .provider
-            .model
-            .as_deref()
+            .pi_local
+            .as_ref()
+            .map(|p| p.model.as_str())
+            .or(self.config.provider.model.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|m| {
@@ -269,6 +329,46 @@ impl App {
             self.ui.auto_approve = false;
             self.had_auto_approve = false;
         }
+        if self.ui.style.speed <= 0. {
+            let now = Instant::now();
+            let send_on = if self.ui.send_enabled() { 1. } else { 0. };
+            let att = if self.ui.attachment.visible() { 1. } else { 0. };
+            let quote = if self.ui.quote.is_some() { 1. } else { 0. };
+            let approval = if self.ui.chat.approval.is_some() {
+                1.
+            } else {
+                0.
+            };
+            self.ui.motion.snap_all(
+                now,
+                self.ui.show.to,
+                self.ui.expand.to,
+                send_on,
+                att,
+                quote,
+                approval,
+            );
+        }
+    }
+
+    /// Re-run the latest question with a clean visual transition back to thinking (#33).
+    #[allow(dead_code)]
+    pub fn regenerate(&mut self, now: Instant) {
+        if self.ui.chat.waiting || self.ui.closing() || self.ui.chat.question.trim().is_empty() {
+            return;
+        }
+        let question = self.ui.chat.question.clone();
+        let quote = self.ui.chat.quote.clone();
+        self.ui.motion.regenerate_pulse.trigger(
+            now,
+            crate::motion::durations::REGENERATE,
+            self.ui.style.speed,
+        );
+        self.ui.draft.text = question;
+        self.ui.draft.cursor = self.ui.draft.text.len();
+        self.ui.draft.anchor = self.ui.draft.cursor;
+        self.ui.quote = quote;
+        self.submit(now);
     }
 
     pub fn active_grant_count(&self) -> usize {
@@ -278,6 +378,11 @@ impl App {
     }
 
     pub fn revoke_grants(&mut self) {
+        if self.pi_saved.is_some() {
+            self.cancel_turn();
+            self.close_tools();
+            self.restore_tools();
+        }
         let had_grants = self.active_grant_count() > 0;
         if let Some(job) = self.job.as_mut() {
             job.revoke_always_allow();
@@ -304,6 +409,12 @@ impl App {
             return;
         }
         if self.ui.auto_approve != enabled {
+            if self.ui.chat.waiting {
+                self.ui
+                    .notify("Wait for reply to finish before changing auto-approval");
+                self.dirty = true;
+                return;
+            }
             self.stop_job_async();
             self.warmed = false;
             self.ui.auto_approve = enabled;
@@ -345,6 +456,12 @@ impl App {
             }
         }
         if self.ui.sandbox() != enabled {
+            if self.ui.chat.waiting {
+                self.ui
+                    .notify("Wait for reply to finish before changing sandbox");
+                self.dirty = true;
+                return;
+            }
             self.stop_job_async();
             self.warmed = false;
             self.ui.sandbox_requested = enabled;
@@ -433,6 +550,9 @@ impl App {
 
     fn finish_abandoned(&mut self, msg: String, error_if_no_tool: bool) {
         let had_tool = self.ui.chat.had_tool;
+        self.ui
+            .chat
+            .finish_steps(crate::ui::ToolStatus::Failed, Instant::now());
         self.abandon_session();
         self.stream.clear();
         self.stream_sanitized = 0;
@@ -442,13 +562,16 @@ impl App {
             self.ui.answered_uncertain(msg);
         } else {
             self.ui.answered(msg, error_if_no_tool);
+            self.ui.pip_cue = Some((crate::ui::PipCue::Error, Instant::now()));
         }
     }
 
     pub fn reset_chat(&mut self, style: Style) {
+        self.close_tools();
         self.ui.reset_chat(style);
         self.ui.sandbox_requested = self.config.sandbox_default;
         self.activate_pending();
+        self.restore_tools();
         self.paste = None;
         self.had_auto_approve = false;
         self.had_always_allow = false;
@@ -466,31 +589,55 @@ impl App {
     }
 
     pub fn cancel_turn(&mut self) {
-        // Include the newest delta even if Wayland has not painted it yet.
-        let partial = std::mem::take(&mut self.stream);
-        self.stream_sanitized = 0;
-        self.stream_answer_chars = 0;
-        self.abandon_session();
-        if partial.trim().is_empty() {
-            if self.ui.chat.had_tool {
-                self.ui.answered_uncertain(
-                    "Stopped locally. Actions may have run. The next message starts a new session."
-                        .into(),
-                );
-            } else {
-                self.ui.answered(
-                    "Stopped locally. The next message starts a new session.".into(),
-                    false,
-                );
-            }
-        } else {
-            self.ui.answered_uncertain(partial);
-            self.ui.chat.stopped = true;
+        if !self.ui.chat.waiting {
+            return;
         }
+        let now = Instant::now();
+        // Keep completed questions across an ordinary stop, but never resume
+        // the interrupted session or transfer privileged/AGY tool context.
+        let carry = (self.config.provider.active == crate::config::ProviderKind::Pi
+            || !self.ui.chat.had_tool)
+            && self.ui.chat.approval.is_none()
+            && !self.ui.auto_approve
+            && !self.had_auto_approve
+            && !self.has_always_allow();
+        let mut context = std::mem::take(&mut self.context);
+        let mut partial = std::mem::take(&mut self.stream);
+        if partial.trim().is_empty() {
+            partial.clear();
+        }
+        self.ui
+            .chat
+            .finish_steps(crate::ui::ToolStatus::Cancelled, now);
+        self.abandon_session();
+        if carry {
+            context.rotate();
+            self.ui.carried = context.fresh();
+            self.context = context;
+        }
+        self.ui.answered(partial, false);
+        self.ui.chat.stopped = true;
+        self.ui.chat.uncertain = self.ui.chat.had_tool || !self.ui.chat.answer.is_empty();
+        if self.ui.chat.had_tool && !carry {
+            self.ui
+                .notify("Stopped · next message starts a new session");
+        } else if self.ui.chat.had_tool && carry {
+            self.ui.notify("Stopped · context carried to new session");
+        }
+        self.ui.motion.complete_pulse.clear();
+        self.ui.motion.stop_pulse.trigger(
+            now,
+            crate::motion::durations::STOP_DECEL,
+            self.ui.style.speed,
+        );
+        self.ui.pip_cue = Some((crate::ui::PipCue::Error, now));
         self.activate_pending();
     }
 
     pub fn submit(&mut self, now: Instant) {
+        self.submit_checked(now, true)
+    }
+    pub(crate) fn submit_checked(&mut self, now: Instant, suggest: bool) {
         self.activate_pending();
         if self.ui.chat.waiting || self.ui.closing() {
             return;
@@ -503,7 +650,13 @@ impl App {
         if self.ui.retry() {
             // A fresh attachment belongs to this draft, not the failed turn.
             self.ui.draft.insert(&self.ui.chat.question);
-            self.ui.quote = self.ui.chat.quote.clone();
+            let quote = self.ui.chat.quote.clone();
+            self.ui.set_quote(quote, now);
+            self.ui.motion.retry_pulse.trigger(
+                now,
+                crate::motion::durations::RETRY,
+                self.ui.style.speed,
+            );
             self.ui.set_expanded(now, true);
             self.dirty = true;
             return;
@@ -530,6 +683,9 @@ impl App {
             self.ui.set_expanded(now, true);
             self.ui.notify("Review attachment, then press Enter");
             self.dirty = true;
+            return;
+        }
+        if suggest && self.suggest_tools(now) {
             return;
         }
         let shot = self.ui.attachment.take_ready();
@@ -634,24 +790,35 @@ impl App {
         };
         match result {
             Ok(crate::agy::PermissionOutcome::Allowed) => {
+                self.ui.resolve_approval_motion(true, Instant::now());
                 self.clear_approval();
                 crate::log::line("approval: allowed");
             }
             Ok(crate::agy::PermissionOutcome::AlwaysAllowed) => {
+                self.ui.resolve_approval_motion(true, Instant::now());
                 self.clear_approval();
                 self.had_always_allow = true;
                 crate::log::line("approval: always allowed");
             }
             Ok(crate::agy::PermissionOutcome::AllowedOnceUnscoped) => {
+                self.ui.resolve_approval_motion(true, Instant::now());
                 self.clear_approval();
                 self.ui.notify("Allowed once (cannot scope)");
                 crate::log::line("approval: allowed once (not scopeable)");
             }
             Ok(crate::agy::PermissionOutcome::Denied) => {
+                if self.ui.provider_kind == crate::config::ProviderKind::Pi
+                    && let Some(step) = self.ui.chat.steps.last_mut()
+                {
+                    step.verb = "Denied".into();
+                    self.ui.revision += 1;
+                }
+                self.ui.resolve_approval_motion(false, Instant::now());
                 self.clear_approval();
                 crate::log::line("approval: denied");
             }
             Ok(crate::agy::PermissionOutcome::Stale) => {
+                self.ui.resolve_approval_motion(false, Instant::now());
                 self.clear_approval();
                 self.ui.notify("Approval request expired");
                 crate::log::line("approval: stale request");
@@ -669,6 +836,9 @@ impl App {
             match ev {
                 Event::Conversation(id) if self.ui.chat.waiting => self.conversation = Some(id),
                 Event::Delta(text) if self.ui.chat.waiting => {
+                    if !text.is_empty() {
+                        self.ui.tool = false;
+                    }
                     let remaining = (1024 * 1024usize).saturating_sub(self.stream.len());
                     let end = text.floor_char_boundary(remaining.min(text.len()));
                     self.stream.push_str(&text[..end]);
@@ -691,9 +861,22 @@ impl App {
                 Event::ToolInfo(info) if self.ui.chat.waiting => {
                     self.ui.tool = true;
                     self.ui.chat.had_tool = true;
-                    self.ui
-                        .chat
-                        .record_tool_step(info.verb, info.target, Instant::now());
+                    self.ui.chat.record_tool_step(info, Instant::now());
+                    self.ui.revision += 1;
+                    self.dirty = true;
+                }
+                Event::ToolDone if self.ui.chat.waiting => {
+                    if let Some(step) = self.ui.chat.steps.last_mut()
+                        && step.status == ToolStatus::Running
+                    {
+                        let now = Instant::now();
+                        step.status = ToolStatus::Done;
+                        step.completed_at = Some(now);
+                        step.elapsed_ms =
+                            Some(now.duration_since(step.started_at).as_millis() as u64);
+                        step.exit_status = Some("completed".into());
+                    }
+                    self.ui.tool = false;
                     self.ui.revision += 1;
                     self.dirty = true;
                 }
@@ -720,7 +903,9 @@ impl App {
                     self.context.complete(&self.ui.chat.question, &text);
                     self.stream.clear();
                     self.stream_dirty = false;
-                    self.ui.chat.finish_steps(false, Instant::now());
+                    self.ui
+                        .chat
+                        .finish_steps(crate::ui::ToolStatus::Done, Instant::now());
                     self.ui.answered(text, false);
                     self.ui.carried = self.context.fresh();
                     if self.context.fresh() {
@@ -746,8 +931,11 @@ impl App {
                     }
                     self.stream.clear();
                     self.stream_dirty = false;
-                    self.ui.chat.finish_steps(false, Instant::now());
+                    self.ui
+                        .chat
+                        .finish_steps(crate::ui::ToolStatus::Done, Instant::now());
                     self.ui.answered(text, false);
+                    self.ui.pip_cue = Some((crate::ui::PipCue::Error, Instant::now()));
                     self.dirty = true;
                 }
                 Event::Cancelled if self.ui.chat.waiting => {
@@ -762,7 +950,9 @@ impl App {
                     self.stream_dirty = false;
                     if self.ui.chat.waiting {
                         let had_tool = self.ui.chat.had_tool;
-                        self.ui.chat.finish_steps(true, Instant::now());
+                        self.ui
+                            .chat
+                            .finish_steps(crate::ui::ToolStatus::Failed, Instant::now());
                         self.abandon_session();
                         if !partial.trim().is_empty() {
                             let msg = if had_tool {
@@ -797,7 +987,9 @@ impl App {
         if self.ui.chat.waiting {
             return;
         }
-        if self.config.provider.active != crate::config::ProviderKind::Agy {
+        if self.config.provider.active != crate::config::ProviderKind::Agy
+            && self.config.provider.pi_local.is_none()
+        {
             self.ui.notify("Model is set in Settings → Providers");
             self.dirty = true;
             return;
@@ -806,17 +998,25 @@ impl App {
         self.ui.picker.open = true;
         self.ui.picker.right = false;
         self.ui.picker.align();
-        if self.discovery.is_none() && self.ui.picker.groups.is_empty() {
+        if self.discovery.is_none()
+            && (self.ui.picker.groups.is_empty() || self.ui.picker.cache_stale)
+        {
             self.discover()
         }
         self.dirty = true;
     }
     pub fn discover(&mut self) {
-        self.discovery = crate::models::Discovery::start().ok();
+        self.discovery =
+            crate::models::Discovery::start(self.config.provider.pi_local.is_some()).ok();
         self.ui.refreshing = self.discovery.is_some();
-        self.ui.picker.failed = self.discovery.is_none();
-        if self.ui.picker.failed {
+        let failed = self.discovery.is_none();
+        if failed {
             crate::log::line("models: discovery failed to start");
+            if self.ui.picker.groups.is_empty() {
+                self.ui.picker.failed = true;
+            }
+        } else {
+            self.ui.picker.failed = false;
         }
         self.dirty = true;
     }
@@ -833,17 +1033,32 @@ impl App {
             }
             self.dirty = true;
         }
+        if self
+            .cache_saving
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+            && let Some(worker) = self.cache_saving.take()
+            && !worker.join().unwrap_or(false)
+        {
+            crate::log::line("models: could not persist catalog cache");
+        }
         if let Some(model_job) = &mut self.discovery {
             match model_job.check() {
                 Ok(None) => return,
                 Ok(Some(groups)) => {
-                    self.ui.picker.groups = groups;
+                    self.ui.picker.groups = groups.clone();
                     self.ui.picker.failed = false;
+                    self.ui.picker.cache_stale = false;
                     self.ui.picker.align();
+                    if self.config.provider.pi_local.is_none() && self.cache_saving.is_none() {
+                        self.cache_saving = crate::models::persist_catalog(groups).ok();
+                    }
                 }
                 Err(e) => {
                     crate::log::line(&format!("models: discovery failed: {e:#}"));
-                    self.ui.picker.failed = true;
+                    if self.ui.picker.groups.is_empty() {
+                        self.ui.picker.failed = true;
+                    }
                 }
             }
             self.discovery = None;
@@ -858,6 +1073,34 @@ impl App {
         if self.saving.is_some() {
             self.ui.notify("Saving model… Try again shortly");
             self.dirty = true;
+            return;
+        }
+        if let Some(current) = &self.config.provider.pi_local {
+            let Some(choice) = self
+                .ui
+                .picker
+                .groups
+                .get(self.ui.picker.family)
+                .and_then(|g| g.get(i))
+            else {
+                return;
+            };
+            let mut next = current.clone();
+            if next.model != choice.family {
+                next.model.clone_from(&choice.family);
+                next.context = crate::config::PiLocal::context_for(&next.model);
+                next.reply = next.reply.min(next.context / 2);
+            }
+            next.thinking = choice.effort == "Think";
+            self.ui.picker.open = false;
+            self.dirty = true;
+            if next != *current {
+                self.pi_default.get_or_insert_with(|| current.clone());
+                self.reset_provider_session();
+                self.config.provider.pi_local = Some(next);
+                self.apply_ui_prefs();
+                self.ui.notify("Pi model changed · new session");
+            }
             return;
         }
         if self.ui.picker.commit(i) {
@@ -985,6 +1228,77 @@ mod tests {
         assert!(!app.dirty);
     }
     #[test]
+    fn stop_while_thinking_keeps_only_completed_questions_and_draft() {
+        let mut app = pending();
+        app.context
+            .complete("My project is called Droppy", "old model answer");
+        app.ui.insert(Instant::now(), "draft follow-up");
+        app.cancel_turn();
+        assert!(app.ui.chat.stopped && !app.ui.chat.waiting && !app.ui.chat.error);
+        assert!(app.ui.chat.answer.is_empty() && !app.ui.chat.uncertain);
+        assert_eq!(app.ui.draft.text, "draft follow-up");
+        assert!(app.conversation.is_none());
+        let prompt = app.context.prompt("what was the name?");
+        assert!(prompt.contains("My project is called Droppy"));
+        assert!(!prompt.contains("old model answer") && !prompt.contains("question"));
+        app.ui.submitted(Instant::now());
+        app.cancel_turn();
+        assert_eq!(app.context.prompt("what was the name?"), prompt);
+        app.reset_provider_session();
+        assert_eq!(app.context.prompt("new"), "new");
+    }
+    #[test]
+    fn stop_drops_privileged_context_and_finishes_tools() {
+        for tool in [false, true] {
+            let mut app = pending();
+            app.context.complete("private", "response");
+            app.had_auto_approve = !tool;
+            if tool {
+                app.apply_events(vec![Event::ToolInfo(crate::agy::ToolInfo {
+                    verb: "Read".into(),
+                    target: "notes".into(),
+                    raw_command: "read_file".into(),
+                    args_preview: String::new(),
+                })]);
+            }
+            app.cancel_turn();
+            assert!(app.ui.chat.stopped && app.ui.chat.answer.is_empty());
+            assert_eq!(app.ui.chat.uncertain, tool);
+            if tool {
+                assert!(app.ui.chat.steps[0].status == crate::ui::ToolStatus::Cancelled);
+                assert!(app.ui.chat.steps[0].elapsed_ms.is_some());
+                assert_eq!(
+                    app.ui.notice.map(|(msg, _)| msg),
+                    Some("Stopped · next message starts a new session")
+                );
+            }
+            assert!(!app.context.fresh());
+        }
+    }
+    #[test]
+    fn pi_stop_after_tool_carries_user_questions_without_resuming_session() {
+        let mut app = pending();
+        app.config.provider.active = crate::config::ProviderKind::Pi;
+        app.context
+            .complete("find my resume", "Found several files.");
+        app.apply_events(vec![Event::ToolInfo(crate::agy::ToolInfo {
+            verb: "Read".into(),
+            target: "resume.pdf".into(),
+            raw_command: "read".into(),
+            args_preview: String::new(),
+        })]);
+        app.cancel_turn();
+        assert!(app.conversation.is_none());
+        assert!(app.context.fresh());
+        let next = app.context.prompt("continue");
+        assert!(next.contains("find my resume"));
+        assert!(!next.contains("Found several files."));
+        assert_eq!(
+            app.ui.notice.map(|(msg, _)| msg),
+            Some("Stopped · context carried to new session")
+        );
+    }
+    #[test]
     fn cancelled_turn_is_never_retried_or_resumed() {
         let mut app = pending();
         app.cancel_turn();
@@ -1008,6 +1322,25 @@ mod tests {
         app.ui.submitted(now);
         assert!(app.ui.history[0].stopped && !app.ui.chat.stopped);
     }
+    #[test]
+    fn revoking_pi_edits_cancels_the_pending_action() {
+        let mut app = pending();
+        app.config.provider.active = crate::config::ProviderKind::Pi;
+        app.config.provider.pi_project = Some("/tmp/project".into());
+        app.config.provider.pi_edit = true;
+        app.apply_ui_prefs();
+        app.apply_events(vec![Event::Permission(crate::agy::PermissionRequest {
+            title: "Pi · edit".into(),
+            detail: "file".into(),
+            truncated_chars: None,
+        })]);
+        let mut next = app.config.provider.clone();
+        next.pi_edit = false;
+        app.update_provider(next, true);
+        assert!(!app.ui.chat.waiting && app.ui.chat.approval.is_none());
+        assert!(!app.config.provider.pi_edit);
+    }
+
     #[test]
     fn permission_prompt_requires_decision_and_clears_when_answered() {
         let mut app = pending();
@@ -1479,6 +1812,45 @@ mod tests {
         assert!(perm_err_app.conversation.is_none());
     }
 
+    #[test]
+    fn finish_abandoned_marks_running_steps_failed() {
+        let mut app = pending();
+        app.ui.chat.record_tool_step(
+            crate::agy::ToolInfo {
+                verb: "Run".into(),
+                target: "ls".into(),
+                raw_command: "ls".into(),
+                args_preview: String::new(),
+            },
+            Instant::now(),
+        );
+        assert_eq!(app.ui.chat.steps.len(), 1);
+        assert_eq!(app.ui.chat.steps[0].status, crate::ui::ToolStatus::Running);
+        app.finish_abandoned("broken pipe".into(), true);
+        assert_eq!(app.ui.chat.steps[0].status, crate::ui::ToolStatus::Failed);
+        assert!(app.ui.chat.steps[0].failed_at.is_some());
+    }
+
+    #[test]
+    fn set_approval_and_set_sandbox_refuse_while_waiting() {
+        let mut app = pending();
+        app.ui.sandbox_requested = false;
+        assert!(!app.ui.auto_approve);
+        assert!(!app.ui.sandbox());
+        app.set_approval(true);
+        assert!(!app.ui.auto_approve);
+        assert!(app.ui.chat.waiting);
+        app.set_sandbox(true);
+        assert!(!app.ui.sandbox());
+        assert!(app.ui.chat.waiting);
+
+        // Mid-turn invalid config reload still abandons and enforces sandbox.
+        app.reload_config_with_reason(None, Some("Invalid config.toml; safe mode enabled"));
+        assert!(!app.ui.chat.waiting);
+        assert!(app.ui.sandbox());
+        assert!(!app.ui.auto_approve);
+    }
+
     proptest::proptest! {
         #[test]
         fn app_stateful_security_and_bounds_invariants(
@@ -1547,5 +1919,25 @@ mod tests {
             }
             proptest::prop_assert_eq!(parsed.auto_approve_default, auto_approve);
         }
+    }
+
+    #[test]
+    fn flush_stream_appends_steadily_without_triggering_flicker_pulse() {
+        let now = Instant::now();
+        let mut app = App::new(Ui::new(Style::test_default(), now));
+        app.ui.insert(now, "hello");
+        app.ui.submitted(now);
+        app.stream.push_str("First chunk");
+        app.stream_dirty = true;
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer, "First chunk");
+        assert!(!app.ui.motion.stream_reveal.active(now));
+        let rev = app.ui.revision;
+        app.stream.push_str(" — second chunk");
+        app.stream_dirty = true;
+        app.flush_stream();
+        assert_eq!(app.ui.chat.answer, "First chunk — second chunk");
+        assert_eq!(app.ui.revision, rev + 1);
+        assert!(!app.ui.motion.stream_reveal.active(now));
     }
 }

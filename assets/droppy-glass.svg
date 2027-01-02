@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+<title>droppy · Liquid Glass Pip</title>
+<defs>
+<path id="drop" d="M119 46C154 46 183 34 205 19C215 12 225 17 225 30V127C225 185 181 228 119 228A91 91 0 0 1 119 46Z"/>
+<linearGradient id="base" x1="22%" y1="8%" x2="72%" y2="96%">
+<stop stop-color="#ffffff" stop-opacity=".42"/><stop offset=".32" stop-color="#e4e7ee" stop-opacity=".22"/><stop offset=".68" stop-color="#9ca3b2" stop-opacity=".14"/><stop offset="1" stop-color="#d8dce6" stop-opacity=".24"/>
+</linearGradient>
+<radialGradient id="pool" cx=".46" cy=".42" r=".58">
+<stop stop-color="#ffffff" stop-opacity=".34"/><stop offset=".58" stop-color="#cfd5e2" stop-opacity=".06"/><stop offset=".86" stop-color="#0f1116" stop-opacity=".28"/><stop offset="1" stop-color="#ffffff" stop-opacity=".36"/>
+</radialGradient>
+<linearGradient id="lip" x1="0" y1="0" x2=".32" y2="1">
+<stop stop-color="#ffffff" stop-opacity=".92"/><stop offset=".45" stop-color="#d8dce6" stop-opacity=".48"/><stop offset=".78" stop-color="#8b92a0" stop-opacity=".28"/><stop offset="1" stop-color="#eef0f6" stop-opacity=".72"/>
+</linearGradient>
+<linearGradient id="glint" x1=".4" y1="0" x2=".54" y2="1">
+<stop stop-color="#ffffff" stop-opacity=".82"/><stop offset=".5" stop-color="#e8ebf2" stop-opacity=".28"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+</linearGradient>
+<linearGradient id="wave" x1="0" y1="1" x2="1" y2=".35">
+<stop stop-color="#ffffff" stop-opacity=".38"/><stop offset=".5" stop-color="#b8bfcc" stop-opacity=".10"/><stop offset="1" stop-color="#f2f4f8" stop-opacity=".34"/>
+</linearGradient>
+<linearGradient id="ink" x2="0" y2="1"><stop stop-color="#f5f6fa" stop-opacity=".95"/><stop offset="1" stop-color="#cfd5e2" stop-opacity=".82"/></linearGradient>
+</defs>
+<use href="#drop" fill="url(#base)"/>
+<use href="#drop" fill="url(#pool)" stroke="url(#lip)" stroke-width="3.2"/>
+<path fill="url(#glint)" d="M39 134C36 96 72 55 121 54C161 53 190 41 208 27C215 22 219 26 217 34C209 75 179 79 120 90C75 99 61 139 39 134Z"/>
+<path fill="url(#wave)" opacity=".85" d="M41 163C70 226 178 235 217 134C212 187 167 220 119 220C79 220 49 194 41 163Z"/>
+<path fill="none" stroke="#ffffff" stroke-linecap="round" stroke-width="6" opacity=".78" d="M55 100Q69 75 98 68"/>
+<circle fill="#ffffff" cx="111" cy="65" r="3.2" opacity=".78"/>
+<g fill="url(#ink)" stroke="#ffffff" stroke-opacity=".28" stroke-width="1.2">
+<rect x="86" y="102" width="32" height="62" rx="16"/>
+<rect x="148" y="102" width="32" height="62" rx="16"/>
+</g>
+</svg>

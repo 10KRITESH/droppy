@@ -13,6 +13,8 @@ mod ipc;
 mod keys;
 mod log;
 mod models;
+mod motion;
+mod pi_access;
 mod policy;
 mod render;
 mod ui;
@@ -40,6 +42,22 @@ fn main() -> Result<()> {
         Some("--reload") => wayland::run(ipc::Command::Reload),
         Some("--revoke-grants") => wayland::run(ipc::Command::RevokeGrants),
         Some("--cancel-task") => wayland::run(ipc::Command::CancelTask),
+        // Interactive selection only. No provider-supplied coordinates or capture mode.
+        Some("--pi-select-region") => {
+            use std::io::Write;
+            let cfg = config::Config::load_with_reason()
+                .0
+                .ok_or_else(|| anyhow::anyhow!("Invalid config"))?;
+            let capture::CaptureOutcome::Ready(shot) =
+                capture::capture_sync(capture::CaptureRequest::Region, &cfg, &Default::default())
+            else {
+                anyhow::bail!("Region selection cancelled or unavailable");
+            };
+            std::io::stdout()
+                .lock()
+                .write_all(shot.jpeg_b64.as_bytes())?;
+            Ok(())
+        }
         Some("--settings-preview") => {
             use std::io::Read;
             let (appearance, expanded): (Option<config::Appearance>, bool) =

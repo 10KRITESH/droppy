@@ -118,13 +118,24 @@ fn help_advertises_sandbox(help: &str) -> bool {
     })
 }
 
+fn resolve_bin_path(bin_path: &Path) -> PathBuf {
+    if bin_path.components().count() == 1
+        && let Some(name) = bin_path.to_str()
+        && let Some(resolved) = crate::backend::cli::find_binary(name)
+    {
+        return resolved;
+    }
+    bin_path.to_path_buf()
+}
+
 fn verify_sandbox_capability(bin_path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     type SandboxCache = Option<(PathBuf, u64, i64, bool)>;
     static CACHE: OnceLock<Mutex<SandboxCache>> = OnceLock::new();
-    let meta = std::fs::metadata(bin_path).ok();
+    let resolved = resolve_bin_path(bin_path);
+    let meta = std::fs::metadata(&resolved).ok();
     let key = (
-        bin_path.to_path_buf(),
+        resolved.clone(),
         meta.as_ref().map_or(0, |m| m.len()),
         meta.as_ref().map_or(0, |m| m.mtime()),
     );
@@ -141,7 +152,7 @@ fn verify_sandbox_capability(bin_path: &Path) -> Result<()> {
             bail!("AGY does not advertise --sandbox support; refusing to launch unsandboxed")
         };
     }
-    let mut cmd = Command::new(bin_path);
+    let mut cmd = Command::new(&resolved);
     filter_env(&mut cmd);
     cmd.args(["acp", "--help"]);
     // AGY versions print help on either stream. Merge only this probe,
@@ -184,7 +195,7 @@ pub fn command() -> Result<Command> {
     let bin = if is_executable_file(&local) {
         local
     } else {
-        PathBuf::from("agy")
+        crate::backend::cli::find_binary("agy").unwrap_or_else(|| PathBuf::from("agy"))
     };
     let mut cmd = Command::new(bin);
     filter_env(&mut cmd);
@@ -487,6 +498,149 @@ pub enum PermissionOutcome {
 pub struct ToolInfo {
     pub verb: String,
     pub target: String,
+    pub raw_command: String,
+    pub args_preview: String,
+}
+
+fn compact_path_arg(raw: &str) -> String {
+    let trimmed = raw
+        .trim_matches(|c| matches!(c, '\'' | '"'))
+        .trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return rest
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rest)
+            .to_owned();
+    }
+    if trimmed.starts_with('/') && !trimmed.contains(' ') {
+        let mut parts = trimmed.rsplit('/').filter(|p| !p.is_empty());
+        return match (parts.next(), parts.next()) {
+            (Some(file), Some(dir)) => format!("{dir}/{file}"),
+            (Some(file), None) => file.to_owned(),
+            _ => trimmed.to_owned(),
+        };
+    }
+    trimmed.to_owned()
+}
+
+/// Produce a concise, human-readable `(verb, target)` label for a tool call
+/// or shell command without requiring an extra LLM call.
+pub(crate) fn humanize_tool_label(raw_name: &str, target: &str) -> (String, String) {
+    let name = raw_name.trim().to_ascii_lowercase();
+    if name == "manage_task" || target.eq_ignore_ascii_case("run manage_task") {
+        return ("Updated".into(), "task list".into());
+    }
+    let trimmed = target.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if name.contains("command") || name.contains("bash") || name.contains("exec") {
+        // Strip leading `cd <dir> && ` prefixes to surface the meaningful command.
+        let main = trimmed
+            .rsplit("&&")
+            .next()
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        let mut parts = main.split_whitespace();
+        let bin = parts
+            .next()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let rest: Vec<&str> = parts.collect();
+        match bin.as_str() {
+            "find" => {
+                let dir = rest
+                    .first()
+                    .filter(|s| !s.starts_with('-'))
+                    .map(|s| compact_path_arg(s))
+                    .unwrap_or_else(|| "files".into());
+                let pat = rest.windows(2).find_map(|w| {
+                    matches!(w[0], "-name" | "-iname")
+                        .then(|| w[1].trim_matches(|c| matches!(c, '\'' | '"' | '*')))
+                        .filter(|s| !s.is_empty())
+                });
+                let desc = match pat {
+                    Some(p) => format!("{dir} for {p}"),
+                    None => dir,
+                };
+                return ("Searched".into(), desc);
+            }
+            "rg" | "grep" | "ag" | "ack" => {
+                let pat = rest
+                    .iter()
+                    .find(|s| !s.starts_with('-'))
+                    .map(|s| s.trim_matches(|c| matches!(c, '\'' | '"')))
+                    .unwrap_or("text");
+                return ("Searched".into(), pat.to_owned());
+            }
+            "ls" | "tree" | "eza" | "exa" => {
+                let dir = rest
+                    .iter()
+                    .find(|s| !s.starts_with('-'))
+                    .map(|s| compact_path_arg(s))
+                    .unwrap_or_else(|| "directory".into());
+                return ("Listed".into(), dir);
+            }
+            "cat" | "head" | "tail" | "bat" | "sed" => {
+                let file = rest
+                    .iter()
+                    .rev()
+                    .find(|s| !s.starts_with('-'))
+                    .map(|s| compact_path_arg(s))
+                    .unwrap_or_else(|| "file".into());
+                return ("Read".into(), file);
+            }
+            "cargo" => match rest.first().copied().unwrap_or("") {
+                "test" => return ("Ran".into(), "tests".into()),
+                "clippy" => return ("Checked".into(), "lints".into()),
+                "build" => return ("Built".into(), "project".into()),
+                "fmt" => return ("Formatted".into(), "code".into()),
+                sub if !sub.is_empty() => return ("Ran".into(), format!("cargo {sub}")),
+                _ => return ("Ran".into(), "cargo".into()),
+            },
+            "git" => match rest.first().copied().unwrap_or("") {
+                "status" => return ("Checked".into(), "git status".into()),
+                "diff" => return ("Reviewed".into(), "git diff".into()),
+                "log" => return ("Checked".into(), "git log".into()),
+                "commit" => return ("Committed".into(), "changes".into()),
+                "push" => return ("Pushed".into(), "to remote".into()),
+                "pull" => return ("Pulled".into(), "from remote".into()),
+                sub if !sub.is_empty() => return ("Ran".into(), format!("git {sub}")),
+                _ => return ("Ran".into(), "git".into()),
+            },
+            _ => {}
+        }
+    }
+    let verb = if name.contains("read") || name.contains("view") {
+        "Read"
+    } else if name.contains("edit") || name.contains("replace") {
+        "Edited"
+    } else if name.contains("write") || name.contains("create") {
+        "Wrote"
+    } else if name.contains("search") || name.contains("grep") || name.contains("find") {
+        "Searched"
+    } else if name.contains("command") || name.contains("bash") || name.contains("exec") {
+        "Ran"
+    } else if name.contains("fetch") || name.contains("url") {
+        "Fetched"
+    } else if lower.starts_with("read") {
+        "Read"
+    } else if lower.starts_with("edit") || lower.starts_with("update") {
+        "Edited"
+    } else if lower.starts_with("run") || lower.starts_with("exec") {
+        "Ran"
+    } else if lower.starts_with("search") || lower.starts_with("find") || lower.starts_with("grep")
+    {
+        "Searched"
+    } else if lower.starts_with("write") || lower.starts_with("create") {
+        "Wrote"
+    } else {
+        "Used"
+    };
+    (verb.into(), compact_path_arg(trimmed))
 }
 
 #[derive(Debug, PartialEq)]
@@ -496,6 +650,7 @@ pub enum Event {
     Tool,
     ToolInfo(ToolInfo),
     ToolFailed,
+    ToolDone,
     Permission(PermissionRequest),
     Done,
     Refused,
@@ -1044,6 +1199,21 @@ mod tests {
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(verify_sandbox_capability(&bin).is_ok(), ok, "{script}");
         }
+    }
+
+    #[test]
+    fn sandbox_probe_invalidates_cache_when_binary_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agy-upgrade");
+        std::fs::write(&bin, "#!/bin/sh\necho --sandbox\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_sandbox_capability(&bin).is_ok());
+        // Replace with a longer script that drops --sandbox so (len, mtime) changes.
+        std::fs::write(&bin, "#!/bin/sh\necho --sandbox-removed-in-downgrade\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_sandbox_capability(&bin).is_err());
+        assert_eq!(resolve_bin_path(&bin), bin);
     }
 
     #[test]

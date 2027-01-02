@@ -1,4 +1,5 @@
 mod dispatch;
+mod gaze;
 mod input;
 mod runtime;
 mod view;
@@ -57,12 +58,14 @@ struct State {
     notification: Option<crate::worker::Worker<()>>,
     pending_notice: Option<&'static str>,
     grab_cleared: bool,
+    grab_released_while_open: bool,
     focus_gen: u64,
     frame_gen: u64,
     devices: Devices,
     layout: Layout,
     bounds: Bounds,
     pointer: (f32, f32),
+    desktop_gaze: Option<(f32, f32)>,
     panel_offset: u32,
     pressed_send: Option<(bool, u64, String)>,
     pressed_link: Option<(std::sync::Arc<str>, u64)>,
@@ -230,6 +233,7 @@ impl CompositorSession {
         ) {
             Ok(recreated) => {
                 self.view = Some(recreated);
+                st.grab_released_while_open = false;
                 st.app.dirty = true;
                 true
             }
@@ -340,6 +344,7 @@ fn reconnect(
     st.keyboard = None;
     st.devices = Devices::default();
     st.grab_cleared = false;
+    st.grab_released_while_open = false;
     st.view_closed = false;
     st.unconfigured_closes = 0;
     if capture.is_some() {
@@ -456,10 +461,19 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
     let mut st = State::new(Ui::new(configured_style(&initial_config), Instant::now()));
     apply_initial_config(&mut st.app, initial_config, config_reason);
     st.pending_capture = initial_capture_req;
-    st.app.ui.picker = crate::models::Picker::load();
+    if st.app.config.provider.pi_local.is_none() {
+        st.app.ui.picker = crate::models::Picker::load();
+    }
+    if st.app.config.provider.active == crate::config::ProviderKind::Agy
+        && (st.app.ui.picker.groups.is_empty() || st.app.ui.picker.cache_stale)
+    {
+        st.app.discover();
+    }
     crate::log::line("startup: wayland session initialized");
     st.devices.manager = cursor_manager;
     let mut session = Some(initial_session);
+    let mut tracker = None;
+    let mut tracking = false;
     let loop_result: Result<()> = (|| {
         while let Some(s) = session.as_mut() {
             let step: Result<LoopStep> = (|| {
@@ -532,24 +546,30 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                         }
                         return Ok(LoopStep::Continue);
                     }
+                    let now = Instant::now();
                     if !matches!(outcome, crate::capture::CaptureOutcome::Cancelled) {
-                        st.app.ui.attachment = attachment_from_capture(outcome);
+                        st.app
+                            .ui
+                            .set_attachment(attachment_from_capture(outcome), now);
                         if st.app.ui.attachment.visible() {
-                            st.app.ui.set_expanded(Instant::now(), true);
+                            st.app.ui.set_expanded(now, true);
                         }
                         if is_region && outcome_ready && st.app.config.warn_region_capture {
                             st.app.ui.notify("Region capture skips ignore rules");
                         }
                     }
-                    if st.app.job.is_none() {
+                    if (was_hidden || initial) && st.app.job.is_none() {
                         st.app.warmed = false;
                     }
                     st.configured = false;
                     st.frame = false;
                     st.view_closed = false;
-                    let now = Instant::now();
                     if s.recreate_view(&mut st, now, "after capture") {
-                        st.app.ui.reopen(now);
+                        if initial || was_hidden || st.app.ui.closing() {
+                            st.app.ui.reopen(now);
+                        } else if outcome_ready {
+                            st.app.ui.pip_cue = Some((PipCue::Capture, now));
+                        }
                     }
                     return Ok(LoopStep::Continue);
                 }
@@ -591,6 +611,21 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                     st.app.discovery = None;
                     st.app.ui.refreshing = false;
                 }
+                let follow = s.view.is_some()
+                    && st.configured
+                    && !st.app.ui.closing()
+                    && st.app.ui.style.speed > 0.
+                    && !st.pointer_over_panel();
+                if follow != tracking {
+                    tracking = follow;
+                    tracker = if follow { gaze::Tracker::start() } else { None };
+                    st.desktop_gaze = None;
+                }
+                if let Some(ref gaze) = tracker
+                    && gaze.drain(&mut st.desktop_gaze)
+                {
+                    st.layout.request_gaze_frame();
+                }
                 st.tick_background(s.view.is_some(), now);
                 st.render_frame(
                     &mut s.view,
@@ -612,7 +647,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 let Some(guard) = s.queue.prepare_read() else {
                     return Ok(LoopStep::Continue);
                 };
-                let mut fds: [PollFd<'_>; 16] =
+                let mut fds: [PollFd<'_>; 17] =
                     std::array::from_fn(|_| PollFd::new(&s.conn, PollFlags::IN));
                 if blocked {
                     fds[0] = PollFd::new(&s.conn, PollFlags::IN | PollFlags::OUT);
@@ -620,6 +655,7 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 fds[1] = PollFd::new(&ipc_server.listener, PollFlags::IN);
                 let mut nfds = 2usize;
                 for ready in [
+                    st.app.folders.as_ref().map(|w| &w.ready),
                     st.settings.as_ref().map(|w| &w.ready),
                     st.notification.as_ref().map(|w| &w.ready),
                     st.app.saving.as_ref().map(|w| &w.ready),
@@ -633,6 +669,10 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                 .flatten()
                 {
                     fds[nfds] = PollFd::new(ready, PollFlags::IN);
+                    nfds += 1;
+                }
+                if let Some(ref gaze) = tracker {
+                    fds[nfds] = PollFd::new(&gaze.socket, PollFlags::IN);
                     nfds += 1;
                 }
                 if let Some(job) = &st.app.job {
@@ -691,10 +731,15 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
                         configured_anchor(&st.app.config),
                         configured_horizontal_anchor(&st.app.config),
                     );
-                    if next_placement != prev_placement
-                        && let Some(ref v) = s.view
-                    {
-                        v.set_placement(next_placement.0, next_placement.1, next_placement.2);
+                    if next_placement != prev_placement {
+                        st.desktop_gaze = None;
+                        if let Some(ref gaze) = tracker {
+                            gaze.reset();
+                        }
+                        if let Some(ref v) = s.view {
+                            v.set_placement(next_placement.0, next_placement.1, next_placement.2);
+                            st.app.dirty = true;
+                        }
                     }
                 }
                 if s.view.is_none()
@@ -769,12 +814,25 @@ pub fn run(cmd: ipc::Command) -> Result<()> {
 }
 
 impl State {
+    // A Hyprland focus grab can emit a synthetic enter and out-of-panel
+    // motion without a subsequent leave, even when the mouse is far away.
+    fn pointer_over_panel(&self) -> bool {
+        let (x, y) = self.pointer;
+        let b = &self.bounds;
+        x >= b.x && x < b.x + b.w && y >= TOP && y < TOP + b.h
+    }
+
     pub(super) fn reset_pointer_interaction(&mut self) {
         if self.app.ui.selected_text.is_none() {
             self.app.ui.clear_selection();
         }
         self.scroll_accum = 0.;
+        self.saw_value120 = false;
+        self.pending_axis = None;
         self.devices.serial = None;
+        if self.pointer.0 >= 0. && self.app.ui.style.speed > 0. {
+            self.app.dirty = true;
+        }
         self.pointer = (-1., -1.);
         self.pressed_send = None;
         self.pressed_link = None;
@@ -792,6 +850,7 @@ impl State {
         self.frame = false;
         self.frame_gen = self.frame_gen.wrapping_add(1);
         self.focus_gen = self.focus_gen.wrapping_add(1);
+        self.grab_released_while_open = false;
         self.repeat = None;
         self.reset_pointer_interaction();
         self.panel_offset = 0;
@@ -804,6 +863,7 @@ impl State {
                 if self.app.ui.draft.text == text && self.app.ui.draft.range() == range =>
             {
                 self.app.ui.draft.insert("");
+                self.app.ui.sync_send_fill(now);
                 self.app.dirty = true;
             }
             Some(CopyOutcome::Done(Action::Block(idx, code))) => {
@@ -814,6 +874,10 @@ impl State {
                     .get(idx)
                     .filter(|t| t.text == code)
                     .map_or((code, None), |t| (t.text.clone(), t.block_idx));
+                self.app
+                    .ui
+                    .copy_pulse
+                    .trigger(now, 190., self.app.ui.style.speed);
                 self.app.ui.copied_block = Some(live);
                 self.app.ui.copied_block_idx = block_idx;
                 self.app.copied_at = Some(now);
@@ -847,8 +911,24 @@ impl State {
         }
     }
 
+    pub(super) fn on_focus_grab_cleared(&mut self, grab_gen: u64, now: Instant) {
+        if grab_gen == self.focus_gen {
+            self.grab_cleared = true;
+            if self.app.config.close_on_focus_loss {
+                self.dismiss(now);
+            } else {
+                self.grab_released_while_open = true;
+            }
+        }
+    }
+
+    pub(super) fn should_grab_focus(&self, has_focus: bool) -> bool {
+        !has_focus && !self.app.ui.closing() && !self.grab_released_while_open
+    }
+
     fn dismiss(&mut self, now: Instant) {
         self.pending_capture = None;
+        self.grab_released_while_open = false;
         self.capture_cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.app.ui.close(now);
@@ -862,12 +942,14 @@ impl State {
             notification: None,
             pending_notice: None,
             grab_cleared: false,
+            grab_released_while_open: false,
             focus_gen: 0,
             frame_gen: 0,
             devices: Devices::default(),
             layout: Layout::default(),
             bounds: Bounds::new(0., 0.),
             pointer: (-1., -1.),
+            desktop_gaze: None,
             panel_offset: 0,
             pressed_send: None,
             pressed_link: None,
@@ -906,5 +988,28 @@ fn attachment_from_capture(outcome: crate::capture::CaptureOutcome) -> Attachmen
             crate::log::line(&format!("capture: unavailable: {reason}"));
             Attachment::Failed
         }
+    }
+}
+
+#[cfg(test)]
+mod state_reset_tests {
+    use super::*;
+
+    #[test]
+    fn reset_pointer_interaction_clears_axis_state() {
+        let now = Instant::now();
+        let mut st = State::new(Ui::new(
+            configured_style(&crate::config::Config::default()),
+            now,
+        ));
+        st.scroll_accum = 4.5;
+        st.saw_value120 = true;
+        st.pending_axis = Some(15.);
+
+        st.reset_pointer_interaction();
+
+        assert_eq!(st.scroll_accum, 0.);
+        assert!(!st.saw_value120);
+        assert_eq!(st.pending_axis, None);
     }
 }

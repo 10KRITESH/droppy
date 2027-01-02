@@ -23,9 +23,19 @@ fn long_model_header_refits_when_width_or_badge_changes() {
         ui.auto_approve = auto;
         let mut b = Bounds::with_panel_width(1., 1., width);
         b.auto_approve = auto;
-        header(&mut p, &mut f, &ui, &mut b, 1., 1., &mut cache);
+        header(
+            &mut p,
+            &mut f,
+            &ui,
+            &mut b,
+            1.,
+            1.,
+            &mut cache,
+            std::time::Instant::now(),
+            &Default::default(),
+        );
         let hc = cache.as_ref().unwrap();
-        let right = 56. + hc.name_w + hc.effort_w + 31.;
+        let right = super::MODEL_LEFT + hc.name_w + hc.effort_w + super::MODEL_TRAILING;
         let lock = width - 130. - b.badge_width();
         assert!(right <= lock - 10.);
         assert_eq!(b.model_end, Some(right));
@@ -43,7 +53,17 @@ fn short_model_header_sets_tight_model_end() {
     ui.picker.active.effort.clear();
     let mut cache = None;
     let mut b = Bounds::with_panel_width(1., 1., 520.);
-    header(&mut p, &mut f, &ui, &mut b, 1., 1., &mut cache);
+    header(
+        &mut p,
+        &mut f,
+        &ui,
+        &mut b,
+        1.,
+        1.,
+        &mut cache,
+        std::time::Instant::now(),
+        &Default::default(),
+    );
     let end = b.model_end.unwrap();
     assert!(end > 56. && end < 160., "unexpected model_end: {end}");
     assert_eq!(b.hit(b.x + end - 5., TOP + 30.), Hit::Model);
@@ -62,7 +82,7 @@ fn accent_button_uses_configured_blue_with_readable_contrast() {
     ui.insert(now, "hi");
     let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
     let b = Bounds::with_panel_width(1., 1., 520.);
-    send(&mut p, &ui, b, 1.);
+    send(&mut p, &ui, b, 1., now, &Default::default());
     let px = p
         .pixel((b.x + b.w - 34.) as u32, (TOP + b.h - 22.) as u32)
         .unwrap();
@@ -81,7 +101,7 @@ fn accent_button_uses_configured_blue_with_readable_contrast() {
     ab.approval_h = layout.height(false);
     ab.h += ab.approval_h;
     p.fill(tiny_skia::Color::TRANSPARENT);
-    approval(&mut p, &mut f, &ui, &mut ab, 1., &layout);
+    approval(&mut p, &mut f, &ui, &mut ab, 1., &layout, now);
     let (ax, ay, _, ah) = ab.approve_rect.unwrap();
     let apx = p.pixel((ax + 3.) as u32, (ay + ah / 2.) as u32).unwrap();
     assert_eq!([apx.red(), apx.green(), apx.blue()], [210, 90, 40]);
@@ -91,14 +111,35 @@ fn collapsed_header_shows_approval_indicator_dot() {
     use crate::ui::{HEIGHT, Style, WIDTH};
     let data = crate::font::load().unwrap();
     let mut f = Font::new(&data).unwrap();
-    let mut ui = Ui::new(Style::load(), std::time::Instant::now());
+    let now = std::time::Instant::now();
+    let mut ui = Ui::new(Style::load(), now);
     let mut cache = None;
     let mut b = Bounds::with_panel_width(1., 0., 520.);
     let mut p_idle = Pixmap::new(WIDTH, HEIGHT).unwrap();
-    header(&mut p_idle, &mut f, &ui, &mut b, 1., 0., &mut cache);
+    header(
+        &mut p_idle,
+        &mut f,
+        &ui,
+        &mut b,
+        1.,
+        0.,
+        &mut cache,
+        now,
+        &Default::default(),
+    );
     ui.set_approval_prompt("Run command".into(), "ls".into(), None);
     let mut p_pending = Pixmap::new(WIDTH, HEIGHT).unwrap();
-    header(&mut p_pending, &mut f, &ui, &mut b, 1., 0., &mut cache);
+    header(
+        &mut p_pending,
+        &mut f,
+        &ui,
+        &mut b,
+        1.,
+        0.,
+        &mut cache,
+        now,
+        &Default::default(),
+    );
     let px = (b.x + b.w - 95.) as u32;
     let py = (TOP + 30.) as u32;
     assert_ne!(p_idle.pixel(px, py), p_pending.pixel(px, py));
@@ -109,15 +150,36 @@ fn approval_always_hint_and_attachment_clear_rect() {
     use crate::ui::{Attachment, HEIGHT, Style, WIDTH};
     let data = crate::font::load().unwrap();
     let mut f = Font::new(&data).unwrap();
-    let mut ui = Ui::new(Style::load(), std::time::Instant::now());
+    let now = std::time::Instant::now();
+    let mut ui = Ui::new(Style::load(), now);
     ui.set_approval_prompt("Run command".into(), "ls".into(), None);
     let mut cache = None;
     let mut b = Bounds::with_panel_width(1., 1., 520.);
     let mut p_default = Pixmap::new(WIDTH, HEIGHT).unwrap();
-    header(&mut p_default, &mut f, &ui, &mut b, 1., 1., &mut cache);
+    header(
+        &mut p_default,
+        &mut f,
+        &ui,
+        &mut b,
+        1.,
+        1.,
+        &mut cache,
+        now,
+        &Default::default(),
+    );
     ui.hover = Hit::ApproveAlways;
     let mut p_hint = Pixmap::new(WIDTH, HEIGHT).unwrap();
-    header(&mut p_hint, &mut f, &ui, &mut b, 1., 1., &mut cache);
+    header(
+        &mut p_hint,
+        &mut f,
+        &ui,
+        &mut b,
+        1.,
+        1.,
+        &mut cache,
+        now,
+        &Default::default(),
+    );
     assert_ne!(p_default.data(), p_hint.data());
 
     ui.chat.approval = None;
@@ -127,7 +189,7 @@ fn approval_always_hint_and_attachment_clear_rect() {
     cb.chip_h = 42.;
     cb.h += 42.;
     let mut p_chip = Pixmap::new(WIDTH, HEIGHT).unwrap();
-    attachment_chip(&mut p_chip, &mut f, &ui, &mut cb, 1.);
+    attachment_chip(&mut p_chip, &mut f, &ui, &mut cb, 1., now);
     let (rx, ry, rw, rh) = cb.chip_rect.unwrap();
     let (cx, cy, cw, ch) = cb.chip_clear_rect.unwrap();
     assert!(cw < rw / 3.);
@@ -278,12 +340,54 @@ fn sandbox_consequence_fits_the_narrowest_header() {
         for width in [420., 520., 580.] {
             let mut b = Bounds::with_panel_width(1., 1., width);
             b.auto_approve = auto;
-            let available = width - 56. - 92. - b.badge_width() - 38. - 10.;
+            let available = b.safety_geometry().2 - b.x - super::MODEL_LEFT - 10.;
             let hint = super::sandbox_hint(&ui, available);
             assert!(
                 text_width(&mut f, hint, super::FONT_SMALL) <= available,
                 "{hint} in {available}"
             );
         }
+    }
+}
+
+#[test]
+fn helium_and_effort_fit_beside_pip_at_every_width() {
+    use crate::ui::{HEIGHT, Style, WIDTH};
+    let data = crate::font::load().unwrap();
+    let mut f = Font::new(&data).unwrap();
+    let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    let now = std::time::Instant::now();
+    let mut ui = Ui::new(Style::test_default(), now);
+    ui.picker.active.family = "Helium".into();
+    ui.picker.active.effort = "Low".into();
+    let mut cache = None;
+    for width in [420., 520., 580.] {
+        ui.style.panel_width = width;
+        let mut b = Bounds::with_panel_width(1., 1., width);
+        header(
+            &mut p,
+            &mut f,
+            &ui,
+            &mut b,
+            1.,
+            1.,
+            &mut cache,
+            now,
+            &Default::default(),
+        );
+        let label = cache.as_ref().unwrap();
+        assert_eq!(label.name, "Helium");
+        assert_eq!(label.effort_label, "Low");
+        let (x, y) = b.header_center();
+        assert_eq!(b.hit(x, y), Hit::Pip);
+        assert_eq!(b.hit(b.x + super::MODEL_LEFT, y), Hit::Model);
+        assert_eq!(
+            b.hit(
+                b.x + super::MODEL_LEFT + label.name_w + super::EFFORT_GAP,
+                y
+            ),
+            Hit::Model
+        );
+        assert!(b.x + b.model_end.unwrap() <= b.safety_geometry().2 - 10.);
     }
 }

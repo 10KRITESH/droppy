@@ -162,7 +162,7 @@ impl Layout {
             .skip(lo.block)
             .take_while(|(i, _)| *i <= hi.block)
         {
-            if matches!(block.kind, Kind::CopyButton | Kind::Waiting) {
+            if matches!(block.kind, Kind::CopyButton | Kind::Waiting | Kind::Steps) {
                 continue;
             }
             let start = if idx == lo.block { lo.row } else { 0 };
@@ -212,17 +212,25 @@ impl Layout {
                     usize::MAX
                 };
                 let mut offset = 0;
+                let mut last_col: Option<usize> = None;
+                let is_grid_table = block.table.as_ref().is_some_and(|t| !t.stacked);
                 for (k, piece) in row.iter().enumerate() {
                     let a = from.saturating_sub(offset).min(piece.text.len());
                     let b = to.saturating_sub(offset).min(piece.text.len());
                     if a < b
                         && let Some(text) = piece.text.get(a..b)
                     {
-                        if k > 0
-                            && from < offset
-                            && block.table.as_ref().is_some_and(|t| !t.stacked)
-                        {
-                            out.push('\t')
+                        if is_grid_table {
+                            if let Some(col) = piece.col {
+                                if let Some(prev) = last_col
+                                    && col > prev
+                                {
+                                    out.extend(std::iter::repeat_n('\t', col - prev));
+                                }
+                                last_col = Some(col);
+                            } else if k > 0 && from < offset {
+                                out.push('\t');
+                            }
                         }
                         out.push_str(text);
                     }
@@ -395,5 +403,82 @@ mod tests {
             layout.selected_text(ends(&layout, 1)),
             "City\tRegion\nOslo\tEurope"
         );
+    }
+
+    #[test]
+    fn grid_table_selection_preserves_tab_separators_for_empty_cells() {
+        let data = crate::font::load().unwrap();
+        let mut f = Font::new(&data).unwrap();
+        let now = Instant::now();
+        let mut style = Style::test_default();
+        style.speed = 0.;
+        style.panel_width = 420.;
+        let mut ui = Ui::new(style, now);
+        ui.insert(now, "Table");
+        ui.submitted(now);
+        ui.answered("| A | B | C |\n|---|---|---|\n| 1 | | 3 |".into(), false);
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut layout = Layout::default();
+        layout.draw(&mut canvas, &mut f, &ui, now);
+        assert_eq!(layout.selected_text(ends(&layout, 1)), "A\tB\tC\n1\t\t3");
+    }
+
+    #[test]
+    fn selecting_across_steps_block_preserves_surrounding_text() {
+        use super::super::blocks::{Block, SpanPiece, StepsMeta};
+        use crate::format::SpanStyle;
+
+        let text_block = |text: &str| Block {
+            kind: Kind::Answer,
+            rows: vec![vec![SpanPiece {
+                text: text.into(),
+                wrap_spaces: None,
+                col: None,
+                style: SpanStyle::Normal,
+                url: None,
+                x: 0.,
+                w: 0.,
+            }]],
+            row_quotes: Vec::new(),
+            table: None,
+            steps: None,
+            code_lines: Vec::new(),
+            code_lang: None,
+            raw_text: None,
+            submitted_at: None,
+            width: 100.,
+            top: 0.,
+        };
+        let steps_block = Block::from_steps(
+            StepsMeta {
+                turn_index: 0,
+                expanded: false,
+                running: false,
+                awaiting_approval: false,
+                total_ms: 10,
+                has_failed: false,
+                has_cancelled: false,
+                arrived_at: None,
+                collapsed_at: None,
+                rows: Vec::new(),
+            },
+            0.,
+            100.,
+        );
+        let layout = Layout {
+            blocks: vec![text_block("before"), steps_block, text_block("after")],
+            ..Default::default()
+        };
+        let start = SelectionPoint {
+            block: 0,
+            row: 0,
+            byte: 0,
+        };
+        let end = SelectionPoint {
+            block: 2,
+            row: 0,
+            byte: "after".len(),
+        };
+        assert_eq!(layout.selected_text((start, end)), "before\nafter");
     }
 }

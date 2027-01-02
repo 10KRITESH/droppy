@@ -29,6 +29,7 @@ struct ShellKey {
     inner_border_opacity: u32,
     border_width: u32,
     sheen: u32,
+    optical_intensity: u32,
     composer_fill: u32,
 }
 
@@ -54,11 +55,14 @@ pub fn draw(
     expand: f32,
     cache: &mut Option<ShellCache>,
 ) {
+    let show_c = show.clamp(0., 1.);
+    let expand_c = expand.clamp(0., 1.);
+    let settled_open = (show - 1.).abs() < 0.002 && (expand - 1.).abs() < 0.002;
     let rect = Damage::from_bounds(b);
     let key = ShellKey {
         // At rest the composer background never overlaps the header or
         // transcript. Cache it with the shell, leaving controls and text live.
-        well_height: if show == 1. && expand == 1. && !b.menu && !b.quick_menu {
+        well_height: if settled_open && !b.menu && !b.quick_menu {
             b.field_h as u32
         } else {
             0
@@ -66,8 +70,8 @@ pub fn draw(
         w: b.w as u32,
         h: b.h as u32,
         x: b.x as u32,
-        show: (show * 1000.).round() as u32,
-        expand: (expand * 1000.).round() as u32,
+        show: (show_c * 1000.).round() as u32,
+        expand: (expand_c * 1000.).round() as u32,
         surface: s.surface,
         ink: s.ink,
         blue: s.blue,
@@ -75,6 +79,8 @@ pub fn draw(
         material: s.material,
         opacity: if s.material == Some(Material::Solid) {
             100
+        } else if b.menu || b.quick_menu {
+            s.opacity.max(72)
         } else {
             s.opacity
         },
@@ -83,6 +89,7 @@ pub fn draw(
         border_opacity: (s.border_opacity.clamp(0., 1.) * 1000.).round() as u32,
         inner_border_opacity: (s.inner_border_opacity.clamp(0., 1.) * 1000.).round() as u32,
         border_width: (s.border_width * 10.).round() as u32,
+        optical_intensity: (s.optical_intensity * 100.).round() as u32,
         sheen: (s.sheen.clamp(0., 1.) * 1000.).round() as u32,
         composer_fill: (s.composer_fill.clamp(0., 1.) * 1000.).round() as u32,
     };
@@ -103,10 +110,20 @@ pub fn draw(
     for row in &mut rows[rect.y as usize..(rect.y + rect.h) as usize] {
         row[rect.x as usize..(rect.x + rect.w) as usize].fill(PremultipliedColorU8::TRANSPARENT);
     }
-    let r = (b.h / 2.)
-        .min(s.corner_radius - expand * EXPANDED_RADIUS_REDUCTION)
+    let pill_r = b.h / 2.;
+    let panel_r = pill_r
+        .min(s.corner_radius - expand_c * EXPANDED_RADIUS_REDUCTION)
         .max(tokens::RADIUS_LG);
-    let a = (show * 2.4).min(1.);
+    let morph_t = crate::motion::Ease::OutCubic.apply(expand_c * show_c);
+    let r = crate::motion::lerp(pill_r, panel_r, morph_t)
+        .min(pill_r)
+        .max(tokens::RADIUS_LG.min(pill_r));
+    let a = (show_c * 2.2).clamp(0., 1.);
+    let emerge_lift = if show_c > 0. && show_c < 1. {
+        (1. - crate::motion::Ease::OutCubic.apply(show_c)) * 0.14
+    } else {
+        0.
+    };
     let alpha_scale = key.opacity as f32 / 100.;
     let first = (b.x as usize).saturating_sub(SHADOW_EXTENT);
     let end = ((b.x + b.w) as usize + SHADOW_EXTENT).min(WIDTH as usize);
@@ -119,6 +136,9 @@ pub fn draw(
         // full-perimeter inner edge fade (no harsh top white bar), and a
         // delicate hairline rim controlled smoothly by `border_opacity`.
         let border_scale = s.border_opacity.clamp(0., 1.);
+        let optical = s.optical_intensity;
+        let edge_light = optical * (border_scale / 0.34).min(1.);
+
         let half_w = b.w / 2.;
         let half_h = b.h / 2.;
         let hx = (half_w - r).max(0.);
@@ -139,9 +159,12 @@ pub fn draw(
                 let sd = (dx * dx + sy * sy).sqrt() - r;
                 let shade = (1. - sd / SHADOW_EXTENT as f32).clamp(0., 1.);
 
-                // Subtle neutral diagonal light falloff controlled by `sheen`.
+                // Subtle neutral diagonal light falloff controlled by `sheen`,
+                // with a gentle lift while emerging on summon (#01).
                 let tl = ((1. - u) * (1. - t)).clamp(0., 1.).powi(2);
-                let mut rgb = mix(base, [255, 255, 255], tl * 0.12 * s.sheen.clamp(0., 1.));
+                let sheen_w = (tl * 0.12 * s.sheen.clamp(0., 1.) + emerge_lift * (1. - t).powi(2))
+                    .clamp(0., 1.);
+                let mut rgb = mix(base, [255, 255, 255], sheen_w);
 
                 // Soft full-perimeter inner edge glow (no abrupt top strip).
                 let bevel = if d < -0.5 && d > -7.5 {
@@ -159,12 +182,29 @@ pub fn draw(
                 let border = (rim_w - 0.35 + d).clamp(0., 1.) * border_scale;
                 let border_strength = (0.20 + 0.14 * (1. - t).powi(2)).clamp(0., 0.36);
                 let rim = mix(rgb, [255, 255, 255], border_strength);
-                let fill = cover * (alpha_scale + (1. - alpha_scale) * (border * 0.55));
-                let opacity = (a
-                    * (fill + (1. - cover) * (SHADOW_ALPHA + 0.04) * s.shadow * shade * shade))
-                    .clamp(0., 1.);
+                let mut fill = cover * (alpha_scale + (1. - alpha_scale) * (border * 0.55));
+                let mut out_rgb = mix(rgb, rim, border);
+                // Keep highlights static and confined to the curved perimeter.
+                // Composite above the translucent base so highlights remain
+                // visible even when the glass itself is almost clear.
+                if edge_light > 0. && cover > 0. && d > -7. {
+                    let diagonal = (0.56 * u + 0.44 * t).clamp(0., 1.);
+                    let corner = (1. - diagonal * 5.).max(0.).powi(2) * 0.52
+                        + ((diagonal - 0.74) / 0.26).max(0.).powi(2) * 0.78;
+                    let lip = (d + rim_w + 0.45).clamp(0., 1.);
+                    let soft = (1. + d / 7.).clamp(0., 1.).powi(3);
+                    let light = edge_light
+                        * cover
+                        * (lip * (corner + 0.19 * (1. - t).powi(4))
+                            + soft * (0.07 * (1. - t) + 0.05 * corner));
+                    fill += (1. - fill) * light;
+                    out_rgb = mix(out_rgb, [255; 3], light / fill.max(0.001));
+                }
+                // Separate contact and diffuse shadows within the damage margin.
+                let shade_alpha = (SHADOW_ALPHA + 0.04) * s.shadow * shade * shade
+                    + optical * s.shadow * (0.36 * shade + 0.20 * shade.powi(4));
+                let opacity = (a * (fill + (1. - cover) * shade_alpha)).clamp(0., 1.);
                 let alpha = (opacity * 255.) as u8;
-                let out_rgb = mix(rgb, rim, border);
                 let ch = |k: usize| ((out_rgb[k] as f32 * fill * a) as u8).min(alpha);
                 *dst = PremultipliedColorU8::from_rgba(ch(0), ch(1), ch(2), alpha)
                     .unwrap_or(PremultipliedColorU8::TRANSPARENT);
@@ -197,12 +237,14 @@ pub fn draw(
             let dy = ((v - b.h / 2.).abs() - hy).max(0.);
             let sy = ((v - b.h / 2. - SHADOW_OFFSET_Y as f32).abs() - hy).max(0.);
             let border_scale = s.border_opacity.clamp(0., 1.);
+            let rim_w = s.border_width.clamp(0.5, 2.0);
+
             let pixel = |dx: f32| {
                 let d = (dx * dx + dy * dy).sqrt() - r;
                 let cover = (0.5 - d).clamp(0., 1.);
                 let shade =
                     (1. - ((dx * dx + sy * sy).sqrt() - r) / SHADOW_EXTENT as f32).clamp(0., 1.);
-                let border = (tokens::RULE + 0.5 + d).clamp(0., 1.) * border_scale;
+                let border = (rim_w + 0.5 + d).clamp(0., 1.) * border_scale;
                 let fill = cover * (alpha_scale + (1. - alpha_scale) * border);
                 let opacity = (a * (fill + (1. - cover) * SHADOW_ALPHA * s.shadow * shade * shade))
                     .clamp(0., 1.);
@@ -348,6 +390,45 @@ mod tests {
     }
 
     #[test]
+    fn optical_edges_invalidate_cache_and_preserve_the_center() {
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut cache = None;
+        let mut b = Bounds::new(1., 1.);
+        b.h = 235.;
+        let mut render = |material, high_contrast, optical_intensity| {
+            let s = Style::test_default().with_appearance(&Appearance {
+                material,
+                high_contrast,
+                optical_intensity,
+                opacity: 24,
+                border_opacity: 34,
+                ..Default::default()
+            });
+            draw(&mut canvas, b, &s, 1., 1., &mut cache);
+            canvas.clone()
+        };
+        let plain = render(Material::Liquid, false, 0);
+        let optical = render(Material::Liquid, false, 100);
+        let center = |p: &Pixmap| p.pixel(WIDTH / 2, TOP as u32 + 75).unwrap();
+        assert_eq!(center(&plain).alpha(), 61);
+        assert_eq!(center(&optical), center(&plain));
+        assert_eq!(center(&render(Material::Liquid, false, 50)), center(&plain));
+        let rim = |p: &Pixmap| p.pixel(b.x as u32 + 40, TOP as u32).unwrap().alpha();
+        assert!(rim(&optical) > rim(&plain));
+        assert_eq!(plain.data(), render(Material::Liquid, false, 0).data());
+        for (material, hc) in [
+            (Material::Liquid, true),
+            (Material::Smoke, false),
+            (Material::Solid, false),
+        ] {
+            assert_eq!(
+                render(material, hc, 0).data(),
+                render(material, hc, 100).data()
+            );
+        }
+    }
+
+    #[test]
     fn cached_shell_keeps_configured_opacity_during_approvals() {
         let mut style = Style::load();
         let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
@@ -467,5 +548,36 @@ mod tests {
         let none_key = cache.as_ref().unwrap().key;
         assert_ne!(with_key, none_key);
         assert_eq!(none_key.border_opacity, 0);
+    }
+
+    #[test]
+    fn border_width_updates_outer_rim_for_non_liquid_and_high_contrast() {
+        let bounds = Bounds::new(1., 1.);
+        let mut canvas = Pixmap::new(WIDTH, HEIGHT).unwrap();
+        let mut cache = None;
+
+        for (material, high_contrast) in [
+            (Material::Frost, false),
+            (Material::Solid, false),
+            (Material::Liquid, true),
+        ] {
+            let mut render = |border_width| {
+                let s = Style::test_default().with_appearance(&Appearance {
+                    material,
+                    high_contrast,
+                    border_opacity: 100,
+                    border_width,
+                    ..Default::default()
+                });
+                draw(&mut canvas, bounds, &s, 1., 1., &mut cache);
+                canvas.pixel(WIDTH / 2, TOP as u32 + 1).unwrap()
+            };
+            let thin = render(crate::config::MIN_BORDER_WIDTH);
+            let thick = render(crate::config::MAX_BORDER_WIDTH);
+            assert_ne!(
+                thin, thick,
+                "expected border_width to change outer rim for {material:?} hc={high_contrast}"
+            );
+        }
     }
 }

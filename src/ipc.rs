@@ -49,6 +49,8 @@ pub enum Reply {
         sandbox: Option<bool>,
         #[serde(default)]
         active_grants: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pi_tools: Option<Vec<String>>,
     },
 }
 
@@ -365,6 +367,7 @@ mod tests {
                     auto_approve: false,
                     sandbox: Some(false),
                     active_grants: 0,
+                    pi_tools: None,
                 }
             });
             if !received.is_empty() {

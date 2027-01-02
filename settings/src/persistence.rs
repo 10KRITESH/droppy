@@ -104,7 +104,8 @@ fn apply_changes(doc: &mut dyn TableLike, before: &dyn TableLike, after: &dyn Ta
     }
     for (key, value) in after.iter() {
         let old = before.get(key);
-        if old.is_some_and(|item| item.to_string() == value.to_string()) {
+        // Display for a TOML table omits nested tables. Compare their fields recursively.
+        if !value.is_table() && old.is_some_and(|item| item.to_string() == value.to_string()) {
             continue;
         }
         if let Some(dest) = doc.get_mut(key) {
@@ -346,6 +347,36 @@ mod tests {
     use super::*;
     use crate::config::{Appearance, AppearancePreset, Material, PromptAttach, QuickPrompt};
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn pi_local_changes_round_trip_without_touching_standard_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for original in [
+            "[provider]\nactive='pi'\nmodel='other/model' # keep\n",
+            "provider={active='pi',model='other/model'} # keep\n",
+        ] {
+            fs::write(&path, original).unwrap();
+            let before = Config::parse(original).unwrap();
+            let mut next = before.clone();
+            next.provider.pi_local = Some(crate::config::PiLocal {
+                model: "qwen3.5:4b".into(),
+                ..Default::default()
+            });
+            next.save_to(&before, &path).unwrap();
+            let mut changed = next.clone();
+            changed.provider.pi_local.as_mut().unwrap().temperature = 3;
+            changed.provider.pi_project = Some(dir.path().display().to_string());
+            changed.provider.pi_files_only = true;
+            changed.provider.pi_web = true;
+            changed.provider.pi_desktop = true;
+            changed.save_to(&next, &path).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains("# keep"));
+            assert_eq!(Config::parse(&text).unwrap(), changed);
+            before.save_to(&changed, &path).unwrap();
+        }
+    }
 
     #[test]
     fn saves_privately_and_respects_limit_after_adding_defaults() {

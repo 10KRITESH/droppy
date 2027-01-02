@@ -35,6 +35,14 @@ impl Context {
             question[..question.floor_char_boundary(question.len().min(512))].to_owned(),
         );
         if self.turns >= LIMIT || self.bytes >= MAX_BYTES {
+            self.rotate();
+        }
+    }
+
+    // Only completed questions enter recent. Repeated stops before the next
+    // completion must retain an existing handoff, never the stopped prompt.
+    pub fn rotate(&mut self) {
+        if !self.recent.is_empty() {
             self.pending = match serde_json::to_string(&self.recent) {
                 Ok(notes) => Some(notes),
                 Err(e) => {

@@ -15,10 +15,10 @@ default = []
 devtools = []
 
 [dev-dependencies]
-tempfile = "3"
 proptest = "1"
 
 [dependencies]
+tempfile = "3"
 zeroize="1"
 anyhow = "1"
 wayland-client = "0.31"

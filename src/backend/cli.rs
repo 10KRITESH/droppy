@@ -142,10 +142,6 @@ pub(crate) fn build_command(
     Ok(cmd)
 }
 
-fn sanitize_err(s: &str) -> String {
-    sanitize_err_with_secret(s, None)
-}
-
 fn sanitize_err_with_secret(s: &str, secret: Option<&str>) -> String {
     crate::policy::redact_and_sanitize_error(s, secret, crate::policy::MAX_ERROR_CHARS)
 }
@@ -172,24 +168,9 @@ pub(crate) fn compact_tool_target(raw: &str, max_chars: usize) -> String {
 
 fn tool_info_from_json(name: &str, val: &Value) -> Option<crate::agy::ToolInfo> {
     let n = name.trim();
-    let lower = n.to_ascii_lowercase();
-    let verb = if lower.contains("read") || lower.contains("view") {
-        "Read"
-    } else if lower.contains("edit") || lower.contains("replace") {
-        "Edited"
-    } else if lower.contains("write") || lower.contains("create") {
-        "Wrote"
-    } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
-        "Searched"
-    } else if lower.contains("command") || lower.contains("bash") || lower.contains("shell") {
-        "Ran"
-    } else if lower.contains("fetch") || lower.contains("url") {
-        "Fetched"
-    } else if lower.is_empty() {
+    if n.is_empty() {
         return None;
-    } else {
-        "Used"
-    };
+    }
     let raw_target = val
         .pointer("/part/state/input/command")
         .or_else(|| val.pointer("/part/state/input/filePath"))
@@ -205,10 +186,52 @@ fn tool_info_from_json(name: &str, val: &Value) -> Option<crate::agy::ToolInfo> 
         .or_else(|| val.pointer("/input/query"))
         .or_else(|| val.pointer("/input/pattern"))
         .and_then(Value::as_str)?;
+    let (human_verb, human_target) = crate::agy::humanize_tool_label(name, raw_target);
+    let raw_command = if !name.is_empty() {
+        format!("{name} {raw_target}")
+            .trim()
+            .chars()
+            .take(160)
+            .collect()
+    } else {
+        raw_target.chars().take(160).collect()
+    };
     Some(crate::agy::ToolInfo {
-        verb: verb.into(),
-        target: compact_tool_target(raw_target, 48),
+        verb: human_verb,
+        target: compact_tool_target(&human_target, 48),
+        raw_command,
+        args_preview: val.to_string().chars().take(200).collect(),
     })
+}
+
+fn opencode_tool_failed(val: &Value) -> bool {
+    let status = val
+        .pointer("/part/state/status")
+        .or_else(|| val.pointer("/state/status"))
+        .and_then(Value::as_str);
+    if matches!(status, Some("error" | "failed")) {
+        return true;
+    }
+    val.pointer("/part/state/metadata/exit")
+        .or_else(|| val.pointer("/part/state/exit_code"))
+        .or_else(|| val.pointer("/state/metadata/exit"))
+        .or_else(|| val.pointer("/state/exit_code"))
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+}
+
+fn codex_item_failed(val: &Value) -> bool {
+    if val
+        .pointer("/item/exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+    {
+        return true;
+    }
+    matches!(
+        val.pointer("/item/status").and_then(Value::as_str),
+        Some("failed" | "error")
+    )
 }
 
 fn parse_opencode_line_redacted(line: &str, secret: Option<&str>) -> Vec<Event> {
@@ -251,6 +274,9 @@ fn parse_opencode_line_redacted(line: &str, secret: Option<&str>) -> Vec<Event> 
             if let Some(info) = tool_info_from_json(name, &val) {
                 out.push(Event::ToolInfo(info));
             }
+            if opencode_tool_failed(&val) {
+                out.push(Event::ToolFailed);
+            }
         }
         "error" => {
             let msg = val
@@ -272,7 +298,7 @@ pub(crate) fn parse_opencode_line(line: &str) -> Vec<Event> {
     parse_opencode_line_redacted(line, None)
 }
 
-pub(crate) fn parse_codex_line(line: &str) -> Vec<Event> {
+fn parse_codex_line_redacted(line: &str, secret: Option<&str>) -> Vec<Event> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
         return Vec::new();
@@ -307,8 +333,10 @@ pub(crate) fn parse_codex_line(line: &str) -> Vec<Event> {
                         out.push(Event::Delta(text.to_owned()));
                     }
                 }
-                "command_execution" | "mcp_tool_call" | "file_change" => {
-                    out.push(Event::Tool);
+                "command_execution" | "mcp_tool_call" | "file_change"
+                    if codex_item_failed(&val) =>
+                {
+                    out.push(Event::ToolFailed);
                 }
                 _ => {}
             }
@@ -319,7 +347,7 @@ pub(crate) fn parse_codex_line(line: &str) -> Vec<Event> {
                 .or_else(|| val.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("Codex turn failed");
-            out.push(Event::Failed(sanitize_err(msg)));
+            out.push(Event::Failed(sanitize_err_with_secret(msg, secret)));
         }
         "error" => {
             let msg = val
@@ -327,12 +355,17 @@ pub(crate) fn parse_codex_line(line: &str) -> Vec<Event> {
                 .or_else(|| val.pointer("/error/message"))
                 .and_then(Value::as_str)
                 .unwrap_or("Codex error");
-            out.push(Event::Failed(sanitize_err(msg)));
+            out.push(Event::Failed(sanitize_err_with_secret(msg, secret)));
         }
         "turn.completed" => out.push(Event::Done),
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn parse_codex_line(line: &str) -> Vec<Event> {
+    parse_codex_line_redacted(line, None)
 }
 
 #[derive(Default)]
@@ -341,7 +374,11 @@ struct ClaudeOutput {
     streamed: bool,
 }
 
-fn parse_claude_line(line: &str, state: &mut ClaudeOutput) -> Vec<Event> {
+fn parse_claude_line_redacted(
+    line: &str,
+    state: &mut ClaudeOutput,
+    secret: Option<&str>,
+) -> Vec<Event> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
         return Vec::new();
@@ -377,6 +414,17 @@ fn parse_claude_line(line: &str, state: &mut ClaudeOutput) -> Vec<Event> {
                 }
             }
         }
+        "user" => {
+            if let Some(blocks) = val.pointer("/message/content").and_then(Value::as_array) {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                        && block.get("is_error").and_then(Value::as_bool) == Some(true)
+                    {
+                        out.push(Event::ToolFailed);
+                    }
+                }
+            }
+        }
         "stream_event" => {
             if let Some(text) = val.pointer("/event/delta/text").and_then(Value::as_str)
                 && !text.is_empty()
@@ -401,7 +449,7 @@ fn parse_claude_line(line: &str, state: &mut ClaudeOutput) -> Vec<Event> {
                     .or_else(|| val.get("error"))
                     .and_then(Value::as_str)
                     .unwrap_or("Claude error");
-                out.push(Event::Failed(sanitize_err(msg)));
+                out.push(Event::Failed(sanitize_err_with_secret(msg, secret)));
             } else {
                 if !state.saw_text
                     && let Some(text) = val.get("result").and_then(Value::as_str)
@@ -416,6 +464,11 @@ fn parse_claude_line(line: &str, state: &mut ClaudeOutput) -> Vec<Event> {
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+fn parse_claude_line(line: &str, state: &mut ClaudeOutput) -> Vec<Event> {
+    parse_claude_line_redacted(line, state, None)
 }
 
 fn write_prompt_stdin(
@@ -516,8 +569,8 @@ pub(crate) fn stream_turn(
     let mut handle_line = |raw_line: &str| -> bool {
         let parsed = match provider.active {
             ProviderKind::OpenCode => parse_opencode_line_redacted(raw_line, secret),
-            ProviderKind::Codex => parse_codex_line(raw_line),
-            ProviderKind::Claude => parse_claude_line(raw_line, &mut claude),
+            ProviderKind::Codex => parse_codex_line_redacted(raw_line, secret),
+            ProviderKind::Claude => parse_claude_line_redacted(raw_line, &mut claude, secret),
             _ => Vec::new(),
         };
         for ev in parsed {
@@ -787,9 +840,9 @@ mod tests {
             ),
             vec![Event::Delta("Done text".into())]
         );
-        assert_eq!(
-            parse_codex_line(r#"{"type":"item.completed","item":{"type":"command_execution"}}"#),
-            vec![Event::Tool]
+        assert!(
+            parse_codex_line(r#"{"type":"item.completed","item":{"type":"command_execution"}}"#)
+                .is_empty()
         );
         assert_eq!(
             parse_codex_line(r#"{"type":"turn.failed","error":{"message":"quota"}}"#),
@@ -915,5 +968,103 @@ mod tests {
             }
             other => panic!("unexpected events: {other:?}"),
         }
+    }
+
+    #[test]
+    fn codex_error_redacts_fallback_secret_before_truncation() {
+        let key = "sk-codex-secret-0123456789-abcdef";
+        let pad = "a".repeat(crate::policy::MAX_ERROR_CHARS - 8);
+        let line = serde_json::json!({
+            "type": "turn.failed",
+            "error": { "message": format!("{pad}{key}") }
+        })
+        .to_string();
+        let evs = parse_codex_line_redacted(&line, Some(key));
+        match evs.as_slice() {
+            [Event::Failed(msg)] => {
+                assert!(!msg.contains("sk-codex"), "{msg}");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn claude_error_redacts_fallback_secret_before_truncation() {
+        let key = "sk-claude-secret-0123456789-abcdef";
+        let pad = "a".repeat(crate::policy::MAX_ERROR_CHARS - 8);
+        let line = serde_json::json!({
+            "type": "result",
+            "is_error": true,
+            "result": format!("{pad}{key}")
+        })
+        .to_string();
+        let mut state = ClaudeOutput::default();
+        let evs = parse_claude_line_redacted(&line, &mut state, Some(key));
+        match evs.as_slice() {
+            [Event::Failed(msg)] => {
+                assert!(!msg.contains("sk-claude"), "{msg}");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_failures_emit_tool_failed_event() {
+        // Codex: item.completed never emits Event::Tool; non-zero exit or failed status emits ToolFailed.
+        assert!(
+            parse_codex_line(
+                r#"{"type":"item.completed","item":{"type":"command_execution","exit_code":0}}"#
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            parse_codex_line(
+                r#"{"type":"item.completed","item":{"type":"command_execution","exit_code":1}}"#
+            ),
+            vec![Event::ToolFailed]
+        );
+        assert_eq!(
+            parse_codex_line(
+                r#"{"type":"item.completed","item":{"type":"mcp_tool_call","status":"failed"}}"#
+            ),
+            vec![Event::ToolFailed]
+        );
+
+        // Claude: user tool_result with is_error: true emits ToolFailed; false does not.
+        let mut state = ClaudeOutput::default();
+        assert!(
+            parse_claude_line(
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","is_error":false,"content":"ok"}]}}"#,
+                &mut state
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            parse_claude_line(
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"boom"}]}}"#,
+                &mut state
+            ),
+            vec![Event::ToolFailed]
+        );
+
+        // OpenCode: tool_use with state.status error or non-zero exit code emits ToolFailed.
+        assert_eq!(
+            parse_opencode_line(
+                r#"{"type":"tool_use","part":{"tool":"bash","state":{"status":"completed","metadata":{"exit":0}}}}"#
+            ),
+            vec![Event::Tool]
+        );
+        assert_eq!(
+            parse_opencode_line(
+                r#"{"type":"tool_use","part":{"tool":"bash","state":{"status":"error"}}}"#
+            ),
+            vec![Event::Tool, Event::ToolFailed]
+        );
+        assert_eq!(
+            parse_opencode_line(
+                r#"{"type":"tool","part":{"tool":"bash","state":{"status":"completed","metadata":{"exit":2}}}}"#
+            ),
+            vec![Event::Tool, Event::ToolFailed]
+        );
     }
 }

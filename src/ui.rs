@@ -51,6 +51,7 @@ pub fn parse_hex_color(raw: &str, default: u32) -> [u8; 3] {
 
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Hit {
+    Pip,
     #[default]
     None,
     Expand,
@@ -75,6 +76,7 @@ pub enum Hit {
     ToggleSteps(usize),
     Transcript,
     Model,
+    PiTools,
     QuickPrompt(usize),
     Family(usize),
     Level(usize),
@@ -92,6 +94,7 @@ pub struct Bounds {
     pub selection_bar: Option<(f32, f32, f32, f32)>,
     pub chip_rect: Option<(f32, f32, f32, f32)>,
     pub chip_clear_rect: Option<(f32, f32, f32, f32)>,
+    pub pi_button: Option<(f32, f32)>,
     pub model_end: Option<f32>,
     pub approval_h: f32,
     pub approval_id: Option<u64>,
@@ -123,9 +126,9 @@ impl Bounds {
         use tokens::{COMPACT_H, COMPACT_W, FIELD_H, PANEL_INSET, RULE};
         let target_w = tokens::panel_width(panel_width);
         let w = ((COMPACT_W + (target_w - COMPACT_W) * expand) * (0.25 + 0.75 * show)).round();
-        // Header divider ends at 56 + RULE (57). Give the composer well symmetric
+        // Give the composer well symmetric
         // PANEL_INSET padding above and below so it centers cleanly when empty.
-        let expanded_extra = FIELD_H + 2. * PANEL_INSET + (56. + RULE - COMPACT_H);
+        let expanded_extra = FIELD_H + 2. * PANEL_INSET + (tokens::HEADER_H + RULE - COMPACT_H);
         let h = ((COMPACT_H + expanded_extra * expand) * (0.38 + 0.62 * show)).round();
         Self {
             x: ((WIDTH as f32 - w) / 2.).round(),
@@ -137,6 +140,7 @@ impl Bounds {
             selection_bar: None,
             chip_rect: None,
             chip_clear_rect: None,
+            pi_button: None,
             model_end: None,
             approval_h: 0.,
             approval_id: None,
@@ -161,6 +165,13 @@ impl Bounds {
             details: None,
         }
     }
+    pub fn header_center(self) -> (f32, f32) {
+        let expanded = ((self.h - tokens::COMPACT_H) / 50.).clamp(0., 1.);
+        (
+            self.x + tokens::HEADER_CY + 2. * expanded,
+            TOP + tokens::HEADER_CY + (tokens::HEADER_H / 2. - tokens::HEADER_CY) * expanded,
+        )
+    }
     pub fn picker_divider(self) -> f32 {
         (self.w * 0.625).round().min(self.w - 190.)
     }
@@ -170,7 +181,7 @@ impl Bounds {
         } else if self.auto_approve {
             112.
         } else {
-            96.
+            89.
         }
     }
     /// Approval mode x/width and lock x in surface coordinates.
@@ -188,14 +199,21 @@ impl Bounds {
         {
             return Hit::None;
         }
-        if (y - TOP - HEADER_CY).abs() <= HEADER_TARGET / 2. {
+        let (pip_x, cy) = self.header_center();
+        if (y - cy).abs() <= HEADER_TARGET / 2. {
             if (right - CLOSE_RIGHT).abs() <= HEADER_TARGET / 2. {
                 return Hit::Close;
             }
             if (right - EXPAND_RIGHT).abs() <= HEADER_TARGET / 2. {
                 return Hit::Expand;
             }
-            if self.badge_visible && (y - TOP - HEADER_CY).abs() <= CHIP_H / 2. {
+            if let Some((left, width)) = self.pi_button
+                && (left..left + width).contains(&x)
+                && (y - cy).abs() <= 15.
+            {
+                return Hit::PiTools;
+            }
+            if self.badge_visible && (y - cy).abs() <= 15.5 {
                 let (pill_x, pill_w, lock_x) = self.safety_geometry();
                 if (pill_x..pill_x + pill_w).contains(&x) {
                     return Hit::AutoApprove;
@@ -212,15 +230,20 @@ impl Bounds {
                 288.
             }
         });
+        let local_x = x - self.x;
+        if (y - cy).abs() < 22. && (pip_x - 22. ..pip_x + 22.).contains(&x) {
+            return Hit::Pip;
+        }
         if !self.header_busy
-            && y <= TOP + 54.
-            && (x - self.x < 50. || (self.h > 95. && x - self.x < model_end))
+            && y <= TOP + HEADER_H - 4.
+            && self.h > 95.
+            && (MODEL_HIT_LEFT..model_end).contains(&local_x)
         {
             return Hit::Model;
         }
         if self.menu {
             let row = y - TOP - MENU_TOP;
-            if (TOP + 57. ..TOP + MENU_TOP).contains(&y)
+            if (TOP + HEADER_H + RULE..TOP + MENU_TOP).contains(&y)
                 && !self.refreshing
                 && (12. ..74.).contains(&right)
             {
@@ -351,6 +374,9 @@ struct SemanticInks {
     danger: [u8; 3],
 }
 
+pub use crate::motion::Motion;
+use crate::motion::{SpringParams, UiMotion, durations};
+
 pub struct Style {
     pub material: Option<Material>,
     pub opacity: u8,
@@ -361,7 +387,10 @@ pub struct Style {
     pub border_width: f32,
     pub tint: f32,
     pub glass_tone: crate::config::GlassTone,
+    pub color_tint: Option<[u8; 3]>,
+    pub color_tint_strength: f32,
     pub sheen: f32,
+    pub optical_intensity: f32,
     pub composer_fill: f32,
     pub panel_width: f32,
     pub max_height: f32,
@@ -369,7 +398,10 @@ pub struct Style {
     pub font_scale: f32,
     pub show_header_divider: bool,
     pub show_mascot_glow: bool,
+    pub icon_style: crate::config::IconStyle,
     pub compact_safety_pill: bool,
+    pub anchor: crate::config::Anchor,
+    pub horizontal_anchor: crate::config::HorizontalAnchor,
     pub surface: [u8; 3],
     pub ink: [u8; 3],
     pub blue: [u8; 3],
@@ -454,6 +486,12 @@ impl Style {
             / 10.;
         self.tint = prefs.tint.min(100) as f32 / 100.;
         self.glass_tone = prefs.glass_tone;
+        self.color_tint = prefs
+            .color_tint
+            .as_deref()
+            .and_then(crate::config::parse_hex_rgb);
+        self.color_tint_strength = prefs.color_tint_strength.min(100) as f32 / 100.;
+        self.optical_intensity = prefs.optical_intensity.min(100) as f32 / 100.;
         self.sheen = prefs.sheen.min(100) as f32 / 100.;
         self.composer_fill = prefs.composer_fill.min(100) as f32 / 100.;
         self.panel_width = tokens::panel_width(prefs.panel_width as f32);
@@ -469,16 +507,19 @@ impl Style {
             / 100.;
         self.show_header_divider = prefs.show_header_divider;
         self.show_mascot_glow = prefs.show_mascot_glow;
+        self.icon_style = prefs.icon_style;
         self.compact_safety_pill = prefs.compact_safety_pill;
+        self.anchor = prefs.anchor;
+        self.horizontal_anchor = prefs.horizontal_anchor;
         if prefs.reduce_motion {
             self.speed = 0.;
         } else {
             self.speed *= prefs.animation_speed.min(200) as f32 / 100.;
         }
-        self.opacity = if self.contrast || prefs.material == Material::Solid {
+        self.opacity = if self.contrast {
             100
         } else {
-            prefs.opacity.min(100)
+            prefs.effective_opacity()
         };
         let base_liquid = crate::render::mix([244, 245, 248], [16, 16, 18], self.tint);
         let shift = |c: u8, d: i16| (c as i16 + d).clamp(0, 255) as u8;
@@ -503,6 +544,12 @@ impl Style {
             Material::Liquid => liquid_surface,
             Material::Solid => [20, 22, 26],
         };
+        if let Some(tint_rgb) = self.color_tint
+            && self.color_tint_strength > 0.
+        {
+            self.surface =
+                crate::render::mix(self.surface, tint_rgb, self.color_tint_strength * 0.55);
+        }
         let light = matches!(prefs.material, Material::Frost | Material::Opal)
             || (prefs.material == Material::Liquid
                 && contrast_ratio(self.surface, [0; 3]) > contrast_ratio(self.surface, [255; 3]));
@@ -662,7 +709,10 @@ impl Style {
             border_width: 1.,
             tint: 1.,
             glass_tone: crate::config::GlassTone::Neutral,
+            color_tint: None,
+            color_tint_strength: 0.,
             sheen: 0.35,
+            optical_intensity: 0.,
             composer_fill: 0.5,
             panel_width: 520.,
             max_height: 232.,
@@ -670,7 +720,10 @@ impl Style {
             font_scale: 1.,
             show_header_divider: true,
             show_mascot_glow: true,
+            icon_style: crate::config::IconStyle::Classic,
             compact_safety_pill: false,
+            anchor: crate::config::Anchor::Top,
+            horizontal_anchor: crate::config::HorizontalAnchor::Center,
             surface: color(palette.background.as_deref(), 0x0a0c0f),
             ink: color(palette.foreground.as_deref(), 0xe0e1e7),
             blue: color(palette.primary.as_deref(), 0x9ec8fb),
@@ -698,7 +751,10 @@ impl Style {
             border_width: 1.,
             tint: 1.,
             glass_tone: crate::config::GlassTone::Neutral,
+            color_tint: None,
+            color_tint_strength: 0.,
             sheen: 0.35,
+            optical_intensity: 0.,
             composer_fill: 0.5,
             panel_width: 520.,
             max_height: 232.,
@@ -706,7 +762,10 @@ impl Style {
             font_scale: 1.,
             show_header_divider: true,
             show_mascot_glow: true,
+            icon_style: crate::config::IconStyle::Classic,
             compact_safety_pill: false,
+            anchor: crate::config::Anchor::Top,
+            horizontal_anchor: crate::config::HorizontalAnchor::Center,
             surface: [10, 12, 15],
             ink: [224, 225, 231],
             blue: [158, 200, 251],
@@ -718,41 +777,7 @@ impl Style {
     }
 }
 
-// Monotonic, reversible travel. In-flight changes start at the current position.
-pub struct Motion {
-    start: Instant,
-    from: f32,
-    to: f32,
-    ms: f32,
-}
-impl Motion {
-    pub fn zero(now: Instant) -> Self {
-        Self {
-            start: now,
-            from: 0.,
-            to: 0.,
-            ms: 0.,
-        }
-    }
-    pub fn at(&self, now: Instant) -> f32 {
-        if self.ms == 0. {
-            return self.to;
-        }
-        let t = (now.duration_since(self.start).as_secs_f32() * 1000. / self.ms).min(1.);
-        self.to + (self.from - self.to) * (1. - t).powi(4)
-    }
-    pub fn go(&mut self, now: Instant, to: f32, ms: f32) {
-        if self.to != to {
-            self.from = self.at(now);
-            self.start = now;
-            self.to = to;
-            self.ms = ms * (self.to - self.from).abs().sqrt();
-        }
-    }
-    pub fn active(&self, now: Instant) -> bool {
-        self.at(now) != self.to
-    }
-}
+// `Motion` is defined in `crate::motion` and re-exported above.
 
 const MAX_UNDO: usize = 64;
 
@@ -943,15 +968,23 @@ pub enum ToolStatus {
     Running,
     Done,
     Failed,
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolStep {
     pub verb: String,
     pub target: String,
+    pub raw_command: String,
+    pub args_preview: String,
+    pub output_preview: String,
+    pub exit_status: Option<String>,
+    pub expanded: bool,
     pub status: ToolStatus,
     pub started_at: Instant,
     pub elapsed_ms: Option<u64>,
+    pub completed_at: Option<Instant>,
+    pub failed_at: Option<Instant>,
 }
 
 pub const MAX_TOOL_STEPS: usize = 24;
@@ -973,27 +1006,46 @@ pub struct Chat {
     pub approval: Option<Approval>,
     pub steps: Vec<ToolStep>,
     pub steps_expanded: bool,
+    pub steps_user_expanded: bool,
+    pub submitted_at: Option<Instant>,
+    pub steps_arrived_at: Option<Instant>,
+    pub steps_collapsed_at: Option<Instant>,
 }
 impl Chat {
-    pub fn record_tool_step(&mut self, verb: String, target: String, now: Instant) {
+    pub fn record_tool_step(&mut self, info: crate::agy::ToolInfo, now: Instant) {
         if let Some(last) = self.steps.last_mut()
             && last.status == ToolStatus::Running
         {
-            if last.verb == verb && last.target == target {
+            if last.verb == info.verb
+                && last.target == info.target
+                && last.raw_command == info.raw_command
+            {
                 return;
             }
             last.status = ToolStatus::Done;
+            last.exit_status.get_or_insert_with(|| "exit 0".into());
             last.elapsed_ms = Some(now.duration_since(last.started_at).as_millis() as u64);
+            last.completed_at = Some(now);
+        }
+        if self.steps.is_empty() {
+            self.steps_arrived_at = Some(now);
         }
         if self.steps.len() >= MAX_TOOL_STEPS {
             self.steps.remove(0);
         }
         self.steps.push(ToolStep {
-            verb,
-            target,
+            verb: info.verb,
+            target: info.target,
+            raw_command: info.raw_command,
+            args_preview: info.args_preview,
+            output_preview: String::new(),
+            exit_status: None,
+            expanded: false,
             status: ToolStatus::Running,
             started_at: now,
             elapsed_ms: None,
+            completed_at: None,
+            failed_at: None,
         });
     }
 
@@ -1005,20 +1057,43 @@ impl Chat {
             .find(|s| s.status == ToolStatus::Running)
         {
             last.status = ToolStatus::Failed;
+            last.exit_status = Some("failed".into());
             last.elapsed_ms = Some(now.duration_since(last.started_at).as_millis() as u64);
+            last.failed_at = Some(now);
+            self.steps_expanded = true;
         }
     }
 
-    pub fn finish_steps(&mut self, failed: bool, now: Instant) {
+    pub fn finish_steps(&mut self, status: ToolStatus, now: Instant) {
+        let mut any_failed = false;
         for step in &mut self.steps {
             if step.status == ToolStatus::Running {
-                step.status = if failed {
-                    ToolStatus::Failed
-                } else {
-                    ToolStatus::Done
-                };
+                step.status = status;
+                step.exit_status = Some(match status {
+                    ToolStatus::Done => "exit 0".into(),
+                    ToolStatus::Failed => "failed".into(),
+                    ToolStatus::Cancelled => "cancelled".into(),
+                    ToolStatus::Running => String::new(),
+                });
                 step.elapsed_ms = Some(now.duration_since(step.started_at).as_millis() as u64);
+                match status {
+                    ToolStatus::Done => step.completed_at = Some(now),
+                    ToolStatus::Failed => step.failed_at = Some(now),
+                    ToolStatus::Cancelled | ToolStatus::Running => {}
+                }
             }
+            if step.status == ToolStatus::Failed {
+                any_failed = true;
+            }
+        }
+        // Auto-collapse when finished cleanly unless the user manually expanded it.
+        if !any_failed && !self.steps_user_expanded && status == ToolStatus::Done {
+            if self.steps_expanded || !self.steps.is_empty() {
+                self.steps_collapsed_at = Some(now);
+            }
+            self.steps_expanded = false;
+        } else if any_failed {
+            self.steps_expanded = true;
         }
     }
 
@@ -1092,7 +1167,66 @@ impl Attachment {
 
 pub type Selection = (crate::render::SelectionPoint, crate::render::SelectionPoint);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipClick {
+    Boop,
+    Spin,
+    DoubleHop,
+    Peek,
+    Heart,
+}
+
+impl PipClick {
+    pub const ALL: [Self; 5] = [
+        Self::Boop,
+        Self::Spin,
+        Self::DoubleHop,
+        Self::Peek,
+        Self::Heart,
+    ];
+}
+
+#[derive(Default)]
+struct ClickBag {
+    remaining: Vec<PipClick>,
+    last: Option<PipClick>,
+}
+
+impl ClickBag {
+    fn next(&mut self) -> PipClick {
+        use std::hash::{BuildHasher, RandomState};
+        if self.remaining.is_empty() {
+            self.remaining.extend(PipClick::ALL);
+            let random = RandomState::new();
+            for i in (1..self.remaining.len()).rev() {
+                let j = random.hash_one(i) as usize % (i + 1);
+                self.remaining.swap(i, j);
+            }
+            let end = self.remaining.len() - 1;
+            if self.last == Some(self.remaining[end]) {
+                self.remaining.swap(0, end);
+            }
+        }
+        let click = self.remaining.pop().expect("nonempty Pip reactions");
+        self.last = Some(click);
+        click
+    }
+}
+
+/// One-shot reactions. Persistent expressions follow the current turn instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipCue {
+    Click(PipClick),
+    Wake,
+    Typing,
+    Capture,
+    Done,
+    Error,
+}
+
 pub struct Ui {
+    pip_clicks: ClickBag,
+    pub pip_cue: Option<(PipCue, Instant)>,
     pub selection: Option<Selection>,
     pub selection_menu: Option<(f32, f32)>,
     pub selected_text: Option<String>,
@@ -1100,6 +1234,8 @@ pub struct Ui {
     pub notice: Option<(&'static str, Instant)>,
     pub hovered_url: Option<std::sync::Arc<str>>,
     pub picker: crate::models::Picker,
+    pub pi_access: crate::config::PiAccess,
+    pub tools_menu: Option<crate::pi_access::Menu>,
     pub quick_picker_open: bool,
     pub quick_picker_idx: usize,
     pub quick_prompts: Vec<crate::config::QuickPrompt>,
@@ -1117,6 +1253,8 @@ pub struct Ui {
     pub refreshing: bool,
     pub caret_on: bool,
     pub copied_block: Option<std::sync::Arc<str>>,
+    pub copy_pulse: crate::motion::Pulse,
+    pub keyboard_focus: Hit,
     pub copied_block_idx: Option<usize>,
     pub tool: bool,
     pub carried: bool,
@@ -1135,14 +1273,22 @@ pub struct Ui {
     pub style: Style,
     pub show: Motion,
     pub expand: Motion,
+    pub motion: UiMotion,
     pub draft: Draft,
     pub hover: Hit,
     pub pressed: Hit,
 }
 impl Ui {
+    pub fn click_pip(&mut self, now: Instant) {
+        if self.chat.approval.is_none() && !self.closing() && self.style.speed > 0. {
+            self.pip_cue = Some((PipCue::Click(self.pip_clicks.next()), now));
+        }
+    }
+
     /// Returns whether the draft caret should be drawn, keeping it solid under reduced motion.
     pub fn caret_visible(&self) -> bool {
         self.selection.is_none()
+            && self.keyboard_focus == Hit::None
             && self.approval_focus == Hit::None
             && (self.caret_on || self.style.speed <= 0.)
     }
@@ -1150,13 +1296,19 @@ impl Ui {
     pub fn new(style: Style, now: Instant) -> Self {
         let mut show = Motion::zero(now);
         show.go(now, 1., motion::SHOW_MS * style.speed);
+        let motion_state = UiMotion::new(now, 1., style.speed);
         Self {
             show,
+            motion: motion_state,
+            pip_clicks: ClickBag::default(),
+            pip_cue: Some((PipCue::Wake, now)),
             chat: Chat::default(),
             history: Vec::new(),
             prompts: Default::default(),
             browsing: None,
             picker: Default::default(),
+            pi_access: Default::default(),
+            tools_menu: None,
             quick_picker_open: false,
             quick_picker_idx: 0,
             quick_prompts: Vec::new(),
@@ -1179,6 +1331,8 @@ impl Ui {
             refreshing: false,
             caret_on: true,
             copied_block: None,
+            copy_pulse: Default::default(),
+            keyboard_focus: Hit::None,
             copied_block_idx: None,
             tool: false,
             carried: false,
@@ -1235,18 +1389,28 @@ impl Ui {
         detail: String,
         truncated_chars: Option<usize>,
     ) {
+        let now = Instant::now();
         let title = sanitize_approval_title(&title);
         let detail = sanitize_approval_detail(&detail);
         self.approval_seq = self.approval_seq.wrapping_add(1);
         self.approval_expanded = false;
         self.approval_page = 0;
+        self.keyboard_focus = Hit::None;
         self.approval_focus = Hit::None;
         // A decision must never be hidden behind a picker or a collapsed draft.
         // Expanding a hidden overlay does not map it or steal desktop focus.
         self.picker.open = false;
+        self.tools_menu = None;
         self.quick_picker_open = false;
         self.pressed = Hit::None;
-        self.set_expanded(Instant::now(), true);
+        self.set_expanded(now, true);
+        self.motion.approval_resolve.clear();
+        self.motion.approval_spring.set_target_with(
+            now,
+            1.,
+            SpringParams::APPROVAL,
+            self.style.speed,
+        );
         self.chat.approval = Some(Approval {
             id: self.approval_seq,
             title,
@@ -1254,12 +1418,108 @@ impl Ui {
             truncated_chars,
         });
     }
+    pub fn resolve_approval_motion(&mut self, granted: bool, now: Instant) {
+        self.motion.approval_granted = granted;
+        self.motion.approval_spring.set_target_with(
+            now,
+            0.,
+            SpringParams::DISMISS,
+            self.style.speed,
+        );
+        let ms = if granted {
+            durations::APPROVAL_GRANTED
+        } else {
+            durations::APPROVAL_DENIED
+        };
+        self.motion
+            .approval_resolve
+            .trigger(now, ms, self.style.speed);
+    }
+    pub fn set_attachment(&mut self, attachment: Attachment, now: Instant) {
+        let was_visible = self.attachment.visible();
+        let will_visible = attachment.visible();
+        self.attachment = attachment;
+        if will_visible && !was_visible {
+            self.motion.attachment_exiting = false;
+            self.motion.attachment_spring.set_target_with(
+                now,
+                1.,
+                SpringParams::CHIP,
+                self.style.speed,
+            );
+            self.motion
+                .shutter_pulse
+                .trigger(now, durations::SHUTTER, self.style.speed);
+        } else if !will_visible && was_visible {
+            // Pixels are already dropped immediately above; only a blank pill fades out.
+            if self.style.speed > 0. {
+                self.motion.attachment_exiting = true;
+                self.motion.attachment_spring.set_target_with(
+                    now,
+                    0.,
+                    SpringParams::DISMISS,
+                    self.style.speed,
+                );
+            } else {
+                self.motion.attachment_exiting = false;
+                self.motion.attachment_spring.snap(0., now);
+            }
+        }
+    }
+    pub fn set_quote(&mut self, quote: Option<String>, now: Instant) {
+        let was_some = self.quote.is_some();
+        let will_some = quote.is_some();
+        self.quote = quote;
+        if will_some && !was_some {
+            self.motion.quote_exiting = false;
+            self.motion
+                .quote_spring
+                .set_target_with(now, 1., SpringParams::CHIP, self.style.speed);
+        } else if !will_some && was_some {
+            if self.style.speed > 0. {
+                self.motion.quote_exiting = true;
+                self.motion.quote_spring.set_target_with(
+                    now,
+                    0.,
+                    SpringParams::DISMISS,
+                    self.style.speed,
+                );
+            } else {
+                self.motion.quote_exiting = false;
+                self.motion.quote_spring.snap(0., now);
+            }
+        }
+    }
+    pub fn pulse_send_press(&mut self, now: Instant) {
+        if self.style.speed > 0. {
+            self.motion.send_press.impulse(now, 9.5, self.style.speed);
+        }
+    }
+    pub fn sync_send_fill(&mut self, now: Instant) {
+        let target = if self.send_enabled() { 1. } else { 0. };
+        self.motion
+            .send_fill
+            .go(now, target, durations::SEND_FILL * self.style.speed);
+    }
+    pub fn sync_focus_glow(&mut self, focused: bool, now: Instant) {
+        let target = if focused { 1. } else { 0. };
+        self.motion
+            .focus_glow
+            .go(now, target, durations::FOCUS_GLOW * self.style.speed);
+    }
+    pub fn pulse_shutter(&mut self, now: Instant) {
+        self.motion
+            .shutter_pulse
+            .trigger(now, durations::SHUTTER, self.style.speed);
+    }
     pub fn clear_selection(&mut self) {
         self.selection = None;
         self.selection_menu = None;
         self.selected_text = None;
     }
     pub fn reset_chat(&mut self, style: Style) {
+        let now = Instant::now();
+        let had_content = !self.chat.question.is_empty() || !self.history.is_empty();
         self.clear_selection();
         self.quote = None;
         self.style = style;
@@ -1268,11 +1528,14 @@ impl Ui {
         self.auto_approve = false;
         self.sandbox_requested = false;
         self.picker.open = false;
+        self.tools_menu = None;
         self.quick_picker_open = false;
         self.quick_picker_idx = 0;
         self.chat = Chat::default();
+        self.pip_cue = None;
         self.approval_expanded = false;
         self.approval_page = 0;
+        self.keyboard_focus = Hit::None;
         self.approval_focus = Hit::None;
         self.history.clear();
         self.prompts.clear();
@@ -1291,28 +1554,84 @@ impl Ui {
         self.turn = 0;
         self.hover = Hit::None;
         self.pressed = Hit::None;
+        self.motion.attachment_exiting = false;
+        self.motion.attachment_spring.snap(0., now);
+        self.motion.quote_exiting = false;
+        self.motion.quote_spring.snap(0., now);
+        self.motion.approval_spring.snap(0., now);
+        self.motion.approval_resolve.clear();
+        self.motion
+            .send_fill
+            .go(now, 0., durations::SEND_FILL * self.style.speed);
+        self.motion.stream_prev_len = 0;
+        self.motion.stream_reveal.clear();
+        self.motion.complete_pulse.clear();
+        self.motion.stop_pulse.clear();
+        self.motion.error_pulse.clear();
+        self.motion.retry_pulse.clear();
+        if had_content {
+            self.motion
+                .reset_pulse
+                .trigger(now, durations::RESET_DISSOLVE, self.style.speed);
+        }
     }
     pub fn reopen(&mut self, now: Instant) {
+        let has_convo = !self.chat.question.is_empty() || !self.history.is_empty();
+        self.pip_cue = Some((
+            if matches!(self.attachment, Attachment::Ready(_)) {
+                PipCue::Capture
+            } else {
+                PipCue::Wake
+            },
+            now,
+        ));
         self.hover = Hit::None;
         self.pressed = Hit::None;
         self.show.go(now, 1., motion::SHOW_MS * self.style.speed);
+        self.motion
+            .show_spring
+            .set_target_with(now, 1., SpringParams::WINDOW, self.style.speed);
+        if has_convo {
+            self.motion
+                .reopen_pulse
+                .trigger(now, durations::REOPEN, self.style.speed);
+        }
+        if matches!(self.attachment, Attachment::Ready(_)) {
+            self.motion.attachment_exiting = false;
+            self.motion.attachment_spring.set_target_with(
+                now,
+                1.,
+                SpringParams::CHIP,
+                self.style.speed,
+            );
+        }
     }
     pub fn close(&mut self, now: Instant) {
         self.clear_selection();
+        self.keyboard_focus = Hit::None;
         self.approval_focus = Hit::None;
         self.attachment = Attachment::None;
         self.hovered_url = None;
         self.pressed = Hit::None;
         self.picker.open = false;
+        self.tools_menu = None;
         self.quick_picker_open = false;
         self.quick_picker_idx = 0;
-        self.show.go(now, 0., motion::HIDE_MS * self.style.speed)
+        self.motion.attachment_exiting = false;
+        self.motion.attachment_spring.snap(0., now);
+        self.motion.quote_exiting = false;
+        self.motion.quote_spring.snap(0., now);
+        self.show.go(now, 0., motion::HIDE_MS * self.style.speed);
+        self.show.ease_in = true;
+        self.motion
+            .show_spring
+            .set_target_with(now, 0., SpringParams::DISMISS, self.style.speed);
     }
     pub fn closing(&self) -> bool {
         self.show.to == 0.
     }
     pub fn closed(&self, now: Instant) -> bool {
-        self.show.to == 0. && !self.show.active(now)
+        self.show.to == 0. && !self.show.active(now) && !self.motion.show_spring.active(now)
     }
     pub fn expanded(&self) -> bool {
         self.expand.to == 1.
@@ -1324,11 +1643,25 @@ impl Ui {
         if self.pressed == Hit::AutoApprove && self.expanded() != on {
             self.pressed = Hit::None;
         }
+        let target = on as u8 as f32;
         self.expand
-            .go(now, on as u8 as f32, motion::EXPAND_MS * self.style.speed)
+            .go(now, target, motion::EXPAND_MS * self.style.speed);
+        self.motion.expand_spring.set_target_with(
+            now,
+            target,
+            SpringParams::EXPAND,
+            self.style.speed,
+        );
     }
     pub fn insert(&mut self, now: Instant, s: &str) {
+        self.pip_cue = Some((PipCue::Typing, now));
         self.draft.insert(s);
+        if !s.is_empty() {
+            self.motion
+                .typing_pulse
+                .trigger(now, durations::TYPING_PULSE, self.style.speed);
+        }
+        self.sync_send_fill(now);
         self.set_expanded(now, true)
     }
     pub fn browse_prompt(&mut self, older: bool, now: Instant) {
@@ -1362,6 +1695,7 @@ impl Ui {
         self.set_expanded(now, true);
     }
     pub fn submitted(&mut self, now: Instant) {
+        self.pip_cue = None;
         self.clear_selection();
         self.browsing = None;
         if !self.draft.text.is_empty() && self.prompts.back() != Some(&self.draft.text) {
@@ -1375,7 +1709,7 @@ impl Ui {
         self.details = false;
         self.started = Some(now);
         self.tool = false;
-        if !self.chat.question.is_empty() && !self.chat.error {
+        if !self.chat.question.is_empty() {
             self.history.push(std::mem::take(&mut self.chat));
             while self.history.len() > 12
                 || self
@@ -1398,17 +1732,37 @@ impl Ui {
             question: std::mem::take(&mut self.draft).text,
             quote: self.quote.take(),
             follow_tail: self.auto_scroll,
+            submitted_at: Some(now),
             ..Default::default()
         };
+        self.motion
+            .handoff_pulse
+            .trigger(now, durations::HANDOFF, self.style.speed);
+        self.motion.quote_exiting = false;
+        self.motion.quote_spring.snap(0., now);
+        self.motion.attachment_exiting = false;
+        self.motion.attachment_spring.snap(0., now);
+        self.motion.stream_prev_len = 0;
+        self.motion.stream_reveal.clear();
+        self.motion.complete_pulse.clear();
+        self.motion.stop_pulse.clear();
+        self.motion.error_pulse.clear();
         self.approval_expanded = false;
         self.approval_page = 0;
+        self.keyboard_focus = Hit::None;
         self.approval_focus = Hit::None;
+        self.motion.approval_spring.snap(0., now);
+        self.tools_menu = None;
         self.quick_picker_open = false;
         self.quick_picker_idx = 0;
+        self.sync_send_fill(now);
         self.set_expanded(now, true);
     }
     pub fn answered(&mut self, message: String, error: bool) {
+        let now = Instant::now();
         let was_waiting = self.chat.waiting;
+        self.pip_cue =
+            was_waiting.then_some((if error { PipCue::Error } else { PipCue::Done }, now));
         self.revision += 1;
         self.chat.waiting = false;
         self.started = None;
@@ -1418,7 +1772,24 @@ impl Ui {
         self.chat.approval = None;
         self.approval_expanded = false;
         self.approval_page = 0;
+        self.keyboard_focus = Hit::None;
         self.approval_focus = Hit::None;
+        self.motion.approval_spring.snap(0., now);
+        self.motion.stream_reveal.clear();
+        if was_waiting {
+            if error {
+                self.motion
+                    .error_pulse
+                    .trigger(now, durations::ERROR_SHAKE, self.style.speed);
+            } else {
+                self.motion.complete_pulse.trigger(
+                    now,
+                    durations::COMPLETE_SETTLE,
+                    self.style.speed,
+                );
+            }
+        }
+        self.sync_send_fill(now);
         if self.chat.manual_scroll {
             self.chat.follow_tail = false;
         } else if self.auto_scroll {
@@ -1437,6 +1808,7 @@ impl Ui {
     pub fn answered_uncertain(&mut self, message: String) {
         self.answered(message, false);
         self.chat.uncertain = true;
+        self.pip_cue = Some((PipCue::Error, Instant::now()));
     }
     pub fn send_enabled(&self) -> bool {
         self.chat.waiting || self.retry() || !self.draft.text.trim().is_empty()
@@ -1454,7 +1826,7 @@ impl Ui {
         self.chat.follow_tail = false;
     }
     pub fn moving(&self, now: Instant) -> bool {
-        self.show.active(now) || self.expand.active(now)
+        self.show.active(now) || self.expand.active(now) || self.motion.active(now)
     }
 }
 
@@ -1629,7 +2001,7 @@ mod tests {
             if e == 1. {
                 assert_eq!(b.hit(b.x + b.w - 150., TOP + 30.), Hit::AutoApprove);
                 b.model_end = Some(140.);
-                assert_eq!(b.hit(b.x + 25., TOP + 30.), Hit::Model);
+                assert_eq!(b.hit(b.x + 25., TOP + 30.), Hit::Pip);
                 assert_eq!(b.hit(b.x + 120., TOP + 30.), Hit::Model);
                 assert_ne!(b.hit(b.x + 180., TOP + 30.), Hit::Model);
                 b.model_end = None;
@@ -1767,6 +2139,22 @@ mod tests {
         let low_blue = [106, 179, 214];
         let adj = ensure_contrast(low_blue, frost_surf, frost_ink, 4.5);
         assert!(contrast_ratio(adj, frost_surf) >= 4.5);
+    }
+    #[test]
+    fn submitted_retains_failed_turn_in_history() {
+        let now = Instant::now();
+        let mut ui = Ui::new(Style::load(), now);
+        ui.insert(now, "first question");
+        ui.submitted(now);
+        ui.answered("boom".into(), true);
+        assert!(ui.chat.error);
+        ui.insert(now, "second question");
+        ui.submitted(now);
+        assert_eq!(ui.history.len(), 1);
+        assert_eq!(ui.history[0].question, "first question");
+        assert_eq!(ui.history[0].answer, "boom");
+        assert!(ui.history[0].error);
+        assert_eq!(ui.chat.question, "second question");
     }
 }
 

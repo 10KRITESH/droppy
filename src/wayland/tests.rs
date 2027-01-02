@@ -70,6 +70,12 @@ fn model_menu_navigation_preserves_draft() {
     let mut f = crate::font::Font::new(&data).unwrap();
     let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
     st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
+    st.motion((st.bounds.x + 30.) as f64, (TOP + 30.) as f64);
+    st.click(true);
+    st.click(false);
+    assert!(!matches!(st.app.ui.pip_cue, Some((PipCue::Click(_), _)))); // reduced motion
+    assert!(!st.app.ui.picker.open);
+    assert_eq!(st.app.ui.draft.text, "draft");
     st.motion((st.bounds.x + 86.) as f64, (TOP + 30.) as f64);
     st.click(true);
     st.click(false);
@@ -80,7 +86,11 @@ fn model_menu_navigation_preserves_draft() {
     assert_eq!(st.bounds.level_count, 2);
     let divider = st.bounds.x + st.bounds.picker_divider();
     let level_x = divider + (st.bounds.x + st.bounds.w - divider) / 2.;
-    assert_eq!(st.bounds.hit(level_x, TOP + 130.), Hit::Level(1));
+    use crate::render::tokens::{MENU_ROW_H, MENU_TOP};
+    assert_eq!(
+        st.bounds.hit(level_x, TOP + MENU_TOP + MENU_ROW_H * 1.5),
+        Hit::Level(1)
+    );
     st.app.ui.picker.right = true;
     st.app.ui.picker.step(1);
     assert_eq!(st.app.ui.picker.level, 1);
@@ -626,9 +636,11 @@ fn escape_mode_hide_dismisses_without_cancelling_waiting_turn() {
     st.app.ui.reopen(now);
     st.app.config.escape_mode = crate::config::EscapeMode::Cancel;
     st.press(1);
-    assert!(st.app.ui.closed(now));
+    assert!(!st.app.ui.closed(now));
     assert!(!st.app.ui.chat.waiting);
     assert!(st.app.conversation.is_none());
+    st.press(1);
+    assert!(st.app.ui.closed(now));
 }
 
 #[test]
@@ -732,6 +744,7 @@ fn ipc_revoke_grants_and_cancel_task() {
             auto_approve: false,
             sandbox: Some(false),
             active_grants: 0,
+            pi_tools: None,
         }
     );
 
@@ -1121,14 +1134,17 @@ fn approval_keyboard_navigation_paging_and_ctrl_p_guard() {
     st.press(106);
     assert_eq!(st.app.ui.approval_focus, Hit::ApproveAlways);
 
-    // Ctrl+Return must not confirm a focused approval button.
+    // Ctrl+Return must not confirm a focused approval button and clears button focus.
     st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
     st.press(28);
     assert!(st.app.ui.chat.approval.is_some());
     assert_eq!(st.last_permission_decision, None);
+    assert_eq!(st.app.ui.approval_focus, Hit::None);
     st.keyboard.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
 
     // Escape clears button focus without hiding the overlay or cancelling.
+    st.press(15);
+    assert_eq!(st.app.ui.approval_focus, Hit::Deny);
     st.press(1);
     assert_eq!(st.app.ui.approval_focus, Hit::None);
     assert!(!st.app.ui.closing());
@@ -1690,4 +1706,424 @@ fn default_streaming_and_completion_keep_the_same_reading_position() {
     st.press(1);
     assert!(st.app.ui.selection.is_none());
     assert!(!st.app.ui.closing());
+}
+
+#[test]
+fn grabbed_pointer_outside_panel_does_not_override_desktop_gaze() {
+    let mut st = State::new(Ui::new(Style::test_default(), Instant::now()));
+    st.bounds = Bounds::new(1., 0.);
+    for (x, y) in [(0., 0.), (662.53, 534.18), (-390., 22.), (30., 30.)] {
+        st.motion(x, y);
+        assert!(!st.pointer_over_panel());
+    }
+    st.motion(300., 40.);
+    assert!(st.pointer_over_panel());
+}
+
+#[test]
+fn keyboard_controls_follow_visible_geometry_and_release_to_draft() {
+    let now = Instant::now();
+    let mut style = Style::test_default();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.keyboard = Some(test_xkb_state());
+    let data = crate::font::load().unwrap();
+    let mut f = crate::font::Font::new(&data).unwrap();
+    let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
+    st.press(15);
+    assert_eq!(st.app.ui.keyboard_focus, Hit::Pip);
+    st.press(106);
+    assert_eq!(st.app.ui.keyboard_focus, Hit::Expand);
+    st.press(28);
+    assert!(st.app.ui.expanded());
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
+    st.keyboard.as_mut().unwrap().update_mask(1, 0, 0, 0, 0, 0);
+    st.press(15);
+    assert_eq!(st.app.ui.keyboard_focus, Hit::Send);
+    st.keyboard.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+    st.press(1);
+    assert!(!st.app.ui.closing());
+    assert_eq!(st.app.ui.keyboard_focus, Hit::None);
+    st.press(15);
+    st.press(30);
+    assert_eq!(st.app.ui.draft.text, "a");
+    assert_eq!(st.app.ui.keyboard_focus, Hit::None);
+}
+
+#[test]
+fn repeated_pip_clicks_shuffle_without_repeats() {
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(Style::test_default(), now));
+    st.bounds = Bounds::new(1., 0.);
+    st.motion((st.bounds.x + 30.) as f64, (TOP + 30.) as f64);
+    let mut previous = None;
+    for _ in 0..32 {
+        let mut seen = Vec::new();
+        for _ in PipClick::ALL {
+            st.click(true);
+            st.click(false);
+            let Some((PipCue::Click(action), _)) = st.app.ui.pip_cue else {
+                panic!("expected click")
+            };
+            assert!(!st.app.ui.picker.open);
+            assert_ne!(previous, Some(action));
+            assert!(!seen.contains(&action));
+            seen.push(action);
+            previous = Some(action);
+        }
+    }
+}
+
+#[test]
+fn stop_button_during_thinking_preserves_unsent_follow_up() {
+    let data = font::load().unwrap();
+    let mut f = font::Font::new(&data).unwrap();
+    let t = Instant::now();
+    let mut style = Style::test_default();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, t));
+    let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    st.app.ui.insert(t, "first");
+    st.app.ui.submitted(t);
+    st.app.ui.insert(t, "unfinished");
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, t);
+    st.motion(
+        (st.bounds.x + st.bounds.w - 34.) as f64,
+        (TOP + st.bounds.h - 34.) as f64,
+    );
+    st.click(true);
+    st.click(false);
+    assert!(st.app.ui.chat.stopped && !st.app.ui.chat.waiting);
+    assert!(st.app.ui.chat.answer.is_empty() && !st.app.ui.retry());
+    assert_eq!(st.app.ui.draft.text, "unfinished");
+    assert_eq!(st.app.ui.turn, 1);
+}
+
+#[test]
+fn focus_grab_not_reacquired_when_close_on_focus_loss_is_false() {
+    let now = Instant::now();
+    let mut style = Style::test_default();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.app.config.close_on_focus_loss = false;
+    assert!(st.should_grab_focus(false));
+    assert!(!st.should_grab_focus(true));
+
+    // A cleared event for a stale generation is ignored.
+    st.on_focus_grab_cleared(st.focus_gen.wrapping_add(1), now);
+    assert!(!st.grab_released_while_open);
+    assert!(st.should_grab_focus(false));
+
+    // Clearing the current grab while close_on_focus_loss = false keeps the overlay open
+    // and suppresses re-grabbing on subsequent frames.
+    st.on_focus_grab_cleared(st.focus_gen, now);
+    assert!(st.grab_cleared);
+    assert!(st.grab_released_while_open);
+    assert!(!st.app.ui.closing());
+    assert!(!st.should_grab_focus(false));
+
+    // Resetting view interaction (or dismissing/reopening) re-arms focus grab.
+    let mut focus = None;
+    st.reset_view_interaction(&mut focus);
+    assert!(!st.grab_released_while_open);
+    assert!(st.should_grab_focus(false));
+}
+
+#[test]
+fn ipc_reload_invalid_config_preserves_live_style() {
+    let now = Instant::now();
+    let mut style = Style::test_default();
+    style.panel_width = 512.;
+    let mut st = State::new(Ui::new(style, now));
+    st.app.ui.auto_approve = true;
+    st.app.ui.sandbox_requested = false;
+    let reply = st.handle_ipc_with_loader(ipc::Command::Reload, true, false, || {
+        (None, Some("Bad TOML"))
+    });
+    assert!(matches!(reply, ipc::Reply::Error { reason } if reason == "Bad TOML"));
+    assert_eq!(st.app.ui.style.panel_width, 512.);
+    assert!(st.app.ui.invalid_config);
+    assert!(!st.app.ui.auto_approve);
+    assert!(st.app.ui.sandbox());
+}
+
+#[test]
+fn ipc_toggle_reopens_when_view_absent_and_not_closing() {
+    let now = Instant::now();
+    let mut style = Style::test_default();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    assert!(!st.app.ui.closing());
+    let cfg = crate::config::Config {
+        start_expanded: true,
+        ..Default::default()
+    };
+    let reply = st.handle_ipc_with_loader(ipc::Command::Toggle, false, false, || (Some(cfg), None));
+    assert!(matches!(reply, ipc::Reply::Ok));
+    assert!(!st.app.ui.closing());
+    assert!(st.app.ui.expanded());
+}
+
+#[test]
+fn ipc_capture_toggle_notifies_on_non_image_provider() {
+    let now = Instant::now();
+    for cmd in [ipc::Command::ToggleWithScreen, ipc::Command::ToggleRegion] {
+        let mut style = Style::test_default();
+        style.speed = 0.;
+        let mut st = State::new(Ui::new(style, now));
+        let mut cfg = crate::config::Config::default();
+        cfg.provider.active = crate::config::ProviderKind::Codex;
+        let reply = st.handle_ipc_with_loader(cmd, false, false, || (Some(cfg), None));
+        assert!(matches!(reply, ipc::Reply::Ok));
+        assert!(st.pending_capture.is_none());
+        let expected =
+            crate::app::unsupported_image_notice(crate::config::ProviderKind::Codex, false);
+        assert_eq!(st.app.ui.notice.as_ref().map(|(m, _)| *m), Some(expected));
+    }
+}
+
+#[test]
+fn approval_focus_clears_on_ctrl_chord_and_does_not_swallow_shortcuts() {
+    let now = Instant::now();
+    let mut style = Style::test_default();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.keyboard = Some(test_xkb_state());
+    st.app.ui.insert(now, "hello");
+    st.app
+        .ui
+        .set_approval_prompt("Run command".into(), "ls".into(), None);
+    st.app.ui.approval_focus = Hit::Deny;
+    st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
+    st.press(30); // Ctrl+A
+    assert_eq!(st.app.ui.approval_focus, Hit::None);
+    assert_eq!(st.app.ui.draft.selected(), "hello");
+}
+
+#[test]
+fn middle_click_paste_ignored_while_picker_open() {
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(Style::test_default(), now));
+    st.app.ui.selected_text = Some("keep".into());
+    st.app.ui.picker.open = true;
+    st.middle_click_paste();
+    assert!(st.app.paste.is_none());
+    assert_eq!(st.app.ui.selected_text.as_deref(), Some("keep"));
+
+    st.app.ui.picker.open = false;
+    st.app.ui.quick_picker_open = true;
+    st.middle_click_paste();
+    assert!(st.app.paste.is_none());
+    assert_eq!(st.app.ui.selected_text.as_deref(), Some("keep"));
+}
+
+#[test]
+fn transcript_click_closes_open_pickers() {
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(Style::test_default(), now));
+    st.app.ui.picker.open = true;
+    st.app.ui.quick_picker_open = true;
+    st.activate_hit(Hit::Transcript, now);
+    assert!(!st.app.ui.picker.open);
+    assert!(!st.app.ui.quick_picker_open);
+}
+
+#[test]
+fn transcript_targets_do_not_hijack_overlapping_controls() {
+    let now = Instant::now();
+    let mut style = Style::test_default();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.app.ui.set_expanded(now, true);
+    st.app.ui.insert(now, "hello");
+    st.app.ui.submitted(now);
+    st.app.ui.answered("world".repeat(20), false);
+    let data = crate::font::load().unwrap();
+    let mut f = crate::font::Font::new(&data).unwrap();
+    let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
+    let expand_x = st.bounds.x + st.bounds.w - 67.;
+    let close_x = st.bounds.x + st.bounds.w - 29.;
+    let bar_y = TOP + 30.;
+    let full_w = WIDTH as f32;
+    let full_h = HEIGHT as f32;
+    st.layout.copy_targets.clear();
+    st.layout.copy_targets.push(crate::render::CopyTarget {
+        x: 0.,
+        y: 0.,
+        w: full_w,
+        h: full_h,
+        text: std::sync::Arc::from("code"),
+        block_idx: None,
+    });
+    st.layout.link_targets.push(crate::render::LinkTarget {
+        x: 0.,
+        y: 0.,
+        w: full_w,
+        h: full_h,
+        url: std::sync::Arc::from("https://example.com"),
+    });
+    st.layout.steps_targets.push(crate::render::StepsTarget {
+        x: 0.,
+        y: 0.,
+        w: full_w,
+        h: full_h,
+        turn_index: 0,
+        step_index: None,
+    });
+    assert_eq!(st.bounds.hit(close_x, bar_y), Hit::Close);
+    assert_eq!(st.hit_at(close_x, bar_y), Hit::Close);
+    assert_eq!(st.bounds.hit(expand_x, bar_y), Hit::Expand);
+    assert_eq!(st.hit_at(expand_x, bar_y), Hit::Expand);
+    let tx = st.bounds.x + st.bounds.w / 2.;
+    let ty = TOP + 100.;
+    assert_eq!(st.bounds.hit(tx, ty), Hit::Transcript);
+    assert_eq!(st.hit_at(tx, ty), Hit::CopyBlock(0));
+}
+
+#[test]
+fn link_click_survives_revision_bump_and_preserves_follow_tail() {
+    let now = Instant::now();
+    let mut style = Style::test_default();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.app.ui.set_expanded(now, true);
+    st.app.ui.auto_scroll = true;
+    st.app.ui.chat.waiting = true;
+    st.app.ui.chat.follow_tail = true;
+    st.app.ui.chat.manual_scroll = false;
+    let data = crate::font::load().unwrap();
+    let mut f = crate::font::Font::new(&data).unwrap();
+    let mut p = Pixmap::new(WIDTH, HEIGHT).unwrap();
+    st.bounds = st.layout.draw(&mut p, &mut f, &st.app.ui, now);
+    let tx = st.bounds.x + st.bounds.w / 2.;
+    let ty = TOP + 100.;
+    assert_eq!(st.bounds.hit(tx, ty), Hit::Transcript);
+    st.layout.link_targets.push(crate::render::LinkTarget {
+        x: tx - 20.,
+        y: ty - 10.,
+        w: 40.,
+        h: 20.,
+        url: std::sync::Arc::from("javascript:alert(1)"),
+    });
+    st.motion(tx as f64, ty as f64);
+    st.click(true);
+    assert!(st.app.ui.chat.follow_tail);
+    assert!(!st.app.ui.chat.manual_scroll);
+    st.app.ui.revision += 1;
+    st.click(false);
+    assert_eq!(
+        st.app.ui.notice.as_ref().map(|(m, _)| *m),
+        Some("Blocked unsafe link")
+    );
+    // Mismatched URL must not activate.
+    st.app.ui.notice = None;
+    st.pressed_link = Some((std::sync::Arc::from("javascript:other"), st.app.ui.revision));
+    st.activate_hit(Hit::Link(0), now);
+    assert!(st.app.ui.notice.is_none());
+}
+
+#[test]
+fn pi_tools_review_preserves_draft_and_is_scoped_to_chat() {
+    let now = Instant::now();
+    let mut style = Style::test_default();
+    style.speed = 0.;
+    let mut st = State::new(Ui::new(style, now));
+    st.keyboard = Some(test_xkb_state());
+    let mut cfg = crate::config::Config::default();
+    cfg.provider.active = crate::config::ProviderKind::Pi;
+    cfg.provider.pi_web = true;
+    apply_initial_config(&mut st.app, cfg.clone(), None);
+    st.app.ui.insert(now, "run ls");
+    st.press(28);
+    assert!(st.app.ui.tools_menu.is_some());
+    assert!(!st.app.ui.chat.waiting);
+    assert_eq!(st.app.ui.draft.text, "run ls");
+    st.press(1);
+    assert!(st.app.ui.tools_menu.is_none());
+    st.keyboard.as_mut().unwrap().update_mask(4, 0, 0, 0, 0, 0);
+    st.press(20);
+    st.keyboard.as_mut().unwrap().update_mask(0, 0, 0, 0, 0, 0);
+    assert!(st.app.ui.tools_menu.is_some());
+    st.activate_hit(Hit::QuickPrompt(3), now);
+    assert!(st.app.ui.pi_access.tools().is_empty());
+    st.app.reload_live_config(Some(cfg), None);
+    assert!(!st.app.ui.pi_access.web);
+    assert_eq!(st.app.ui.draft.text, "run ls");
+    st.app.reset_chat(Style::test_default());
+    assert!(st.app.ui.pi_access.web);
+    assert!(st.app.ui.tools_menu.is_none());
+}
+
+#[test]
+fn pi_folder_changes_drop_edits_and_session_access() {
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(Style::test_default(), now));
+    let mut cfg = crate::config::Config::default();
+    cfg.provider.active = crate::config::ProviderKind::Pi;
+    cfg.provider.pi_project = Some("/tmp/demo".into());
+    apply_initial_config(&mut st.app, cfg.clone(), None);
+    st.app.toggle_tools(now);
+    st.app.tool_action(1, now);
+    assert_eq!(
+        st.app.ui.pi_access.tools(),
+        [
+            "list",
+            "read",
+            "search",
+            "find_files",
+            "git_status",
+            "git_diff"
+        ]
+    );
+    st.app.tool_action(2, now);
+    assert!(st.app.ui.pi_access.edit);
+    st.app.tool_action(5, now);
+    assert!(st.app.ui.pi_access.tools().is_empty());
+    cfg.provider.pi_project = None;
+    cfg.provider.pi_web = true;
+    st.app.reload_live_config(Some(cfg), None);
+    assert_eq!(
+        st.app.ui.pi_access.tools(),
+        ["search_web", "read_url_content"]
+    );
+    assert!(st.app.ui.tools_menu.is_none());
+    st.app.revoke_grants();
+    assert!(st.app.ui.pi_access.folder.is_none());
+}
+
+#[test]
+fn desktop_requested_for_one_chat_and_revoked_without_changing_web() {
+    let now = Instant::now();
+    let mut st = State::new(Ui::new(Style::test_default(), now));
+    let mut cfg = crate::config::Config::default();
+    cfg.provider.active = crate::config::ProviderKind::Pi;
+    cfg.provider.pi_web = true;
+    apply_initial_config(&mut st.app, cfg, None);
+    st.app.ui.insert(now, "check ram usage");
+    st.app.submit(now);
+    assert!(!st.app.ui.chat.waiting);
+    let i = st.app.ui.quick_picker_idx;
+    assert_eq!(st.app.ui.menu_rows()[i].name, "Desktop");
+    st.app.tool_action(i, now);
+    assert!(st.app.ui.pi_access.desktop);
+    assert_eq!(
+        st.app.ui.pi_access.tools(),
+        [
+            "system_info",
+            "resource_usage",
+            "list_windows",
+            "open_application",
+            "clipboard_read",
+            "screenshot",
+            "search_web",
+            "read_url_content"
+        ]
+    );
+    st.app.reset_chat(Style::test_default());
+    assert_eq!(
+        st.app.ui.pi_access.tools(),
+        ["search_web", "read_url_content"]
+    );
 }

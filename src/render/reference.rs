@@ -677,32 +677,54 @@ fn tool_activity_reference() {
         }
         p.save_png(path).unwrap();
     };
-    let make_steps = |running: bool, with_fail: bool| {
+    let make_steps = |running: bool, with_fail: bool, expand_first: bool| {
         vec![
             ToolStep {
-                verb: "Read".into(),
-                target: "settings/src/theme.rs".into(),
+                verb: "Searched".into(),
+                target: "Documents for resumes".into(),
+                raw_command: "find ~/Documents -type f -iname '*resume*'".into(),
+                args_preview: "dir=~/Documents".into(),
+                output_preview: String::new(),
+                exit_status: Some("exit 0".into()),
+                expanded: expand_first,
                 status: ToolStatus::Done,
                 started_at: now - Duration::from_secs(10),
-                elapsed_ms: Some(400),
+                elapsed_ms: Some(1400),
+                completed_at: None,
+                failed_at: None,
             },
             ToolStep {
-                verb: "Searched".into(),
-                target: "sidebar dot in main.rs".into(),
+                verb: "Updated".into(),
+                target: "task list".into(),
+                raw_command: "manage_task".into(),
+                args_preview: "action=list".into(),
+                output_preview: String::new(),
+                exit_status: Some("exit 0".into()),
+                expanded: false,
                 status: ToolStatus::Done,
                 started_at: now - Duration::from_secs(9),
-                elapsed_ms: Some(1100),
+                elapsed_ms: Some(100),
+                completed_at: None,
+                failed_at: None,
             },
             ToolStep {
-                verb: if running {
-                    "Running"
-                } else if with_fail {
-                    "Failed"
+                verb: if running { "Running" } else { "Ran" }.into(),
+                target: "tests".into(),
+                raw_command: "cargo test --locked".into(),
+                args_preview: String::new(),
+                output_preview: if with_fail {
+                    "1 test failed in theme.rs".into()
                 } else {
-                    "Ran"
-                }
-                .into(),
-                target: "cargo test --locked".into(),
+                    String::new()
+                },
+                exit_status: if running {
+                    None
+                } else if with_fail {
+                    Some("failed".into())
+                } else {
+                    Some("exit 0".into())
+                },
+                expanded: false,
                 status: if running {
                     ToolStatus::Running
                 } else if with_fail {
@@ -712,6 +734,8 @@ fn tool_activity_reference() {
                 },
                 started_at: now - Duration::from_secs(8),
                 elapsed_ms: (!running).then_some(4500),
+                completed_at: None,
+                failed_at: None,
             },
         ]
     };
@@ -719,7 +743,7 @@ fn tool_activity_reference() {
         let mut s = Style::test_default().with_appearance(&Appearance {
             material: Material::Liquid,
             panel_width: 520,
-            opacity: 58,
+            opacity: 20,
             tint: 100,
             border_opacity: 40,
             inner_border_opacity: 75,
@@ -745,7 +769,7 @@ fn tool_activity_reference() {
             now,
             "Run the theme tests and check why the sidebar dot is off",
         );
-        ui.chat.steps = make_steps(running, fail);
+        ui.chat.steps = make_steps(running, fail, expanded && !fail);
         ui.chat.steps_expanded = expanded;
         ui.tool = true;
         ui.chat.had_tool = true;
